@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <thread>
 #include "Config.h"
 #include "SecureMemory.h"
 
@@ -99,6 +98,8 @@ private:
     bool VerifyWindowsPassword(const std::wstring& domain, const std::wstring& user, const SecureWString& password) const noexcept;
     void CancelActivePushNonBlocking() noexcept;
     void UpdateStatusText(const std::wstring& text, uint64_t expectedGen = 0) noexcept;
+    void RunPushPollLoop(const ProviderConfig& cfgCopy, const std::wstring& challengeId, const std::wstring& domain, const std::wstring& user, const std::wstring& scenario, uint64_t myGen) noexcept;
+    static DWORD WINAPI PushPollThreadProc(LPVOID param) noexcept;
 
     std::atomic<LONG> _refCount{ 1 };
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;

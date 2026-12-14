@@ -4,8 +4,22 @@
 #include "Guids.h"
 #include <algorithm>
 #include <chrono>
+#include <new>
 
 namespace DomainGate {
+
+namespace {
+struct PushPollContext {
+    DomainGateCredential* credential;
+    HMODULE selfModule;
+    ProviderConfig cfg;
+    std::wstring challengeId;
+    std::wstring domain;
+    std::wstring user;
+    std::wstring scenario;
+    uint64_t generation;
+};
+} // namespace
 
 DomainGateCredential::DomainGateCredential(
     CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
@@ -283,67 +297,127 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
 
         UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your Companion device.", myGen);
 
-        std::wstring challengeId = init.challengeId;
-        ProviderConfig cfgCopy = _cfg.Clone();
+        // Pin our own DLL module so FreeLibraryAndExitThread guarantees the thread never executes
+        // inside unloaded DLL memory even if Release() allows LogonUI to unload the COM server immediately.
+        HMODULE hSelfMod = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&DomainGateCredential::PushPollThreadProc),
+                &hSelfMod) || !hSelfMod) {
+            UpdateStatusText(L"Unable to start Push polling worker.", myGen);
+            return S_OK;
+        }
 
-        AddRef(); // Keep COM object alive for detached polling worker lifetime
-        std::thread([this, cfgCopy = std::move(cfgCopy), challengeId, domain, user, scenario, myGen]() noexcept {
-            AuthHttpClient pollClient(cfgCopy);
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(62);
-            while (_pushGeneration.load(std::memory_order_acquire) == myGen && std::chrono::steady_clock::now() < deadline) {
-                // Sleep in 50ms slices so generation cancellation takes effect promptly without blocking UI
-                for (int slice = 0; slice < 8; ++slice) {
-                    if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
-                if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
+        auto* ctx = new (std::nothrow) PushPollContext{
+            this,
+            hSelfMod,
+            _cfg.Clone(),
+            init.challengeId,
+            domain,
+            user,
+            scenario,
+            myGen
+        };
+        if (!ctx) {
+            FreeLibrary(hSelfMod);
+            return E_OUTOFMEMORY;
+        }
 
-                PushPollResponse st = pollClient.PollPushStatus(challengeId);
-                if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
-                if (st.networkUnreachable || st.httpStatus != 200) continue;
-
-                if (st.status == L"Approved" && !st.decisionToken.empty()) {
-                    bool accepted = false;
-                    {
-                        std::lock_guard<std::mutex> lock(_mutex);
-                        if (_pushGeneration.load(std::memory_order_acquire) == myGen) {
-                            std::wstring curDomain, curUser;
-                            ParseDomainAndUser(_username, curDomain, curUser);
-                            if (_wcsicmp(curDomain.c_str(), domain.c_str()) == 0 &&
-                                _wcsicmp(curUser.c_str(), user.c_str()) == 0) {
-                                _approvedPush.token.assign(st.decisionToken);
-                                _approvedPush.domain = domain;
-                                _approvedPush.username = user;
-                                _approvedPush.scenario = scenario;
-                                accepted = true;
-                            }
-                        }
-                    }
-                    if (accepted) {
-                        UpdateStatusText(L"Push approved. Submit to complete Windows sign-in.", myGen);
-                    }
-                    break;
-                }
-                if (st.status == L"Denied") {
-                    UpdateStatusText(L"Push login request was denied on your device.", myGen);
-                    break;
-                }
-                if (st.status == L"FailedMatch") {
-                    UpdateStatusText(L"Push rejected after incorrect match number attempts.", myGen);
-                    break;
-                }
-                if (st.status == L"Expired") {
-                    UpdateStatusText(L"Push approval timed out. Try again or enter a TOTP code.", myGen);
-                    break;
-                }
-            }
+        AddRef(); // Transferred to PushPollThreadProc
+        HANDLE hThread = CreateThread(nullptr, 0, &DomainGateCredential::PushPollThreadProc, ctx, 0, nullptr);
+        if (!hThread) {
+            delete ctx;
             Release();
-        }).detach();
+            FreeLibrary(hSelfMod);
+            UpdateStatusText(L"Unable to start Push polling thread.", myGen);
+            return S_OK;
+        }
+        CloseHandle(hThread);
 
         return S_OK;
     } catch (...) {
         return E_FAIL;
     }
+}
+
+void DomainGateCredential::RunPushPollLoop(
+    const ProviderConfig& cfgCopy,
+    const std::wstring& challengeId,
+    const std::wstring& domain,
+    const std::wstring& user,
+    const std::wstring& scenario,
+    uint64_t myGen) noexcept
+{
+    AuthHttpClient pollClient(cfgCopy);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(62);
+    while (_pushGeneration.load(std::memory_order_acquire) == myGen && std::chrono::steady_clock::now() < deadline) {
+        // Sleep in 50ms slices so generation cancellation takes effect promptly without blocking UI
+        for (int slice = 0; slice < 8; ++slice) {
+            if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
+            Sleep(50);
+        }
+        if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
+
+        PushPollResponse st = pollClient.PollPushStatus(challengeId);
+        if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
+        if (st.networkUnreachable || st.httpStatus != 200) continue;
+
+        if (st.status == L"Approved") {
+            if (st.decisionToken.empty()) {
+                // Single-shot token was lost in transit or already claimed — inform user immediately instead of spinning 62s.
+                UpdateStatusText(L"Push was approved, but the approval token was lost or already claimed. Click Send Push Approval again.", myGen);
+                break;
+            }
+
+            bool accepted = false;
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                if (_pushGeneration.load(std::memory_order_acquire) == myGen) {
+                    std::wstring curDomain, curUser;
+                    ParseDomainAndUser(_username, curDomain, curUser);
+                    if (_wcsicmp(curDomain.c_str(), domain.c_str()) == 0 &&
+                        _wcsicmp(curUser.c_str(), user.c_str()) == 0) {
+                        _approvedPush.token.assign(st.decisionToken);
+                        _approvedPush.domain = domain;
+                        _approvedPush.username = user;
+                        _approvedPush.scenario = scenario;
+                        accepted = true;
+                    }
+                }
+            }
+            if (accepted) {
+                UpdateStatusText(L"Push approved. Submit to complete Windows sign-in.", myGen);
+            }
+            break;
+        }
+        if (st.status == L"Denied") {
+            UpdateStatusText(L"Push login request was denied on your device.", myGen);
+            break;
+        }
+        if (st.status == L"FailedMatch") {
+            UpdateStatusText(L"Push rejected after incorrect match number attempts.", myGen);
+            break;
+        }
+        if (st.status == L"Expired") {
+            UpdateStatusText(L"Push approval timed out. Try again or enter a TOTP code.", myGen);
+            break;
+        }
+    }
+}
+
+DWORD WINAPI DomainGateCredential::PushPollThreadProc(LPVOID param) noexcept {
+    auto* ctx = static_cast<PushPollContext*>(param);
+    DomainGateCredential* self = ctx->credential;
+    HMODULE hSelfMod = ctx->selfModule;
+
+    // Run inside dedicated scope so all C++ objects destruct cleanly before FreeLibraryAndExitThread.
+    {
+        self->RunPushPollLoop(ctx->cfg, ctx->challengeId, ctx->domain, ctx->user, ctx->scenario, ctx->generation);
+    }
+
+    delete ctx;
+    self->Release();
+    FreeLibraryAndExitThread(hSelfMod, 0);
 }
 
 IFACEMETHODIMP DomainGateCredential::GetSerialization(

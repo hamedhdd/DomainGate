@@ -2,6 +2,12 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.2.1] - 2026-12-14
+
+### Fixed
+- **Safe COM DLL Unload Under Detached Polling (`DomainGateCredential.cpp`):** Replaced `std::thread::detach()` with Win32 `CreateThread` pinned via `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, ...)` and terminated via `FreeLibraryAndExitThread` after running all C++ destructors and `Release()`, preventing the thread from ever executing in unmapped memory if `LogonUI` unloads `DomainGateCP.dll` immediately.
+- **Immediate Lost-Token Push Recovery (`DomainGateCredential.cpp`):** Added an explicit branch when a poll sees `status == "Approved"` with an empty `decisionToken` (e.g., if a single-shot approval response was lost in transit), immediately notifying the user to send a fresh push instead of polling silently for 62 seconds.
+
 ## [1.2.0] - 2026-12-14
 
 ### Security

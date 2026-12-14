@@ -47,7 +47,15 @@ public sealed class MfaOrchestrator
     {
         var domain = LogSanitizer.NormalizeDomain(request.Domain);
         var username = LogSanitizer.NormalizeUsername(request.Username);
+        var machine = LogSanitizer.Sanitize(request.MachineName, 128).ToUpperInvariant();
         var now = _timeProvider.GetUtcNow();
+
+        var machineRl = _rateLimiter.CheckAndConsume($"verify-machine:{machine}", 30, TimeSpan.FromMinutes(1));
+        if (!machineRl.Allowed)
+        {
+            await WriteAuditAsync(request, "MfaVerify", "MachineRateLimited", request.Factor.ToString(), $"Machine throttled ({machineRl.RetryAfterSeconds}s).", ct);
+            return new MfaVerificationResult(false, request.Factor, AuthCompletionMode.PasswordValidated, "Too many attempts. Try again shortly.");
+        }
 
         var rl = _rateLimiter.CheckAndConsume($"verify:{domain}\\{username}", 10, TimeSpan.FromMinutes(1));
         if (!rl.Allowed)
@@ -105,7 +113,18 @@ public sealed class MfaOrchestrator
     {
         var domain = LogSanitizer.NormalizeDomain(request.Domain);
         var username = LogSanitizer.NormalizeUsername(request.Username);
+        var machine = LogSanitizer.Sanitize(request.MachineName, 128).ToUpperInvariant();
         var now = _timeProvider.GetUtcNow();
+
+        var machineRl = _rateLimiter.CheckAndConsume($"push-machine:{machine}", 12, TimeSpan.FromMinutes(2));
+        if (!machineRl.Allowed)
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                request.CorrelationId, "PushInitiate", "MachineRateLimited", domain, username,
+                machine, LogSanitizer.Sanitize(request.ClientIp, 64),
+                request.Scenario, nameof(MfaFactorType.Push), $"Machine push rate limit hit ({machineRl.RetryAfterSeconds}s)."), ct);
+            return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Too many push requests from this workstation.");
+        }
 
         // Strict push throttling to defeat MFA fatigue / bombing.
         var rl = _rateLimiter.CheckAndConsume($"push:{domain}\\{username}", 4, TimeSpan.FromMinutes(2));
@@ -187,6 +206,35 @@ public sealed class MfaOrchestrator
         }
 
         return new PushStatusResult(challenge.Id, challenge.Status, null, challenge.ExpiresAtUtc, $"Status: {challenge.Status}");
+    }
+
+    public async Task<bool> ConsumeDecisionTokenAsync(
+        string token,
+        string domain,
+        string username,
+        string authenticatedMachineName,
+        LogonScenario scenario,
+        string clientIp,
+        string correlationId,
+        CancellationToken ct = default)
+    {
+        var normDomain = LogSanitizer.NormalizeDomain(domain);
+        var normUser = LogSanitizer.NormalizeUsername(username);
+        var normMachine = LogSanitizer.Sanitize(authenticatedMachineName, 128).ToUpperInvariant();
+
+        bool consumed = _decisionTokens.ConsumeDecisionToken(token, normDomain, normUser, normMachine, scenario);
+        await _audit.WriteAsync(new AuditEventEntry(
+            correlationId,
+            "DecisionTokenConsume",
+            consumed ? "Succeeded" : "Rejected",
+            normDomain,
+            normUser,
+            normMachine,
+            LogSanitizer.Sanitize(clientIp, 64),
+            scenario,
+            null,
+            consumed ? "Single-use MFA decision token validated and consumed." : "Decision token invalid, expired, replayed, or bound to different user/machine/scenario."), ct);
+        return consumed;
     }
 
     public async Task<(bool Accepted, string Message)> RespondToPushAsync(PushResponseRequest request, CancellationToken ct = default)

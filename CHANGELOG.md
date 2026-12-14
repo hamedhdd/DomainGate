@@ -2,6 +2,25 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.1.0] - 2026-12-14
+
+### Security
+- **Strict Allowlist Credential Provider Filter (`DomainGateFilter.cpp`):** Replaced single-tile Windows Password blocking with a strict allowlist that hides Windows Password, Windows Hello PIN, Face/Fingerprint biometrics, Smartcard, and third-party sign-in tiles in protected scenarios, allowing only `CLSID_DomainGateCredentialProvider` (plus optional GPO-specified `AllowedExtraProviderGuids`).
+- **Cross-User Push Reuse & Server-Side Single-Use Decision Consumption (`DomainGateCredential.cpp`, `HmacDecisionTokenService.cs`, `EndpointAuthRoutes.cs`):** Bound approved push tokens to `(domain, username, scenario)`, immediately cancel push polling and scrub approved push state on any username/password edit or tile deselection, and added `POST /api/v1/auth/decision/consume` enforcing single-use HMAC-SHA256 verification bound to `(domain, username, authenticatedMachine, scenario)`.
+- **Fail-Closed Unresolved & Cross-Domain Policy Evaluation (`PolicyEngine.cs`, `LdapActiveDirectoryService.cs`):** Validated the logon domain against configured `ActiveDirectory:DefaultDomain` / `DnsDomainName` (preventing local machine accounts or foreign domains from matching `CORP` policies), denied disabled AD accounts, and changed unresolved/unmatched rule paths from `Bypass` to fail-closed (`Deny` or enforced `RequireMfa`).
+- **Server-Derived Machine Identity & Per-Machine Throttling (`EndpointAuthRoutes.cs`, `MfaOrchestrator.cs`):** Removed caller-supplied `machineName` fields and the `?machineName=` push status override; all auth endpoints now derive workstation identity strictly from the authenticated `RegisteredMachine` and enforce per-machine rate limits.
+- **Mandatory CNG HMAC-SHA256 Machine Request Signing (`MachineAuthMiddleware`, `AuthHttpClient.cpp`, `DomainGate.psm1`):** Made timestamped HMAC-SHA256 signatures over `{timestamp}.{METHOD}.{pathAndQuery}.{sha256(body)}` mandatory on all non-mTLS machine requests before JSON deserialization, implemented native Windows CNG (`bcrypt.lib`) signing in `DomainGateCP.dll`, and updated `Register-DomainGateMachine` to DPAPI-encrypt `-MachineHmacKey`.
+- **Admin Console Mandatory TOTP MFA, Per-Account Lockout & RBAC (`AdminRoutes.cs`, `AdminSessionStore.cs`, `admin.js`):** Added mandatory Admin TOTP enrollment/step-up with session token rotation (blocking privileged endpoints with `403` until MFA-verified), 5-attempt / 15-minute per-account lockout (`423 Locked`), and strict `SuperAdmin` / `Operator` / `Auditor` role enforcement.
+- **Stripped Production Test Hooks (`Config.h`, `Config.cpp`, `build-native.ps1`):** Gated all `DOMAINGATE_TEST_*` environment hooks, `SkipPasswordPreCheck`, and localhost plain-HTTP overrides behind `#ifdef DOMAINGATE_ENABLE_TEST_HOOKS`, producing a clean production `DomainGateCP.dll` separate from `DomainGateCP.Test.dll`.
+- **Fail-Open vs. HTTP 4xx/5xx Separation (`AuthHttpClient.cpp`, `DomainGateCredential.cpp`):** Separated true network transport failures (`networkUnreachable`) from HTTP 4xx/5xx server/LDAP errors so server errors always fail closed even if `FailOpenOnServerError = 1` is set during a pilot.
+
+### Fixed
+- **RDP Scenario Wiring (`DomainGateFilter.cpp`, `DomainGateProvider.cpp`):** Wired `EnableForRdp` using `GetSystemMetrics(SM_REMOTESESSION)` on `CPUS_LOGON` so console and RDP settings operate independently; documented CredSSP/NLA architectural boundaries in GPO ADMX and README.
+- **UAC-Only `CPUS_CREDUI` Scoping (`DomainGateFilter.cpp`, `DomainGateProvider.cpp`, `DomainGate.admx`):** Restricted `CPUS_CREDUI` interception to UAC elevation prompts (`CREDUIWIN_ENUMERATE_ADMINS`) by default so ordinary SMB/application CredUI prompts remain unaffected unless `ApplyCredUiToAllPrompts` is explicitly enabled.
+
+### Added
+- Expanded regression test coverage to 17 `.NET` unit/integration tests and 12 live native C++20 COM attack-simulation checks (`PolicyEngineSecurityTests.cs`, `EndToEndAuthApiTests.cs`, `tests/DomainGate.CpTestHarness/main.cpp`).
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

@@ -25,6 +25,27 @@ enum FieldId : DWORD {
     FID_COUNT          = 7
 };
 
+struct ApprovedPushState {
+    SecureWString token;
+    std::wstring domain;
+    std::wstring username;
+    std::wstring scenario;
+
+    void Clear() noexcept {
+        token.scrub();
+        domain.clear();
+        username.clear();
+        scenario.clear();
+    }
+
+    bool Matches(const std::wstring& d, const std::wstring& u, const std::wstring& s) const noexcept {
+        return !token.empty()
+            && _wcsicmp(domain.c_str(), d.c_str()) == 0
+            && _wcsicmp(username.c_str(), u.c_str()) == 0
+            && _wcsicmp(scenario.c_str(), s.c_str()) == 0;
+    }
+};
+
 class DomainGateCredential final : public ICredentialProviderCredential2 {
 public:
     DomainGateCredential(
@@ -89,7 +110,7 @@ private:
     SecureWString _password;
     SecureWString _mfaCode;
     std::wstring _statusText;
-    std::wstring _approvedPushToken;
+    ApprovedPushState _approvedPush;
     ICredentialProviderCredentialEvents* _events = nullptr;
 
     std::atomic<bool> _cancelPush{ false };

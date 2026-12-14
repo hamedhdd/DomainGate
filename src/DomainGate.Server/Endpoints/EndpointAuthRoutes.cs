@@ -7,9 +7,10 @@ namespace DomainGate.Server.Endpoints;
 
 public static class EndpointAuthRoutes
 {
-    public sealed record PolicyHttpRequest(string Domain, string Username, string MachineName, LogonScenario Scenario);
-    public sealed record VerifyHttpRequest(string Domain, string Username, MfaFactorType Factor, string Code, string MachineName, LogonScenario Scenario);
-    public sealed record PushInitiateHttpRequest(string Domain, string Username, string MachineName, LogonScenario Scenario);
+    public sealed record PolicyHttpRequest(string Domain, string Username, LogonScenario Scenario);
+    public sealed record VerifyHttpRequest(string Domain, string Username, MfaFactorType Factor, string Code, LogonScenario Scenario);
+    public sealed record PushInitiateHttpRequest(string Domain, string Username, LogonScenario Scenario);
+    public sealed record ConsumeDecisionHttpRequest(string Domain, string Username, LogonScenario Scenario, string DecisionToken);
     public sealed record PkinitHttpRequest(string Domain, string Username, string UserPrincipalName, string CsrDerBase64);
 
     public static void MapEndpointAuthRoutes(this WebApplication app)
@@ -18,30 +19,31 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "1.0.0",
+            version = "1.1.0",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
 
-        var auth = app.MapGroup("/api/v1/auth")
-            .AddEndpointFilter<MachineAuthEndpointFilter>();
+        var auth = app.MapGroup("/api/v1/auth");
 
+        // SECURITY: Machine identity is ALWAYS taken from the authenticated RegisteredMachine, never from caller input.
         auth.MapPost("/policy", async (
             PolicyHttpRequest body,
             HttpContext http,
             IPolicyEngine policyEngine,
             CancellationToken ct) =>
         {
-            if (string.IsNullOrWhiteSpace(body.Username) || string.IsNullOrWhiteSpace(body.MachineName))
-                return Results.BadRequest(new { error = "Username and MachineName are required." });
+            if (string.IsNullOrWhiteSpace(body.Username))
+                return Results.BadRequest(new { error = "Username is required." });
 
+            var machine = (RegisteredMachine)http.Items["AuthenticatedMachine"]!;
             var correlationId = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
             var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 
             var result = await policyEngine.EvaluateAsync(new PolicyEvaluationRequest(
                 body.Domain ?? string.Empty,
                 body.Username,
-                body.MachineName,
+                machine.MachineName,
                 clientIp,
                 body.Scenario,
                 correlationId), ct);
@@ -66,6 +68,7 @@ public static class EndpointAuthRoutes
             if (string.IsNullOrWhiteSpace(body.Username) || string.IsNullOrWhiteSpace(body.Code))
                 return Results.BadRequest(new { error = "Username and verification code are required." });
 
+            var machine = (RegisteredMachine)http.Items["AuthenticatedMachine"]!;
             var correlationId = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
             var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 
@@ -74,7 +77,7 @@ public static class EndpointAuthRoutes
                 body.Username,
                 body.Factor,
                 body.Code,
-                body.MachineName ?? string.Empty,
+                machine.MachineName,
                 clientIp,
                 body.Scenario,
                 correlationId), ct);
@@ -107,16 +110,17 @@ public static class EndpointAuthRoutes
             MfaOrchestrator orchestrator,
             CancellationToken ct) =>
         {
-            if (string.IsNullOrWhiteSpace(body.Username) || string.IsNullOrWhiteSpace(body.MachineName))
-                return Results.BadRequest(new { error = "Username and MachineName are required." });
+            if (string.IsNullOrWhiteSpace(body.Username))
+                return Results.BadRequest(new { error = "Username is required." });
 
+            var machine = (RegisteredMachine)http.Items["AuthenticatedMachine"]!;
             var correlationId = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
             var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 
             var result = await orchestrator.InitiatePushAsync(new PushInitiationRequest(
                 body.Domain ?? string.Empty,
                 body.Username,
-                body.MachineName,
+                machine.MachineName,
                 clientIp,
                 body.Scenario,
                 correlationId), ct);
@@ -148,10 +152,9 @@ public static class EndpointAuthRoutes
             MfaOrchestrator orchestrator,
             CancellationToken ct) =>
         {
-            var machine = http.Items["AuthenticatedMachine"] as RegisteredMachine;
-            var machineName = http.Request.Query["machineName"].FirstOrDefault() ?? machine?.MachineName ?? string.Empty;
-
-            var status = await orchestrator.GetPushStatusAsync(challengeId, machineName, ct);
+            // SECURITY: Strict binding to authenticated workstation — never honor caller-supplied query overrides.
+            var machine = (RegisteredMachine)http.Items["AuthenticatedMachine"]!;
+            var status = await orchestrator.GetPushStatusAsync(challengeId, machine.MachineName, ct);
             return Results.Ok(new
             {
                 challengeId = status.ChallengeId,
@@ -160,6 +163,43 @@ public static class EndpointAuthRoutes
                 expiresAtUtc = status.ExpiresAtUtc,
                 message = status.Message
             });
+        });
+
+        // Server-side single-use verification & consumption of decision tokens before Windows Kerberos serialization
+        auth.MapPost("/decision/consume", async (
+            ConsumeDecisionHttpRequest body,
+            HttpContext http,
+            MfaOrchestrator orchestrator,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(body.Username) || string.IsNullOrWhiteSpace(body.DecisionToken))
+                return Results.BadRequest(new { consumed = false, message = "Username and decisionToken are required." });
+
+            var machine = (RegisteredMachine)http.Items["AuthenticatedMachine"]!;
+            var correlationId = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
+            var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+            bool consumed = await orchestrator.ConsumeDecisionTokenAsync(
+                body.DecisionToken,
+                body.Domain ?? string.Empty,
+                body.Username,
+                machine.MachineName,
+                body.Scenario,
+                clientIp,
+                correlationId,
+                ct);
+
+            if (!consumed)
+            {
+                return Results.Json(new
+                {
+                    consumed = false,
+                    message = "Decision token is invalid, expired, replayed, or bound to another identity.",
+                    correlationId
+                }, statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            return Results.Ok(new { consumed = true, correlationId });
         });
 
         // Phase 2 Passwordless PKINIT seam

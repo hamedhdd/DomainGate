@@ -1,7 +1,9 @@
 #include "AuthHttpClient.h"
 #include <winhttp.h>
 #include <wincrypt.h>
-#include <sstream>
+#include <bcrypt.h>
+#include <chrono>
+#include <vector>
 
 namespace DomainGate {
 
@@ -23,6 +25,85 @@ std::wstring Utf8ToWide(const std::string& s) {
     std::wstring out(static_cast<size_t>(needed), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
     return out;
+}
+
+std::string BytesToLowerHex(const BYTE* bytes, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(bytes[i] >> 4) & 0x0F]);
+        out.push_back(kHex[bytes[i] & 0x0F]);
+    }
+    return out;
+}
+
+bool ComputeSha256Hex(const std::string& data, std::string& outHex) noexcept {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    BYTE digest[32]{};
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) == 0) {
+            if (BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())), static_cast<ULONG>(data.size()), 0) == 0 &&
+                BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
+                try {
+                    outHex = BytesToLowerHex(digest, sizeof(digest));
+                    ok = true;
+                } catch (...) {}
+            }
+            BCryptDestroyHash(hHash);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    SecureZeroMemory(digest, sizeof(digest));
+    return ok;
+}
+
+bool ComputeHmacSha256Hex(const std::vector<BYTE>& key, const std::string& message, std::string& outHex) noexcept {
+    if (key.empty()) return false;
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    BYTE mac[32]{};
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0) {
+        if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0) == 0) {
+            if (BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(message.data())), static_cast<ULONG>(message.size()), 0) == 0 &&
+                BCryptFinishHash(hHash, mac, sizeof(mac), 0) == 0) {
+                try {
+                    outHex = BytesToLowerHex(mac, sizeof(mac));
+                    ok = true;
+                } catch (...) {}
+            }
+            BCryptDestroyHash(hHash);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    SecureZeroMemory(mac, sizeof(mac));
+    return ok;
+}
+
+bool DecodeBase64(const std::wstring& b64, std::vector<BYTE>& out) noexcept {
+    out.clear();
+    if (b64.empty() || b64.size() > 512) return false;
+    DWORD cbOut = 0;
+    if (!CryptStringToBinaryW(b64.c_str(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, nullptr, &cbOut, nullptr, nullptr) || cbOut == 0 || cbOut > 256) {
+        return false;
+    }
+    try {
+        out.resize(cbOut);
+        if (!CryptStringToBinaryW(b64.c_str(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, out.data(), &cbOut, nullptr, nullptr)) {
+            SecureZeroMemory(out.data(), out.size());
+            out.clear();
+            return false;
+        }
+        out.resize(cbOut);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::string JsonEscape(const std::string& in) {
@@ -119,11 +200,13 @@ bool HexToBytes(const std::wstring& hex, std::vector<BYTE>& out) {
     return true;
 }
 
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
 bool IsLocalhostHost(const std::wstring& host) {
     return _wcsicmp(host.c_str(), L"127.0.0.1") == 0
         || _wcsicmp(host.c_str(), L"localhost") == 0
         || _wcsicmp(host.c_str(), L"::1") == 0;
 }
+#endif
 
 } // namespace
 
@@ -154,13 +237,17 @@ bool AuthHttpClient::SendJsonRequest(
         const bool isHttps = (uc.nScheme == INTERNET_SCHEME_HTTPS);
         const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
         if (!isHttps) {
-            // Never permit plaintext HTTP to remote hosts (CodeGuard: strict TLS enforcement)
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
             if (!_cfg.allowInsecureLocalhostHttp || !IsLocalhostHost(host)) {
                 return false;
             }
+#else
+            // Production builds strictly reject non-HTTPS URLs unconditionally.
+            return false;
+#endif
         }
 
-        HINTERNET hSession = WinHttpOpen(L"DomainGateCP/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET hSession = WinHttpOpen(L"DomainGateCP/1.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) return false;
 
         DWORD tlsProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
@@ -173,16 +260,14 @@ bool AuthHttpClient::SendJsonRequest(
             return false;
         }
 
-        std::wstring fullPath = path;
         DWORD flags = isHttps ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect, method, fullPath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect, method, path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
         if (!hRequest) {
             WinHttpCloseHandle(hConnect);
             WinHttpCloseHandle(hSession);
             return false;
         }
 
-        // Disable HTTP redirects to prevent SSRF / credential leakage to unintended hosts
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
@@ -208,6 +293,27 @@ bool AuthHttpClient::SendJsonRequest(
             headers += L"X-DomainGate-Machine-Key: ";
             headers += _cfg.machineApiKey.str();
             headers += L"\r\n";
+
+            // Mandatory CNG HMAC-SHA256 request signing over timestamp.METHOD.pathAndQuery.sha256(body)
+            std::vector<BYTE> hmacKeyBytes;
+            if (DecodeBase64(_cfg.machineHmacKeyB64.str(), hmacKeyBytes)) {
+                std::string bodyHash;
+                if (ComputeSha256Hex(jsonBodyUtf8, bodyHash)) {
+                    auto nowSec = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    std::string tsStr = std::to_string(nowSec);
+                    std::string methodUtf8 = WideToUtf8(method);
+                    std::string pathUtf8 = WideToUtf8(path);
+                    std::string canonical = tsStr + "." + methodUtf8 + "." + pathUtf8 + "." + bodyHash;
+
+                    std::string sigHex;
+                    if (ComputeHmacSha256Hex(hmacKeyBytes, canonical, sigHex)) {
+                        headers += L"X-DomainGate-Timestamp: " + Utf8ToWide(tsStr) + L"\r\n";
+                        headers += L"X-DomainGate-Signature: " + Utf8ToWide(sigHex) + L"\r\n";
+                    }
+                }
+                SecureZeroMemory(hmacKeyBytes.data(), hmacKeyBytes.size());
+            }
         }
 
         BOOL sent = WinHttpSendRequest(
@@ -219,31 +325,29 @@ bool AuthHttpClient::SendJsonRequest(
             static_cast<DWORD>(jsonBodyUtf8.size()),
             0);
 
-        // Scrub headers containing machine API key immediately after send
         if (!headers.empty()) {
             SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
         }
 
-        bool ok = false;
+        bool transportReachedServer = false;
         if (sent && WinHttpReceiveResponse(hRequest, nullptr)) {
             DWORD statusCode = 0;
             DWORD statusSize = sizeof(statusCode);
             if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
                 outHttpStatus = statusCode;
-                ok = true;
+                transportReachedServer = true;
 
-                // Hard 64 KB response cap
                 constexpr size_t kMaxResp = 64u * 1024u;
                 DWORD avail = 0;
                 while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
                     if (outResponseUtf8.size() + avail > kMaxResp) {
-                        ok = false;
+                        transportReachedServer = false;
                         break;
                     }
                     std::string chunk(avail, '\0');
                     DWORD readBytes = 0;
                     if (!WinHttpReadData(hRequest, chunk.data(), avail, &readBytes)) {
-                        ok = false;
+                        transportReachedServer = false;
                         break;
                     }
                     outResponseUtf8.append(chunk.data(), readBytes);
@@ -256,7 +360,7 @@ bool AuthHttpClient::SendJsonRequest(
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
-        return ok;
+        return transportReachedServer;
     } catch (...) {
         return false;
     }
@@ -265,24 +369,30 @@ bool AuthHttpClient::SendJsonRequest(
 PolicyResponse AuthHttpClient::EvaluatePolicy(
     const std::wstring& domain,
     const std::wstring& username,
-    const std::wstring& machineName,
     const std::wstring& scenario) const noexcept
 {
     PolicyResponse resp;
     try {
         std::string body = "{\"domain\":\"" + JsonEscape(WideToUtf8(domain)) +
             "\",\"username\":\"" + JsonEscape(WideToUtf8(username)) +
-            "\",\"machineName\":\"" + JsonEscape(WideToUtf8(machineName)) +
             "\",\"scenario\":\"" + JsonEscape(WideToUtf8(scenario)) + "\"}";
 
         DWORD status = 0;
         std::string raw;
-        if (!SendJsonRequest(L"POST", L"/api/v1/auth/policy", body, status, raw) || status != 200) {
+        if (!SendJsonRequest(L"POST", L"/api/v1/auth/policy", body, status, raw)) {
+            resp.networkUnreachable = true;
             resp.message = L"Unable to contact DomainGate Authentication Server.";
             return resp;
         }
 
-        resp.transportOk = true;
+        // Server responded over network — HTTP 4xx/5xx is NOT a network outage!
+        resp.networkUnreachable = false;
+        resp.httpStatus = status;
+        if (status != 200) {
+            resp.message = L"DomainGate server returned HTTP error " + std::to_wstring(status) + L".";
+            return resp;
+        }
+
         resp.decision = Utf8ToWide(ExtractJsonString(raw, "decision"));
         resp.message = Utf8ToWide(ExtractJsonString(raw, "message"));
         resp.supportsTotp = (raw.find("\"Totp\"") != std::string::npos);
@@ -297,7 +407,6 @@ VerifyResponse AuthHttpClient::VerifyFactor(
     const std::wstring& username,
     const std::wstring& factor,
     const SecureWString& code,
-    const std::wstring& machineName,
     const std::wstring& scenario) const noexcept
 {
     VerifyResponse resp;
@@ -307,21 +416,22 @@ VerifyResponse AuthHttpClient::VerifyFactor(
             "\",\"username\":\"" + JsonEscape(WideToUtf8(username)) +
             "\",\"factor\":\"" + JsonEscape(WideToUtf8(factor)) +
             "\",\"code\":\"" + JsonEscape(codeUtf8) +
-            "\",\"machineName\":\"" + JsonEscape(WideToUtf8(machineName)) +
             "\",\"scenario\":\"" + JsonEscape(WideToUtf8(scenario)) + "\"}";
 
         if (!codeUtf8.empty()) SecureZeroMemory(codeUtf8.data(), codeUtf8.size());
 
         DWORD status = 0;
         std::string raw;
-        bool sent = SendJsonRequest(L"POST", L"/api/v1/auth/verify", body, status, raw);
+        bool reached = SendJsonRequest(L"POST", L"/api/v1/auth/verify", body, status, raw);
         if (!body.empty()) SecureZeroMemory(body.data(), body.size());
-        if (!sent) {
+        if (!reached) {
+            resp.networkUnreachable = true;
             resp.message = L"Unable to contact DomainGate Authentication Server.";
             return resp;
         }
 
-        resp.transportOk = true;
+        resp.networkUnreachable = false;
+        resp.httpStatus = status;
         resp.succeeded = (status == 200) && ExtractJsonBool(raw, "succeeded");
         resp.decisionToken = Utf8ToWide(ExtractJsonString(raw, "decisionToken"));
         resp.message = Utf8ToWide(ExtractJsonString(raw, "message"));
@@ -335,24 +445,24 @@ VerifyResponse AuthHttpClient::VerifyFactor(
 PushInitResponse AuthHttpClient::InitiatePush(
     const std::wstring& domain,
     const std::wstring& username,
-    const std::wstring& machineName,
     const std::wstring& scenario) const noexcept
 {
     PushInitResponse resp;
     try {
         std::string body = "{\"domain\":\"" + JsonEscape(WideToUtf8(domain)) +
             "\",\"username\":\"" + JsonEscape(WideToUtf8(username)) +
-            "\",\"machineName\":\"" + JsonEscape(WideToUtf8(machineName)) +
             "\",\"scenario\":\"" + JsonEscape(WideToUtf8(scenario)) + "\"}";
 
         DWORD status = 0;
         std::string raw;
         if (!SendJsonRequest(L"POST", L"/api/v1/auth/push/initiate", body, status, raw)) {
+            resp.networkUnreachable = true;
             resp.message = L"Unable to contact DomainGate Authentication Server.";
             return resp;
         }
 
-        resp.transportOk = true;
+        resp.networkUnreachable = false;
+        resp.httpStatus = status;
         resp.succeeded = (status == 200) && ExtractJsonBool(raw, "succeeded");
         resp.challengeId = Utf8ToWide(ExtractJsonString(raw, "challengeId"));
         resp.matchNumber = Utf8ToWide(ExtractJsonString(raw, "matchNumber"));
@@ -361,23 +471,61 @@ PushInitResponse AuthHttpClient::InitiatePush(
     return resp;
 }
 
-PushPollResponse AuthHttpClient::PollPushStatus(
-    const std::wstring& challengeId,
-    const std::wstring& machineName) const noexcept
-{
+PushPollResponse AuthHttpClient::PollPushStatus(const std::wstring& challengeId) const noexcept {
     PushPollResponse resp;
     try {
-        std::wstring path = L"/api/v1/auth/push/" + challengeId + L"/status?machineName=" + machineName;
+        std::wstring path = L"/api/v1/auth/push/" + challengeId + L"/status";
         DWORD status = 0;
         std::string raw;
-        if (!SendJsonRequest(L"GET", path, {}, status, raw) || status != 200) {
+        if (!SendJsonRequest(L"GET", path, {}, status, raw)) {
+            resp.networkUnreachable = true;
             resp.message = L"Unable to query push status.";
             return resp;
         }
 
-        resp.transportOk = true;
+        resp.networkUnreachable = false;
+        resp.httpStatus = status;
+        if (status != 200) {
+            resp.message = L"Push status request rejected.";
+            return resp;
+        }
+
         resp.status = Utf8ToWide(ExtractJsonString(raw, "status"));
         resp.decisionToken = Utf8ToWide(ExtractJsonString(raw, "decisionToken"));
+        resp.message = Utf8ToWide(ExtractJsonString(raw, "message"));
+    } catch (...) {}
+    return resp;
+}
+
+ConsumeDecisionResponse AuthHttpClient::ConsumeDecisionToken(
+    const std::wstring& domain,
+    const std::wstring& username,
+    const std::wstring& scenario,
+    const SecureWString& decisionToken) const noexcept
+{
+    ConsumeDecisionResponse resp;
+    try {
+        std::string tokUtf8 = WideToUtf8(decisionToken.str());
+        std::string body = "{\"domain\":\"" + JsonEscape(WideToUtf8(domain)) +
+            "\",\"username\":\"" + JsonEscape(WideToUtf8(username)) +
+            "\",\"scenario\":\"" + JsonEscape(WideToUtf8(scenario)) +
+            "\",\"decisionToken\":\"" + JsonEscape(tokUtf8) + "\"}";
+
+        if (!tokUtf8.empty()) SecureZeroMemory(tokUtf8.data(), tokUtf8.size());
+
+        DWORD status = 0;
+        std::string raw;
+        bool reached = SendJsonRequest(L"POST", L"/api/v1/auth/decision/consume", body, status, raw);
+        if (!body.empty()) SecureZeroMemory(body.data(), body.size());
+        if (!reached) {
+            resp.networkUnreachable = true;
+            resp.message = L"Unable to verify MFA decision token with server.";
+            return resp;
+        }
+
+        resp.networkUnreachable = false;
+        resp.httpStatus = status;
+        resp.consumed = (status == 200) && ExtractJsonBool(raw, "consumed");
         resp.message = Utf8ToWide(ExtractJsonString(raw, "message"));
     } catch (...) {}
     return resp;

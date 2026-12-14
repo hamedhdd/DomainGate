@@ -54,6 +54,11 @@
           <trueValue><decimal value="1" /></trueValue>
           <falseValue><decimal value="0" /></falseValue>
         </boolean>
+        <boolean id="ApplyCredUiToAllPrompts" valueName="ApplyCredUiToAllPrompts">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <text id="AllowedExtraProviderGuids" valueName="AllowedExtraProviderGuids" maxLength="512" />
       </elements>
     </policy>
 

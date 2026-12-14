@@ -19,9 +19,24 @@ public sealed class ActiveDirectoryOptions
     public int Port { get; set; } = 636;
     public string BaseDn { get; set; } = string.Empty;
     public string DefaultDomain { get; set; } = "CORP";
+    public string DnsDomainName { get; set; } = "corp.local";
     public string? BindUsername { get; set; }
     public string? BindPassword { get; set; }
     public bool UseKerberosServiceAccount { get; set; } = true;
+
+    public bool IsManagedDomain(string? domain)
+    {
+        if (string.IsNullOrWhiteSpace(domain))
+            return false;
+
+        var norm = domain.Trim();
+        if (!string.IsNullOrWhiteSpace(DefaultDomain) && norm.Equals(DefaultDomain.Trim(), StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!string.IsNullOrWhiteSpace(DnsDomainName) && norm.Equals(DnsDomainName.Trim(), StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return false;
+    }
 }
 
 /// <summary>
@@ -45,6 +60,13 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
 
     private AdUserInfo? QueryLdaps(string domain, string username)
     {
+        // Reject local machine accounts or foreign/untrusted domains instead of matching them against our AD domain.
+        if (!_options.IsManagedDomain(domain))
+        {
+            _logger.LogWarning("Rejected AD lookup for unmanaged domain '{Domain}'.", LogSanitizer.NormalizeDomain(domain));
+            return null;
+        }
+
         if (string.IsNullOrWhiteSpace(_options.DomainController) || string.IsNullOrWhiteSpace(_options.BaseDn))
             throw new InvalidOperationException("ActiveDirectory:DomainController and ActiveDirectory:BaseDn must be configured in Ldaps mode.");
 
@@ -173,10 +195,14 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
 
     public Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default)
     {
-        var normDomain = string.IsNullOrWhiteSpace(domain)
-            ? _options.DefaultDomain.ToUpperInvariant()
-            : LogSanitizer.NormalizeDomain(domain);
+        // Enforce the exact same domain boundary check as LDAPS mode: unmanaged/local machine domains return null.
+        if (!_options.IsManagedDomain(domain))
+            return Task.FromResult<AdUserInfo?>(null);
+
+        var normDomain = _options.DefaultDomain.ToUpperInvariant();
         var normUser = LogSanitizer.NormalizeUsername(username);
+        if (string.IsNullOrWhiteSpace(normUser) || normUser.StartsWith("unknown", StringComparison.OrdinalIgnoreCase))
+            return Task.FromResult<AdUserInfo?>(null);
 
         var groups = new List<string> { "Domain Users", "MFA-Users" };
         if (normUser.Contains("admin", StringComparison.OrdinalIgnoreCase))
@@ -185,7 +211,7 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
         var info = new AdUserInfo(
             normDomain,
             normUser,
-            $"{normUser}@{normDomain.ToLowerInvariant()}.local",
+            $"{normUser}@{_options.DnsDomainName.ToLowerInvariant()}",
             normUser,
             $"CN={normUser},OU=Users,DC={normDomain.ToLowerInvariant()},DC=local",
             groups,

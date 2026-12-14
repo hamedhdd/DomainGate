@@ -142,8 +142,18 @@ public sealed class AdminAccount
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Username { get; set; } = string.Empty;
     public string PasswordHash { get; set; } = string.Empty;
-    public string Role { get; set; } = "Admin";
+    public string Role { get; set; } = "Operator"; // SuperAdmin | Operator | Auditor
     public bool IsActive { get; set; } = true;
+    public int FailedAttempts { get; set; }
+    public DateTimeOffset? LockoutUntilUtc { get; set; }
+
+    // Mandatory Admin TOTP MFA state
+    public string? EncryptedTotpSecretBase64 { get; set; }
+    public string? TotpNonceBase64 { get; set; }
+    public string? TotpTagBase64 { get; set; }
+    public bool IsMfaEnrolled { get; set; }
+    public long TotpLastUsedTimeStep { get; set; } = -1;
+
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastLoginAtUtc { get; set; }
 }

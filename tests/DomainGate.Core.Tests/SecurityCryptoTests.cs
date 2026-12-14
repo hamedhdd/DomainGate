@@ -92,14 +92,19 @@ public sealed class SecurityCryptoTests
     }
 
     [Fact]
-    public void HmacDecisionToken_Validates_Bound_Context_And_Rejects_CrossMachine_Replay()
+    public void HmacDecisionToken_Validates_SingleUse_Context_And_Rejects_Replay_Or_CrossContext()
     {
         var svc = new HmacDecisionTokenService(RandomNumberGenerator.GetBytes(32), TimeSpan.FromSeconds(60));
         var (token, _) = svc.IssueDecisionToken("CORP", "jdoe", "WKSTN-01", LogonScenario.InteractiveLogon, MfaFactorType.Totp);
 
-        Assert.True(svc.ValidateDecisionToken(token, "CORP", "jdoe", "WKSTN-01"));
-        Assert.False(svc.ValidateDecisionToken(token, "CORP", "jdoe", "WKSTN-02"));
-        Assert.False(svc.ValidateDecisionToken(token, "CORP", "admin", "WKSTN-01"));
+        Assert.True(svc.ValidateDecisionToken(token, "CORP", "jdoe", "WKSTN-01", LogonScenario.InteractiveLogon));
+        Assert.False(svc.ValidateDecisionToken(token, "CORP", "jdoe", "WKSTN-02", LogonScenario.InteractiveLogon));
+        Assert.False(svc.ValidateDecisionToken(token, "CORP", "admin", "WKSTN-01", LogonScenario.InteractiveLogon));
+        Assert.False(svc.ValidateDecisionToken(token, "CORP", "jdoe", "WKSTN-01", LogonScenario.UacElevation));
+
+        // Single-use consumption succeeds once, then replay is strictly rejected
+        Assert.True(svc.ConsumeDecisionToken(token, "CORP", "jdoe", "WKSTN-01", LogonScenario.InteractiveLogon));
+        Assert.False(svc.ConsumeDecisionToken(token, "CORP", "jdoe", "WKSTN-01", LogonScenario.InteractiveLogon));
     }
 
     [Fact]

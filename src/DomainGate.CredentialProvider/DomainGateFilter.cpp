@@ -1,7 +1,7 @@
 #include "DomainGateFilter.h"
 #include "Config.h"
 #include "Guids.h"
-#include <shlwapi.h>
+#include <wincred.h>
 
 namespace DomainGate {
 
@@ -38,7 +38,7 @@ IFACEMETHODIMP DomainGateFilter::QueryInterface(REFIID riid, void** ppv) noexcep
 
 IFACEMETHODIMP DomainGateFilter::Filter(
     CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
-    DWORD /*dwFlags*/,
+    DWORD dwFlags,
     GUID* rgclsidProviders,
     BOOL* rgbAllow,
     DWORD cProviders) noexcept
@@ -48,35 +48,49 @@ IFACEMETHODIMP DomainGateFilter::Filter(
     try {
         ProviderConfig cfg = ConfigLoader::Load();
 
-        // Optional Safe Mode recovery bypass
+        // Optional Safe Mode recovery bypass (must be backed by BitLocker + UEFI password + LAPS)
         if (cfg.allowSafeModeBypass && GetSystemMetrics(SM_CLEANBOOT) != 0) {
             return S_OK;
         }
 
-        bool shouldFilter = false;
+        bool shouldEnforce = false;
         switch (cpus) {
-            case CPUS_LOGON:
-                shouldFilter = cfg.enableForLogon;
+            case CPUS_LOGON: {
+                const bool isRdp = (GetSystemMetrics(SM_REMOTESESSION) != 0);
+                shouldEnforce = isRdp ? cfg.enableForRdp : cfg.enableForLogon;
                 break;
+            }
             case CPUS_UNLOCK_WORKSTATION:
-                shouldFilter = cfg.enableForUnlock;
+                shouldEnforce = cfg.enableForUnlock;
                 break;
             case CPUS_CREDUI:
-                shouldFilter = cfg.enableForUac;
+                // Scope CredUI strictly to UAC administrator elevation prompts (CREDUIWIN_ENUMERATE_ADMINS)
+                // unless an administrator explicitly opts in to filtering all generic CredUI prompts.
+                shouldEnforce = cfg.enableForUac &&
+                    (cfg.applyCredUiToAllPrompts || ((dwFlags & CREDUIWIN_ENUMERATE_ADMINS) != 0));
                 break;
             default:
-                shouldFilter = false;
+                shouldEnforce = false;
                 break;
         }
 
-        if (!shouldFilter) {
+        if (!shouldEnforce) {
             return S_OK;
         }
 
+        // STRICT ALLOWLIST: disable all non-DomainGate providers (Password, Windows Hello PIN/Biometrics,
+        // Picture Password, Smartcard, and third-party tiles) unless explicitly allowlisted via GPO.
         for (DWORD i = 0; i < cProviders; ++i) {
-            if (IsEqualGUID(rgclsidProviders[i], CLSID_WindowsPasswordCredentialProvider)) {
-                rgbAllow[i] = FALSE;
+            bool allowed = IsEqualGUID(rgclsidProviders[i], CLSID_DomainGateCredentialProvider);
+            if (!allowed) {
+                for (const GUID& extra : cfg.allowedExtraProviders) {
+                    if (IsEqualGUID(rgclsidProviders[i], extra)) {
+                        allowed = true;
+                        break;
+                    }
+                }
             }
+            rgbAllow[i] = allowed ? TRUE : FALSE;
         }
         return S_OK;
     } catch (...) {
@@ -88,6 +102,8 @@ IFACEMETHODIMP DomainGateFilter::UpdateRemoteCredential(
     const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* /*pcpcsIn*/,
     CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* /*pcpcsOut*/) noexcept
 {
+    // Note: RDP with Network Level Authentication (CredSSP) authenticates before LogonUI runs on the RDS host.
+    // Enforce MFA for NLA RDP via RD Gateway / NPS RADIUS or Phase 2 PKINIT (SMARTCARD_REQUIRED).
     return E_NOTIMPL;
 }
 

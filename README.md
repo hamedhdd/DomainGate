@@ -2,7 +2,7 @@
 
 **DomainGate** is an on-premises, domain-wide multi-factor authentication (MFA) platform for **Windows and Active Directory**, inspired by **REINER SCT Login**.
 
-- **Phase 1 (Shipped in v1.0.0):** Enterprise **Password + 2FA** across Interactive Windows Logon, Workstation Unlock, Remote Desktop (RDP), and UAC Elevation (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI`) with **TOTP (RFC 6238)**, **Push Approval with 2-Digit Number Matching**, and **Single-Use Recovery Codes**.
+- **Phase 1 (Shipped in v1.1.0):** Enterprise **Password + 2FA** across Interactive Windows Logon, Workstation Unlock, non-NLA Remote Desktop (RDP), and UAC Elevation (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI` with `CREDUIWIN_ENUMERATE_ADMINS`) with **TOTP (RFC 6238)**, **Push Approval with 2-Digit Number Matching**, and **Single-Use Recovery Codes**.
 - **Phase 2 (Architected Upgrade Seam):** Clean `IPkinitCertificateIssuer` and `AuthCompletionMode.PkinitCertificateIssued` interfaces ready for AD CS Enrollment Agent short-lived smartcard certificates (`SMARTCARD_REQUIRED` + Kerberos PKINIT) to transition to true domain-wide passwordless authentication.
 
 ---
@@ -51,15 +51,16 @@ dotnet test DomainGate.sln
 powershell -ExecutionPolicy Bypass -File src\DomainGate.CredentialProvider\build-native.ps1 -Configuration Release
 ```
 Outputs:
-- `out\native\Release\DomainGateCP.dll`
-- `out\native\Release\DomainGate.CpTestHarness.exe`
+- `out\native\Release\DomainGateCP.dll` *(Production DLL — zero test hooks, strict HTTPS + CNG HMAC-SHA256)*
+- `out\native\TestBuild\DomainGateCP.Test.dll` *(Test-only DLL compiled with `DOMAINGATE_ENABLE_TEST_HOOKS`)*
+- `out\native\TestBuild\DomainGate.CpTestHarness.exe`
 
 ### 3. Build the Domain-Deployable WiX v5 MSI Installer
 ```powershell
 powershell -ExecutionPolicy Bypass -File deploy\msi\build-msi.ps1
 ```
 Output:
-- `dist\DomainGateEndpoint-1.0.0-x64.msi`
+- `dist\DomainGateEndpoint-1.1.0-x64.msi`
 
 ### 4. Run `DomainGate.Server` Locally
 ```powershell
@@ -96,12 +97,12 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
    - **Failure Mode:** Keep **Fail-Closed** (`FailOpenOnServerError = 0`) in production.
 3. **Deploy MSI Silently:**
    ```powershell
-   msiexec /i DomainGateEndpoint-1.0.0-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
+   msiexec /i DomainGateEndpoint-1.1.0-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
    ```
-4. **Register Machine Key (if not using mTLS):**
+4. **Register Machine Key & Mandatory HMAC Signing Key (if not using mTLS):**
    ```powershell
    Import-Module "C:\Program Files\DomainGate\PowerShell\DomainGate.psd1"
-   Register-DomainGateMachine -ServerUrl "https://mfa.corp.local:8443" -MachineApiKey "<key-from-console>"
+   Register-DomainGateMachine -ServerUrl "https://mfa.corp.local:8443" -MachineApiKey "<api-key-from-console>" -MachineHmacKey "<hmac-base64-from-console>"
    Get-DomainGateStatus
    Test-DomainGateConnection
    ```
@@ -114,7 +115,7 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
 
 ## Security Boundaries & Hardening Checklist
 
-- **Phase 1 vs. Phase 2:** Phase 1 Credential Provider enforces 2FA on interactive UI logons (Console, Unlock, UAC, non-NLA RDP). Non-interactive network logons (SMB, WinRM, LDAP) remain password-authenticated until Phase 2 PKINIT (`SMARTCARD_REQUIRED`) is enabled.
-- **Physical Safe Mode:** Pair DomainGate endpoints with BitLocker, UEFI/BIOS passwords, and Windows LAPS to prevent physical Safe Mode bypasses.
-- **Native Hardening:** `DomainGateCP.dll` compiles with `/W4 /WX /GS /guard:cf /sdl /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA`, enforces strict TLS 1.2/1.3 without certificate-bypass flags, validates AD passwords via `LogonUserW` before dispatching Push notifications, and scrubs secrets with `SecureZeroMemory`.
+- **Phase 1 vs. Phase 2 & NLA RDP:** Phase 1 Credential Provider uses strict allowlist filtering (blocking Windows Password, Hello PIN/Biometrics, Smartcard, and unapproved tiles) for interactive Console, Unlock, UAC (`CREDUIWIN_ENUMERATE_ADMINS`), and non-NLA RDP. Because RDP with **Network Level Authentication (CredSSP)** authenticates before `LogonUI` runs on the target host and AD accounts still have passwords, enforce NLA RDP MFA via RD Gateway / NPS RADIUS or migrate to **Phase 2 PKINIT (`SMARTCARD_REQUIRED`)**, which also eliminates non-interactive SMB/WinRM/LDAP password bypasses.
+- **Admin Console Security:** Enforces mandatory Admin TOTP MFA enrollment/step-up with session token rotation, 5-attempt / 15-minute per-account lockout, CSRF headers, and `SuperAdmin` / `Operator` / `Auditor` RBAC.
+- **Native Hardening:** Production `DomainGateCP.dll` contains zero test hooks, compiles with `/W4 /WX /GS /guard:cf /sdl /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA`, signs every API-key request with Windows CNG HMAC-SHA256, verifies single-use decision tokens server-side (`/api/v1/auth/decision/consume`), keeps HTTP 4xx/5xx strictly fail-closed even in fail-open pilot mode, and scrubs secrets via `SecureZeroMemory`.
 - **Secrets at Rest:** TOTP seeds and machine HMAC secrets are AES-256-GCM encrypted using HKDF-separated keys protected via Windows DPAPI (`LocalMachine`) or cluster KEK; recovery codes, device tokens, and admin passwords use Argon2id (`m=32 MiB, t=2, p=1`).

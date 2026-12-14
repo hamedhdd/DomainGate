@@ -32,6 +32,7 @@ DomainGateCredential::~DomainGateCredential() noexcept {
     }
     _password.scrub();
     _mfaCode.scrub();
+    _approvedPush.Clear();
     DllRelease();
 }
 
@@ -93,6 +94,8 @@ IFACEMETHODIMP DomainGateCredential::SetSelected(BOOL* pbAutoLogon) noexcept {
 
 IFACEMETHODIMP DomainGateCredential::SetDeselected() noexcept {
     StopPushThread();
+    std::lock_guard<std::mutex> lock(_mutex);
+    _approvedPush.Clear();
     return S_OK;
 }
 
@@ -112,7 +115,6 @@ IFACEMETHODIMP DomainGateCredential::GetFieldState(
             *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
             return S_OK;
         case FID_USERNAME:
-            // Show username input only on manual ("Other user" / UAC) tile without a bound user SID
             *pcpfs = _userSid.empty() ? CPFS_DISPLAY_IN_SELECTED_TILE : CPFS_HIDDEN;
             *pcpfis = _userSid.empty() ? CPFIS_FOCUSED : CPFIS_NONE;
             return S_OK;
@@ -138,7 +140,7 @@ IFACEMETHODIMP DomainGateCredential::GetStringValue(DWORD dwFieldID, PWSTR* ppsz
             case FID_LARGE_TEXT:     return AllocCoTaskString(_displayName, ppsz);
             case FID_SMALL_TEXT:     return AllocCoTaskString(_statusText, ppsz);
             case FID_USERNAME:       return AllocCoTaskString(_username, ppsz);
-            case FID_PASSWORD:       return AllocCoTaskString(L"", ppsz); // Never echo stored password back to UI
+            case FID_PASSWORD:       return AllocCoTaskString(L"", ppsz);
             case FID_MFA_CODE:       return AllocCoTaskString(_mfaCode.str(), ppsz);
             case FID_SEND_PUSH_LINK: return AllocCoTaskString(L"Send Push Approval", ppsz);
             default:                 return E_INVALIDARG;
@@ -177,15 +179,23 @@ IFACEMETHODIMP DomainGateCredential::GetComboBoxValueAt(DWORD /*dwFieldID*/, DWO
 
 IFACEMETHODIMP DomainGateCredential::SetStringValue(DWORD dwFieldID, PCWSTR psz) noexcept {
     try {
-        std::lock_guard<std::mutex> lock(_mutex);
         std::wstring val = psz ? psz : L"";
         if (val.size() > 512) return E_INVALIDARG;
 
+        // SECURITY: Any change to username or password immediately cancels any pending push thread
+        // and clears any previously approved push token to prevent cross-user MFA reuse on "Other user" tiles.
+        if (dwFieldID == FID_USERNAME || dwFieldID == FID_PASSWORD) {
+            StopPushThread();
+        }
+
+        std::lock_guard<std::mutex> lock(_mutex);
         switch (dwFieldID) {
             case FID_USERNAME:
+                _approvedPush.Clear();
                 _username = std::move(val);
                 return S_OK;
             case FID_PASSWORD:
+                _approvedPush.Clear();
                 _password.assign(val);
                 if (!val.empty()) SecureZeroMemory(val.data(), val.size() * sizeof(wchar_t));
                 return S_OK;
@@ -237,26 +247,30 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
             std::lock_guard<std::mutex> lock(_mutex);
             ParseDomainAndUser(_username, domain, user);
             pwdCopy.assign(_password.str());
-            _approvedPushToken.clear();
+            _approvedPush.Clear();
         }
 
-        if (user.empty() || (!_cfg.skipPasswordPreCheck && pwdCopy.empty())) {
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
+        const bool skipPwd = _cfg.skipPasswordPreCheck;
+#else
+        constexpr bool skipPwd = false;
+#endif
+
+        if (user.empty() || (!skipPwd && pwdCopy.empty())) {
             UpdateStatusText(L"Enter your username and password first, then click Send Push Approval.");
             return S_OK;
         }
 
-        // Security control: verify Windows/AD password BEFORE dispatching Push to eliminate unauthenticated push bombing.
-        if (!_cfg.skipPasswordPreCheck && !VerifyWindowsPassword(domain, user, pwdCopy)) {
+        if (!skipPwd && !VerifyWindowsPassword(domain, user, pwdCopy)) {
             UpdateStatusText(L"Invalid username or password.");
             return S_OK;
         }
 
         AuthHttpClient client(_cfg);
-        std::wstring machine = ConfigLoader::GetLocalMachineName();
         std::wstring scenario = ScenarioToApiString();
 
-        PushInitResponse init = client.InitiatePush(domain, user, machine, scenario);
-        if (!init.transportOk || !init.succeeded) {
+        PushInitResponse init = client.InitiatePush(domain, user, scenario);
+        if (init.networkUnreachable || !init.succeeded) {
             UpdateStatusText(init.message.empty() ? L"Unable to initiate Push approval." : init.message);
             return S_OK;
         }
@@ -268,22 +282,34 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
         ProviderConfig cfgCopy = _cfg.Clone();
 
         AddRef(); // Keep COM object alive for worker thread lifetime
-        _pushThread = std::thread([this, cfgCopy = std::move(cfgCopy), challengeId, machine]() noexcept {
+        _pushThread = std::thread([this, cfgCopy = std::move(cfgCopy), challengeId, domain, user, scenario]() noexcept {
             AuthHttpClient pollClient(cfgCopy);
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(62);
             while (!_cancelPush.load() && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
                 if (_cancelPush.load()) break;
 
-                PushPollResponse st = pollClient.PollPushStatus(challengeId, machine);
-                if (!st.transportOk) continue;
+                PushPollResponse st = pollClient.PollPushStatus(challengeId);
+                if (st.networkUnreachable || st.httpStatus != 200) continue;
 
                 if (st.status == L"Approved" && !st.decisionToken.empty()) {
+                    bool identityStillMatches = false;
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
-                        _approvedPushToken = st.decisionToken;
+                        std::wstring curDomain, curUser;
+                        ParseDomainAndUser(_username, curDomain, curUser);
+                        if (_wcsicmp(curDomain.c_str(), domain.c_str()) == 0 &&
+                            _wcsicmp(curUser.c_str(), user.c_str()) == 0) {
+                            _approvedPush.token.assign(st.decisionToken);
+                            _approvedPush.domain = domain;
+                            _approvedPush.username = user;
+                            _approvedPush.scenario = scenario;
+                            identityStillMatches = true;
+                        }
                     }
-                    UpdateStatusText(L"Push approved. Submit to complete Windows sign-in.");
+                    if (identityStillMatches) {
+                        UpdateStatusText(L"Push approved. Submit to complete Windows sign-in.");
+                    }
                     break;
                 }
                 if (st.status == L"Denied") {
@@ -321,24 +347,35 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
     if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
     try {
-        std::wstring domain, user, approvedPushToken;
-        SecureWString password, mfaCode;
+        std::wstring domain, user;
+        std::wstring scenario = ScenarioToApiString();
+        SecureWString password, mfaCode, pushDecisionToken;
+        bool hasMatchingPush = false;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             ParseDomainAndUser(_username, domain, user);
             password.assign(_password.str());
             mfaCode.assign(_mfaCode.str());
-            approvedPushToken = _approvedPushToken;
+            if (_approvedPush.Matches(domain, user, scenario)) {
+                pushDecisionToken.assign(_approvedPush.token.str());
+                hasMatchingPush = true;
+            }
         }
 
-        if (user.empty() || (!_cfg.skipPasswordPreCheck && password.empty())) {
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
+        const bool skipPwd = _cfg.skipPasswordPreCheck;
+#else
+        constexpr bool skipPwd = false;
+#endif
+
+        if (user.empty() || (!skipPwd && password.empty())) {
             if (ppszOptionalStatusText) AllocCoTaskString(L"Enter your username and password.", ppszOptionalStatusText);
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
             return S_OK;
         }
 
-        // Step 1: Verify AD/Windows password BEFORE invoking MFA server (defeats push bombing & username enumeration)
-        if (!_cfg.skipPasswordPreCheck && !VerifyWindowsPassword(domain, user, password)) {
+        // Step 1: Verify AD/Windows password BEFORE contacting MFA server
+        if (!skipPwd && !VerifyWindowsPassword(domain, user, password)) {
             if (ppszOptionalStatusText) AllocCoTaskString(L"Invalid username or password.", ppszOptionalStatusText);
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
             return S_OK;
@@ -346,19 +383,23 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
 
         // Step 2: Query Central Auth Server policy
         AuthHttpClient client(_cfg);
-        std::wstring machine = ConfigLoader::GetLocalMachineName();
-        std::wstring scenario = ScenarioToApiString();
-        PolicyResponse policy = client.EvaluatePolicy(domain, user, machine, scenario);
+        PolicyResponse policy = client.EvaluatePolicy(domain, user, scenario);
 
         bool mfaSatisfied = false;
-        if (!policy.transportOk) {
+        if (policy.networkUnreachable) {
+            // Pilot Fail-Open applies ONLY on genuine network unreachability — NEVER on HTTP 4xx/5xx errors.
             if (_cfg.failOpenOnServerError) {
-                mfaSatisfied = true; // Only if administrator explicitly enabled pilot fail-open
+                mfaSatisfied = true;
             } else {
                 if (ppszOptionalStatusText) AllocCoTaskString(L"DomainGate MFA server unreachable (fail-closed).", ppszOptionalStatusText);
                 if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
                 return S_OK;
             }
+        } else if (policy.httpStatus != 200) {
+            // HTTP 401/403/500 (e.g. invalid machine key or LDAP error) ALWAYS fails closed even if FailOpenOnServerError=1.
+            if (ppszOptionalStatusText) AllocCoTaskString(policy.message.empty() ? L"DomainGate server error (fail-closed)." : policy.message, ppszOptionalStatusText);
+            if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+            return S_OK;
         } else if (policy.decision == L"Bypass") {
             mfaSatisfied = true;
         } else if (policy.decision == L"Deny" || policy.decision == L"EnrollRequired") {
@@ -366,17 +407,18 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
             return S_OK;
         } else if (policy.decision == L"RequireMfa") {
-            if (!approvedPushToken.empty()) {
-                mfaSatisfied = true;
+            SecureWString decisionTokenToConsume;
+
+            if (hasMatchingPush) {
+                decisionTokenToConsume.assign(pushDecisionToken.str());
             } else if (!mfaCode.empty()) {
-                // Auto-detect TOTP (6..8 digits) vs Recovery Code (alphanumeric)
                 bool allDigits = (mfaCode.size() >= 6 && mfaCode.size() <= 8) &&
                     std::all_of(mfaCode.str().begin(), mfaCode.str().end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
                 std::wstring factor = allDigits ? L"Totp" : L"RecoveryCode";
 
-                VerifyResponse vr = client.VerifyFactor(domain, user, factor, mfaCode, machine, scenario);
-                if (vr.transportOk && vr.succeeded) {
-                    mfaSatisfied = true;
+                VerifyResponse vr = client.VerifyFactor(domain, user, factor, mfaCode, scenario);
+                if (!vr.networkUnreachable && vr.succeeded && !vr.decisionToken.empty()) {
+                    decisionTokenToConsume.assign(vr.decisionToken);
                 } else {
                     if (ppszOptionalStatusText) AllocCoTaskString(vr.message.empty() ? L"MFA verification failed." : vr.message, ppszOptionalStatusText);
                     if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
@@ -387,8 +429,21 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
                 if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_WARNING;
                 return S_OK;
             }
+
+            // Step 3: Server-side single-use verification & consumption bound to (domain, user, authenticatedMachine, scenario)
+            ConsumeDecisionResponse consumed = client.ConsumeDecisionToken(domain, user, scenario, decisionTokenToConsume);
+            if (!consumed.networkUnreachable && consumed.consumed) {
+                mfaSatisfied = true;
+            } else {
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    _approvedPush.Clear();
+                }
+                if (ppszOptionalStatusText) AllocCoTaskString(consumed.message.empty() ? L"MFA decision token verification failed." : consumed.message, ppszOptionalStatusText);
+                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                return S_OK;
+            }
         } else {
-            // Unknown decision -> fail closed
             if (ppszOptionalStatusText) AllocCoTaskString(L"Unexpected MFA policy response.", ppszOptionalStatusText);
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
             return S_OK;
@@ -398,7 +453,7 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             return S_OK;
         }
 
-        // Step 3: Serialize Kerberos logon buffer safely and zeroize stored secrets
+        // Step 4: Serialize Kerberos logon buffer safely and zeroize stored secrets
         DWORD authPkg = 0;
         HRESULT hr = ResolveNegotiateAuthPackage(&authPkg);
         if (FAILED(hr)) {
@@ -423,7 +478,7 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             std::lock_guard<std::mutex> lock(_mutex);
             _password.scrub();
             _mfaCode.scrub();
-            _approvedPushToken.clear();
+            _approvedPush.Clear();
         }
 
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
@@ -452,7 +507,7 @@ IFACEMETHODIMP DomainGateCredential::GetUserSid(PWSTR* sid) noexcept {
     if (!sid) return E_POINTER;
     *sid = nullptr;
     if (_userSid.empty()) {
-        return S_FALSE; // Manual user tile ("Other user" / UAC)
+        return S_FALSE;
     }
     return AllocCoTaskString(_userSid, sid);
 }

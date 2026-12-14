@@ -61,6 +61,7 @@ public static class InfrastructureServiceCollectionExtensions
             Port = int.TryParse(adSec["Port"], out int p) ? p : 636,
             BaseDn = adSec["BaseDn"] ?? string.Empty,
             DefaultDomain = adSec["DefaultDomain"] ?? "CORP",
+            DnsDomainName = adSec["DnsDomainName"] ?? "corp.local",
             BindUsername = adSec["BindUsername"],
             BindPassword = adSec["BindPassword"],
             UseKerberosServiceAccount = !bool.TryParse(adSec["UseKerberosServiceAccount"], out bool useKerb) || useKerb

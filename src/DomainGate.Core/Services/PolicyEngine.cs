@@ -4,7 +4,10 @@ using DomainGate.Core.Models;
 namespace DomainGate.Core.Services;
 
 /// <summary>
-/// Evaluates domain-wide MFA policy rules against AD group membership, OU path, logon scenario, and break-glass exemptions.
+/// Evaluates domain-wide MFA policy rules strictly fail-closed:
+/// - Unresolved accounts (unknown domain, local machine accounts, or AD lookup null) are NEVER bypassed.
+/// - Disabled AD or local accounts are always denied.
+/// - Accounts outside any matching rule are denied by default (no implicit bypass on rule miss).
 /// </summary>
 public sealed class PolicyEngine : IPolicyEngine
 {
@@ -30,6 +33,12 @@ public sealed class PolicyEngine : IPolicyEngine
         var domain = LogSanitizer.NormalizeDomain(request.Domain);
         var username = LogSanitizer.NormalizeUsername(request.Username);
 
+        if (string.IsNullOrWhiteSpace(domain) || string.IsNullOrWhiteSpace(username))
+        {
+            await WriteAuditAsync(request, "PolicyEvaluated", "Denied", "Missing domain or username.", ct);
+            return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], null, "Authentication denied by policy.");
+        }
+
         var adUser = await _adService.ResolveUserAsync(domain, username, ct);
         var localUser = await _users.FindByDomainUserAsync(domain, username, ct);
         var rules = await _policies.ListEnabledOrderedAsync(ct);
@@ -40,19 +49,46 @@ public sealed class PolicyEngine : IPolicyEngine
             return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], null, "Authentication denied by policy.");
         }
 
+        if (adUser is not null && !adUser.IsEnabled)
+        {
+            await WriteAuditAsync(request, "PolicyEvaluated", "Denied", "Account disabled in Active Directory.", ct);
+            return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], null, "Authentication denied by policy.");
+        }
+
+        // Unresolved user (local machine account, foreign/untrusted domain, or non-existent AD user):
+        // NEVER implicitly bypass MFA! Only explicit local break-glass or enrolled MFA is permitted.
+        if (adUser is null)
+        {
+            if (localUser is not null && localUser.IsBreakGlass)
+            {
+                await WriteAuditAsync(request, "PolicyEvaluated", "BypassBreakGlass", "Unresolved directory user explicitly marked as local break-glass.", ct);
+                return new PolicyEvaluationResult(PolicyDecision.Bypass, AuthCompletionMode.PasswordValidated, [], "BreakGlass", "Break-glass account exempt from MFA.");
+            }
+
+            var localFactors = GetAvailableFactors(localUser);
+            if (localFactors.Count > 0)
+            {
+                await WriteAuditAsync(request, "PolicyEvaluated", "RequireMfa", "Unresolved directory user forced through enrolled MFA factors.", ct);
+                return new PolicyEvaluationResult(PolicyDecision.RequireMfa, localUser!.PreferredCompletionMode, localFactors, "UnresolvedEnforceMfa", "Multi-factor authentication required.");
+            }
+
+            await WriteAuditAsync(request, "PolicyEvaluated", "Denied", "User could not be resolved in Active Directory (fail-closed).", ct);
+            return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], null, "Account is not authorized for domain MFA bypass.");
+        }
+
         var matchedRule = FindMatchingRule(rules, adUser);
         if (matchedRule is null)
         {
-            // Default fail-closed if no explicit bypass rule exists and rules table is empty;
-            // otherwise if rules exist and none match, no MFA rule applies for this user scope.
-            if (rules.Count == 0)
+            // Strict fail-closed: unmatched users are NEVER implicitly bypassed.
+            var fallbackFactors = GetAvailableFactors(localUser);
+            if (fallbackFactors.Count > 0)
             {
-                await WriteAuditAsync(request, "PolicyEvaluated", "Denied", "No active policy rules configured (fail-closed).", ct);
-                return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], null, "Authentication denied by policy.");
+                await WriteAuditAsync(request, "PolicyEvaluated", "RequireMfa", "No scoped rule matched; forcing MFA (fail-closed).", ct);
+                return new PolicyEvaluationResult(PolicyDecision.RequireMfa, localUser!.PreferredCompletionMode, fallbackFactors, "DefaultFailClosed", "Multi-factor authentication required.");
             }
 
-            await WriteAuditAsync(request, "PolicyEvaluated", "Bypass", "User outside scoped MFA policy rules.", ct);
-            return new PolicyEvaluationResult(PolicyDecision.Bypass, AuthCompletionMode.PasswordValidated, [], null, "No MFA policy matched.");
+            await WriteAuditAsync(request, "PolicyEvaluated", "Denied", "No policy rule matched and no MFA factors enrolled (fail-closed).", ct);
+            return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], null, "Authentication denied by policy.");
         }
 
         if (matchedRule.BypassBreakGlass && (localUser?.IsBreakGlass == true))
@@ -63,7 +99,7 @@ public sealed class PolicyEngine : IPolicyEngine
 
         if (!RequiresMfaForScenario(matchedRule, request.Scenario))
         {
-            await WriteAuditAsync(request, "PolicyEvaluated", "BypassScenario", $"Rule '{matchedRule.Name}' does not require MFA for {request.Scenario}.", ct);
+            await WriteAuditAsync(request, "PolicyEvaluated", "BypassScenario", $"Rule '{matchedRule.Name}' explicitly exempts {request.Scenario}.", ct);
             return new PolicyEvaluationResult(PolicyDecision.Bypass, AuthCompletionMode.PasswordValidated, [], matchedRule.Name, "Scenario exempt by policy.");
         }
 
@@ -86,16 +122,16 @@ public sealed class PolicyEngine : IPolicyEngine
         return new PolicyEvaluationResult(PolicyDecision.RequireMfa, completionMode, availableFactors, matchedRule.Name, "Multi-factor authentication required.");
     }
 
-    private static DomainPolicyRule? FindMatchingRule(IReadOnlyList<DomainPolicyRule> orderedRules, AdUserInfo? adUser)
+    private static DomainPolicyRule? FindMatchingRule(IReadOnlyList<DomainPolicyRule> orderedRules, AdUserInfo adUser)
     {
         foreach (var rule in orderedRules)
         {
             bool groupMatch = string.IsNullOrWhiteSpace(rule.TargetAdGroup)
                 || rule.TargetAdGroup.Trim() == "*"
-                || (adUser?.MemberOfGroups.Any(g => g.Equals(rule.TargetAdGroup.Trim(), StringComparison.OrdinalIgnoreCase)) == true);
+                || adUser.MemberOfGroups.Any(g => g.Equals(rule.TargetAdGroup.Trim(), StringComparison.OrdinalIgnoreCase));
 
             bool ouMatch = string.IsNullOrWhiteSpace(rule.TargetOuDn)
-                || (adUser?.DistinguishedName?.EndsWith(rule.TargetOuDn.Trim(), StringComparison.OrdinalIgnoreCase) == true);
+                || (adUser.DistinguishedName?.EndsWith(rule.TargetOuDn.Trim(), StringComparison.OrdinalIgnoreCase) == true);
 
             if (groupMatch && ouMatch)
                 return rule;

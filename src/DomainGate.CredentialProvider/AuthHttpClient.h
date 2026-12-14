@@ -2,13 +2,13 @@
 
 #include "Config.h"
 #include <string>
-#include <vector>
 
 namespace DomainGate {
 
 struct PolicyResponse {
-    bool transportOk = false;
-    std::wstring decision;     // "RequireMfa", "Bypass", "EnrollRequired", "Deny"
+    bool networkUnreachable = true; // True ONLY on WinHTTP network/transport failure (never on HTTP 4xx/5xx)
+    DWORD httpStatus = 0;
+    std::wstring decision;          // "RequireMfa", "Bypass", "EnrollRequired", "Deny"
     std::wstring message;
     bool supportsTotp = false;
     bool supportsPush = false;
@@ -16,14 +16,16 @@ struct PolicyResponse {
 };
 
 struct VerifyResponse {
-    bool transportOk = false;
+    bool networkUnreachable = true;
+    DWORD httpStatus = 0;
     bool succeeded = false;
     std::wstring decisionToken;
     std::wstring message;
 };
 
 struct PushInitResponse {
-    bool transportOk = false;
+    bool networkUnreachable = true;
+    DWORD httpStatus = 0;
     bool succeeded = false;
     std::wstring challengeId;
     std::wstring matchNumber;
@@ -31,9 +33,17 @@ struct PushInitResponse {
 };
 
 struct PushPollResponse {
-    bool transportOk = false;
+    bool networkUnreachable = true;
+    DWORD httpStatus = 0;
     std::wstring status; // "Pending", "Approved", "Denied", "Expired", "FailedMatch"
     std::wstring decisionToken;
+    std::wstring message;
+};
+
+struct ConsumeDecisionResponse {
+    bool networkUnreachable = true;
+    DWORD httpStatus = 0;
+    bool consumed = false;
     std::wstring message;
 };
 
@@ -44,7 +54,6 @@ public:
     PolicyResponse EvaluatePolicy(
         const std::wstring& domain,
         const std::wstring& username,
-        const std::wstring& machineName,
         const std::wstring& scenario) const noexcept;
 
     VerifyResponse VerifyFactor(
@@ -52,18 +61,21 @@ public:
         const std::wstring& username,
         const std::wstring& factor,
         const SecureWString& code,
-        const std::wstring& machineName,
         const std::wstring& scenario) const noexcept;
 
     PushInitResponse InitiatePush(
         const std::wstring& domain,
         const std::wstring& username,
-        const std::wstring& machineName,
         const std::wstring& scenario) const noexcept;
 
     PushPollResponse PollPushStatus(
-        const std::wstring& challengeId,
-        const std::wstring& machineName) const noexcept;
+        const std::wstring& challengeId) const noexcept;
+
+    ConsumeDecisionResponse ConsumeDecisionToken(
+        const std::wstring& domain,
+        const std::wstring& username,
+        const std::wstring& scenario,
+        const SecureWString& decisionToken) const noexcept;
 
 private:
     bool SendJsonRequest(

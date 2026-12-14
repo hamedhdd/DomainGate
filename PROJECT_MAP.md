@@ -92,11 +92,15 @@ DomainGate/
 | `/api/v1/auth/policy` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Evaluate AD MFA policy for user & scenario |
 | `/api/v1/auth/verify` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Verify TOTP or single-use Recovery Code |
 | `/api/v1/auth/push/initiate` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Start Push challenge & return 2-digit `matchNumber` |
-| `/api/v1/auth/push/{id}/status` | `GET` | Machine mTLS or `X-DomainGate-Machine-Key` | Poll Push challenge state & decision token |
-| `/api/v1/auth/pkinit/issue` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Phase 2 seam: request short-lived AD CS logon cert |
+| `/api/v1/auth/push/{id}/status` | `GET` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Poll Push challenge state (strictly bound to authenticated machine) |
+| `/api/v1/auth/decision/consume` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Single-use verification & consumption of decision token bound to `(domain, user, machine, scenario)` |
+| `/api/v1/auth/pkinit/issue` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Phase 2 seam: request short-lived AD CS logon cert |
 | `/api/v1/mobile/challenges/pending` | `GET` | `X-DomainGate-Device-Id` + `Bearer <deviceToken>` | List active Push challenges (omits `matchNumber`) |
 | `/api/v1/mobile/challenges/{id}/respond` | `POST` | `X-DomainGate-Device-Id` + `Bearer <deviceToken>` | Submit ECDSA-signed Push approval/denial + match number |
-| `/api/v1/admin/login` | `POST` | Rate-limited credentials | Establish `HttpOnly; SameSite=Strict` admin session |
+| `/api/v1/admin/login` | `POST` | IP rate-limit + per-account lockout (5 fails -> 15m) | Verify admin password -> issue pre-MFA session |
+| `/api/v1/admin/mfa/enroll` & `/mfa/confirm` | `POST` | Pre-MFA session + `X-DomainGate-Csrf: 1` | Mandatory first-login Admin TOTP enrollment & session rotation |
+| `/api/v1/admin/login/mfa` | `POST` | Pre-MFA session + `X-DomainGate-Csrf: 1` | Admin TOTP step-up verification & session rotation |
+| `/api/v1/admin/accounts` | `POST` | MFA-verified `SuperAdmin` + `X-DomainGate-Csrf: 1` | Provision `SuperAdmin`, `Operator`, or `Auditor` accounts |
 | `/api/v1/admin/logout` | `POST` | Admin cookie | Revoke server-side session token |
 | `/api/v1/admin/me` | `GET` | Admin cookie | Current admin session identity |
 | `/api/v1/admin/dashboard` | `GET` | Admin cookie | 24h metrics, recent audit log, recent push challenges |

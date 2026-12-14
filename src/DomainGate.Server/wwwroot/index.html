@@ -20,15 +20,29 @@
         <p class="page-subtitle">Manage Active Directory MFA policies, factors, and Windows endpoints</p>
       </div>
       <div id="loginError" class="banner banner-err hidden" role="alert"></div>
-      <div class="field">
-        <label for="loginUsername">Username</label>
-        <input id="loginUsername" class="input" type="text" name="username" autocomplete="username" required>
+      <div id="loginPasswordStep" class="field">
+        <div class="field">
+          <label for="loginUsername">Username</label>
+          <input id="loginUsername" class="input" type="text" name="username" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="loginPassword">Password</label>
+          <input id="loginPassword" class="input" type="password" name="password" autocomplete="current-password" required>
+        </div>
+        <button id="loginSubmit" class="btn btn-primary" type="submit">Continue</button>
       </div>
-      <div class="field">
-        <label for="loginPassword">Password</label>
-        <input id="loginPassword" class="input" type="password" name="password" autocomplete="current-password" required>
+      <div id="loginMfaStep" class="field hidden">
+        <div id="adminMfaEnrollBox" class="field hidden">
+          <div class="stat-meta">Admin MFA is mandatory. Scan this QR code in your authenticator app before entering the 6-digit code.</div>
+          <div class="qr-frame"><img id="adminMfaQr" alt="Admin TOTP enrollment QR code"></div>
+          <div id="adminMfaSecret" class="mono"></div>
+        </div>
+        <div class="field">
+          <label for="loginMfaCode">Authenticator 6-digit code</label>
+          <input id="loginMfaCode" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code">
+        </div>
+        <button id="loginMfaVerifyBtn" class="btn btn-primary" type="button">Verify and sign in</button>
       </div>
-      <button id="loginSubmit" class="btn btn-primary" type="submit">Sign in</button>
       <a class="nav-item" href="/companion.html">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
         <span>Open Companion Push Approver</span>

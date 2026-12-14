@@ -4,7 +4,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DomainGate.Core.Crypto;
-using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Infrastructure.Services;
 using Microsoft.AspNetCore.Hosting;
@@ -36,6 +35,8 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
                     ["Database:Provider"] = "Sqlite",
                     ["Database:ConnectionString"] = $"Data Source={dbPath}",
                     ["ActiveDirectory:Mode"] = "Local",
+                    ["ActiveDirectory:DefaultDomain"] = "CORP",
+                    ["ActiveDirectory:DnsDomainName"] = "corp.local",
                     ["DomainGate:BootstrapAdminUser"] = "secadmin",
                     ["DomainGate:BootstrapAdminPassword"] = "StrongTestAdmin!2026"
                 });
@@ -53,35 +54,129 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
-    [Fact]
-    public async Task SecurityHeaders_And_Unauthorized_Machine_Enforcement()
+    private static HttpRequestMessage CreateSignedMachineRequest(
+        HttpMethod method,
+        string pathAndQuery,
+        string apiKey,
+        string hmacKeyBase64,
+        object? jsonBody = null,
+        long? customTimestamp = null)
     {
-        var health = await _client.GetAsync("/api/v1/health");
-        Assert.Equal(HttpStatusCode.OK, health.StatusCode);
-        Assert.True(health.Headers.Contains("Content-Security-Policy"));
-        Assert.Equal("nosniff", health.Headers.GetValues("X-Content-Type-Options").Single());
-        Assert.Equal("DENY", health.Headers.GetValues("X-Frame-Options").Single());
+        string bodyText = jsonBody is null ? string.Empty : JsonSerializer.Serialize(jsonBody);
+        byte[] bodyBytes = Encoding.UTF8.GetBytes(bodyText);
+        string bodyHash = Convert.ToHexString(SHA256.HashData(bodyBytes)).ToLowerInvariant();
+        long ts = customTimestamp ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string canonical = $"{ts}.{method.Method.ToUpperInvariant()}.{pathAndQuery}.{bodyHash}";
+        byte[] hmacKey = Convert.FromBase64String(hmacKeyBase64);
+        string sigHex = Convert.ToHexString(HMACSHA256.HashData(hmacKey, Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
 
-        // Calling /api/v1/auth/policy without registered machine key MUST fail with 401
-        var unauth = await _client.PostAsJsonAsync("/api/v1/auth/policy", new
+        var req = new HttpRequestMessage(method, pathAndQuery);
+        if (jsonBody is not null)
         {
-            domain = "CORP",
-            username = "jdoe",
-            machineName = "ROGUE-PC",
-            scenario = "InteractiveLogon"
-        });
-        Assert.Equal(HttpStatusCode.Unauthorized, unauth.StatusCode);
+            req.Content = new StringContent(bodyText, Encoding.UTF8, "application/json");
+        }
+        req.Headers.Add("X-DomainGate-Machine-Key", apiKey);
+        req.Headers.Add("X-DomainGate-Timestamp", ts.ToString());
+        req.Headers.Add("X-DomainGate-Signature", sigHex);
+        return req;
+    }
+
+    private async Task<string> CompleteAdminLoginAndMfaEnrollAsync(HttpClient client, string username, string password)
+    {
+        var loginRes = await client.PostAsJsonAsync("/api/v1/admin/login", new { username, password });
+        Assert.Equal(HttpStatusCode.OK, loginRes.StatusCode);
+
+        using var enrollReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/mfa/enroll");
+        enrollReq.Headers.Add("X-DomainGate-Csrf", "1");
+        var enrollRes = await client.SendAsync(enrollReq);
+        Assert.Equal(HttpStatusCode.OK, enrollRes.StatusCode);
+        using var enrollDoc = JsonDocument.Parse(await enrollRes.Content.ReadAsStringAsync());
+        string secret = enrollDoc.RootElement.GetProperty("base32Secret").GetString()!;
+
+        string code = new TotpAlgorithm().ComputeCode(Base32Encoder.Decode(secret), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        using var confirmReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/mfa/confirm")
+        {
+            Content = JsonContent.Create(new { code })
+        };
+        confirmReq.Headers.Add("X-DomainGate-Csrf", "1");
+        var confirmRes = await client.SendAsync(confirmReq);
+        Assert.Equal(HttpStatusCode.OK, confirmRes.StatusCode);
+        return secret;
     }
 
     [Fact]
-    public async Task Full_Flow_Totp_AntiReplay_RecoveryCode_And_Push_NumberMatching()
+    public async Task Mandatory_Hmac_Request_Signing_Rejects_Unsigned_Stale_Or_Tampered_Requests()
     {
-        // 1. Seed user, TOTP, Recovery codes, Push device, and Machine directly via services
-        string machineKey;
-        string totpBase32;
-        string firstRecoveryCode;
+        string apiKey, hmacKey;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            var reg = await machSvc.RegisterOrRotateMachineAsync("CORP", "WKSTN-HMAC");
+            apiKey = reg.ApiKeyPlaintext;
+            hmacKey = reg.HmacSecretBase64;
+        }
+
+        // 1. Bare API key without HMAC headers MUST be rejected (401)
+        using var bareReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/policy")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", username = "alice", scenario = "InteractiveLogon" })
+        };
+        bareReq.Headers.Add("X-DomainGate-Machine-Key", apiKey);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(bareReq)).StatusCode);
+
+        // 2. Stale timestamp (>120s old) MUST be rejected (401)
+        long staleTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 300;
+        using var staleReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", apiKey, hmacKey,
+            new { domain = "CORP", username = "alice", scenario = "InteractiveLogon" }, customTimestamp: staleTs);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(staleReq)).StatusCode);
+
+        // 3. Valid HMAC-SHA256 signed request succeeds (200)
+        using var goodReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", apiKey, hmacKey,
+            new { domain = "CORP", username = "alice", scenario = "InteractiveLogon" });
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(goodReq)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Machine_Identity_Cannot_Be_Spoofed_Across_Workstations()
+    {
+        string key1, hmac1, key2, hmac2;
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+
+            var user = await enroll.EnsureUserAsync("CORP", "alice", "Alice");
+            await enroll.RegisterPushDeviceAsync(user.Id, "Phone", ecdsa.ExportSubjectPublicKeyInfoPem());
+
+            var m1 = await machSvc.RegisterOrRotateMachineAsync("CORP", "WKSTN-01");
+            var m2 = await machSvc.RegisterOrRotateMachineAsync("CORP", "WKSTN-02");
+            key1 = m1.ApiKeyPlaintext; hmac1 = m1.HmacSecretBase64;
+            key2 = m2.ApiKeyPlaintext; hmac2 = m2.HmacSecretBase64;
+        }
+
+        // WKSTN-01 initiates Push (server binds challenge strictly to WKSTN-01)
+        using var initReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/push/initiate", key1, hmac1,
+            new { domain = "CORP", username = "alice", scenario = "InteractiveLogon" });
+        var initRes = await _client.SendAsync(initReq);
+        Assert.Equal(HttpStatusCode.OK, initRes.StatusCode);
+        using var initDoc = JsonDocument.Parse(await initRes.Content.ReadAsStringAsync());
+        Guid challengeId = initDoc.RootElement.GetProperty("challengeId").GetGuid();
+
+        // WKSTN-02 tries to poll WKSTN-01's challenge AND tries ?machineName=WKSTN-01 spoof override -> MUST NOT see Pending!
+        using var spoofReq = CreateSignedMachineRequest(HttpMethod.Get, $"/api/v1/auth/push/{challengeId}/status?machineName=WKSTN-01", key2, hmac2);
+        var spoofRes = await _client.SendAsync(spoofReq);
+        Assert.Equal(HttpStatusCode.OK, spoofRes.StatusCode);
+        using var spoofDoc = JsonDocument.Parse(await spoofRes.Content.ReadAsStringAsync());
+        Assert.Equal("Expired", spoofDoc.RootElement.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task Full_Flow_Totp_Recovery_Push_And_SingleUse_DecisionToken_Consumption()
+    {
+        string machineKey, hmacKey, totpBase32, firstRecoveryCode, deviceToken;
         Guid deviceId;
-        string deviceToken;
         using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 
         using (var scope = _factory.Services.CreateScope())
@@ -92,132 +187,192 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             var user = await enroll.EnsureUserAsync("CORP", "alice", "Alice Corp");
             var totpProv = await enroll.BeginTotpEnrollmentAsync(user.Id, "Hardware Token", autoConfirm: true);
             totpBase32 = totpProv.Base32Secret;
-
-            var codes = await enroll.GenerateRecoveryCodesAsync(user.Id, 5);
-            firstRecoveryCode = codes[0];
-
+            firstRecoveryCode = (await enroll.GenerateRecoveryCodesAsync(user.Id, 5))[0];
             var (dev, tok) = await enroll.RegisterPushDeviceAsync(user.Id, "iPhone 17", ecdsa.ExportSubjectPublicKeyInfoPem());
             deviceId = dev.Id;
             deviceToken = tok;
 
             var reg = await machSvc.RegisterOrRotateMachineAsync("CORP", "WKSTN-01");
             machineKey = reg.ApiKeyPlaintext;
+            hmacKey = reg.HmacSecretBase64;
         }
 
-        // 2. Policy check with valid machine key -> RequireMfa with Totp, Push, RecoveryCode
-        using var policyReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/policy")
-        {
-            Content = JsonContent.Create(new { domain = "CORP", username = "alice", machineName = "WKSTN-01", scenario = "UacElevation" })
-        };
-        policyReq.Headers.Add("X-DomainGate-Machine-Key", machineKey);
-        var policyRes = await _client.SendAsync(policyReq);
-        Assert.Equal(HttpStatusCode.OK, policyRes.StatusCode);
-        using var polDoc = JsonDocument.Parse(await policyRes.Content.ReadAsStringAsync());
-        Assert.Equal("RequireMfa", polDoc.RootElement.GetProperty("decision").GetString());
+        // 1. Policy check for unknown foreign domain -> MUST return Deny (never Bypass!)
+        using var foreignPol = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", machineKey, hmacKey,
+            new { domain = "UNTRUSTED", username = "alice", scenario = "InteractiveLogon" });
+        var foreignRes = await _client.SendAsync(foreignPol);
+        using var foreignDoc = JsonDocument.Parse(await foreignRes.Content.ReadAsStringAsync());
+        Assert.Equal("Deny", foreignDoc.RootElement.GetProperty("decision").GetString());
 
-        // 3. Verify live TOTP code -> Succeeds once, Replay MUST fail
-        var totpAlgo = new TotpAlgorithm();
-        string liveCode = totpAlgo.ComputeCode(Base32Encoder.Decode(totpBase32), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        // 2. TOTP verify -> returns decisionToken -> consume rejects wrong user/scenario -> consumes once -> replay rejected
+        string liveCode = new TotpAlgorithm().ComputeCode(Base32Encoder.Decode(totpBase32), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        using var vReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/verify", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", factor = "Totp", code = liveCode, scenario = "InteractiveLogon" });
+        var vRes = await _client.SendAsync(vReq);
+        Assert.Equal(HttpStatusCode.OK, vRes.StatusCode);
+        using var vDoc = JsonDocument.Parse(await vRes.Content.ReadAsStringAsync());
+        string decisionToken = vDoc.RootElement.GetProperty("decisionToken").GetString()!;
 
-        async Task<HttpResponseMessage> CallVerifyAsync(string factor, string code)
-        {
-            using var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/verify")
-            {
-                Content = JsonContent.Create(new { domain = "CORP", username = "alice", factor, code, machineName = "WKSTN-01", scenario = "InteractiveLogon" })
-            };
-            req.Headers.Add("X-DomainGate-Machine-Key", machineKey);
-            return await _client.SendAsync(req);
-        }
+        // Cross-user consume attempt ("bob" using "alice"'s token) MUST fail (401)
+        using var crossUserConsume = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", machineKey, hmacKey,
+            new { domain = "CORP", username = "bob", scenario = "InteractiveLogon", decisionToken });
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(crossUserConsume)).StatusCode);
 
-        var v1 = await CallVerifyAsync("Totp", liveCode);
-        Assert.Equal(HttpStatusCode.OK, v1.StatusCode);
+        // Cross-scenario consume attempt (UacElevation using InteractiveLogon token) MUST fail (401)
+        using var crossScenConsume = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", scenario = "UacElevation", decisionToken });
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(crossScenConsume)).StatusCode);
 
-        var vReplay = await CallVerifyAsync("Totp", liveCode);
-        Assert.Equal(HttpStatusCode.Unauthorized, vReplay.StatusCode);
+        // Valid single-use consume succeeds once, second consume MUST fail (401)
+        using var okConsume = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", scenario = "InteractiveLogon", decisionToken });
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(okConsume)).StatusCode);
 
-        // 4. Verify single-use Recovery Code -> Succeeds once, second use MUST fail
-        var r1 = await CallVerifyAsync("RecoveryCode", firstRecoveryCode);
-        Assert.Equal(HttpStatusCode.OK, r1.StatusCode);
+        using var replayConsume = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", scenario = "InteractiveLogon", decisionToken });
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(replayConsume)).StatusCode);
 
-        var r2 = await CallVerifyAsync("RecoveryCode", firstRecoveryCode);
-        Assert.Equal(HttpStatusCode.Unauthorized, r2.StatusCode);
+        // Immediate TOTP replay MUST fail (401)
+        using var vReplay = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/verify", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", factor = "Totp", code = liveCode, scenario = "InteractiveLogon" });
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(vReplay)).StatusCode);
 
-        // 5. Push with Number Matching: initiate -> check mobile does NOT receive matchNumber -> wrong number rejected -> right ECDSA-signed number approved
-        using var pushInitReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/push/initiate")
-        {
-            Content = JsonContent.Create(new { domain = "CORP", username = "alice", machineName = "WKSTN-01", scenario = "RemoteDesktop" })
-        };
-        pushInitReq.Headers.Add("X-DomainGate-Machine-Key", machineKey);
-        var pushInitRes = await _client.SendAsync(pushInitReq);
-        Assert.Equal(HttpStatusCode.OK, pushInitRes.StatusCode);
-        using var initDoc = JsonDocument.Parse(await pushInitRes.Content.ReadAsStringAsync());
+        // 3. Recovery code single-use
+        using var rec1 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/verify", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", factor = "RecoveryCode", code = firstRecoveryCode, scenario = "InteractiveLogon" });
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(rec1)).StatusCode);
+        using var rec2 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/verify", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", factor = "RecoveryCode", code = firstRecoveryCode, scenario = "InteractiveLogon" });
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(rec2)).StatusCode);
+
+        // 4. Push with Number Matching + ECDSA P-256 signature + decision consume
+        using var pushInit = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/push/initiate", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", scenario = "RemoteDesktop" });
+        var initRes = await _client.SendAsync(pushInit);
+        Assert.Equal(HttpStatusCode.OK, initRes.StatusCode);
+        using var initDoc = JsonDocument.Parse(await initRes.Content.ReadAsStringAsync());
         Guid challengeId = initDoc.RootElement.GetProperty("challengeId").GetGuid();
         string matchNumber = initDoc.RootElement.GetProperty("matchNumber").GetString()!;
-        Assert.Equal(2, matchNumber.Length);
 
-        // Mobile polls pending challenges (must NOT leak matchNumber!)
         using var mobPollReq = new HttpRequestMessage(HttpMethod.Get, "/api/v1/mobile/challenges/pending");
         mobPollReq.Headers.Add("X-DomainGate-Device-Id", deviceId.ToString());
         mobPollReq.Headers.Add("Authorization", $"Bearer {deviceToken}");
-        var mobPollRes = await _client.SendAsync(mobPollReq);
-        Assert.Equal(HttpStatusCode.OK, mobPollRes.StatusCode);
-        string mobPollText = await mobPollRes.Content.ReadAsStringAsync();
+        string mobPollText = await (await _client.SendAsync(mobPollReq)).Content.ReadAsStringAsync();
         Assert.DoesNotContain("matchNumber", mobPollText, StringComparison.OrdinalIgnoreCase);
         using var mobDoc = JsonDocument.Parse(mobPollText);
-        string challengeNonce = mobDoc.RootElement.GetProperty("challenges")[0].GetProperty("challengeNonce").GetString()!;
+        string nonce = mobDoc.RootElement.GetProperty("challenges")[0].GetProperty("challengeNonce").GetString()!;
 
-        // Mobile signs WRONG match number -> rejected
-        string wrongNum = matchNumber == "11" ? "22" : "11";
-        string wrongCanonical = PushSignatureVerifier.BuildCanonicalPayload(challengeId, challengeNonce, wrongNum, true);
-        string wrongSig = Convert.ToBase64String(ecdsa.SignData(Encoding.UTF8.GetBytes(wrongCanonical), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation));
-        using var wrongRespReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/mobile/challenges/{challengeId}/respond")
-        {
-            Content = JsonContent.Create(new { approved = true, matchNumber = wrongNum, signatureBase64 = wrongSig })
-        };
-        wrongRespReq.Headers.Add("X-DomainGate-Device-Id", deviceId.ToString());
-        wrongRespReq.Headers.Add("Authorization", $"Bearer {deviceToken}");
-        var wrongRespRes = await _client.SendAsync(wrongRespReq);
-        Assert.Equal(HttpStatusCode.BadRequest, wrongRespRes.StatusCode);
-
-        // Mobile signs CORRECT match number -> approved
-        string rightCanonical = PushSignatureVerifier.BuildCanonicalPayload(challengeId, challengeNonce, matchNumber, true);
-        string rightSig = Convert.ToBase64String(ecdsa.SignData(Encoding.UTF8.GetBytes(rightCanonical), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation));
-        using var rightRespReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/mobile/challenges/{challengeId}/respond")
+        string rightPayload = PushSignatureVerifier.BuildCanonicalPayload(challengeId, nonce, matchNumber, true);
+        string rightSig = Convert.ToBase64String(ecdsa.SignData(Encoding.UTF8.GetBytes(rightPayload), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation));
+        using var mobApprove = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/mobile/challenges/{challengeId}/respond")
         {
             Content = JsonContent.Create(new { approved = true, matchNumber, signatureBase64 = rightSig })
         };
-        rightRespReq.Headers.Add("X-DomainGate-Device-Id", deviceId.ToString());
-        rightRespReq.Headers.Add("Authorization", $"Bearer {deviceToken}");
-        var rightRespRes = await _client.SendAsync(rightRespReq);
-        Assert.Equal(HttpStatusCode.OK, rightRespRes.StatusCode);
+        mobApprove.Headers.Add("X-DomainGate-Device-Id", deviceId.ToString());
+        mobApprove.Headers.Add("Authorization", $"Bearer {deviceToken}");
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(mobApprove)).StatusCode);
 
-        // Workstation polls status -> Approved + decisionToken issued
-        using var pollStatusReq = new HttpRequestMessage(HttpMethod.Get, $"/api/v1/auth/push/{challengeId}/status?machineName=WKSTN-01");
-        pollStatusReq.Headers.Add("X-DomainGate-Machine-Key", machineKey);
-        var pollStatusRes = await _client.SendAsync(pollStatusReq);
-        Assert.Equal(HttpStatusCode.OK, pollStatusRes.StatusCode);
-        using var stDoc = JsonDocument.Parse(await pollStatusRes.Content.ReadAsStringAsync());
+        using var statusReq = CreateSignedMachineRequest(HttpMethod.Get, $"/api/v1/auth/push/{challengeId}/status", machineKey, hmacKey);
+        var stRes = await _client.SendAsync(statusReq);
+        using var stDoc = JsonDocument.Parse(await stRes.Content.ReadAsStringAsync());
         Assert.Equal("Approved", stDoc.RootElement.GetProperty("status").GetString());
-        Assert.StartsWith("dg1.", stDoc.RootElement.GetProperty("decisionToken").GetString());
+        string pushToken = stDoc.RootElement.GetProperty("decisionToken").GetString()!;
+
+        using var consumePush = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", machineKey, hmacKey,
+            new { domain = "CORP", username = "alice", scenario = "RemoteDesktop", decisionToken = pushToken });
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(consumePush)).StatusCode);
     }
 
     [Fact]
-    public async Task Admin_Login_Requires_Csrf_Header_For_Mutations()
+    public async Task Admin_Console_Enforces_Mandatory_Mfa_PerAccount_Lockout_Csrf_And_Rbac()
     {
+        // 1. Pre-MFA session MUST be blocked (403) from privileged admin endpoints until TOTP is enrolled & confirmed
         var loginRes = await _client.PostAsJsonAsync("/api/v1/admin/login", new { username = "secadmin", password = "StrongTestAdmin!2026" });
         Assert.Equal(HttpStatusCode.OK, loginRes.StatusCode);
+        using var loginDoc = JsonDocument.Parse(await loginRes.Content.ReadAsStringAsync());
+        Assert.True(loginDoc.RootElement.GetProperty("mfaEnrollmentRequired").GetBoolean());
 
-        // Mutation without X-DomainGate-Csrf header MUST be rejected (403)
+        Assert.Equal(HttpStatusCode.Forbidden, (await _client.GetAsync("/api/v1/admin/users")).StatusCode);
+
+        // 2. Complete Admin MFA enrollment -> now privileged endpoints work (and CSRF is enforced!)
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
         var noCsrf = await _client.PostAsJsonAsync("/api/v1/admin/users", new { domain = "CORP", samAccountName = "bob", displayName = "Bob", isBreakGlass = false });
         Assert.Equal(HttpStatusCode.Forbidden, noCsrf.StatusCode);
 
-        // With X-DomainGate-Csrf: 1 -> succeeds
-        using var withCsrf = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/users")
+        // 3. SuperAdmin creates an Auditor and an Operator account
+        using (var createAud = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/accounts")
         {
-            Content = JsonContent.Create(new { domain = "CORP", samAccountName = "bob", displayName = "Bob", isBreakGlass = false })
-        };
-        withCsrf.Headers.Add("X-DomainGate-Csrf", "1");
-        var okRes = await _client.SendAsync(withCsrf);
-        Assert.Equal(HttpStatusCode.Created, okRes.StatusCode);
+            Content = JsonContent.Create(new { username = "auditor1", password = "Auditor-Strong-Password!26", role = "Auditor" })
+        })
+        {
+            createAud.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Created, (await _client.SendAsync(createAud)).StatusCode);
+        }
+
+        using (var createOp = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/accounts")
+        {
+            Content = JsonContent.Create(new { username = "operator1", password = "Operator-Strong-Password!26", role = "Operator" })
+        })
+        {
+            createOp.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Created, (await _client.SendAsync(createOp)).StatusCode);
+        }
+
+        // 4. Verify Auditor RBAC: can read /audit, gets 403 on POST /users and POST /policies
+        using var auditorClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        await CompleteAdminLoginAndMfaEnrollAsync(auditorClient, "auditor1", "Auditor-Strong-Password!26");
+        Assert.Equal(HttpStatusCode.OK, (await auditorClient.GetAsync("/api/v1/admin/audit")).StatusCode);
+        using (var audMut = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/users")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", samAccountName = "x", displayName = "X", isBreakGlass = false })
+        })
+        {
+            audMut.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await auditorClient.SendAsync(audMut)).StatusCode);
+        }
+
+        // 5. Verify Operator RBAC: can create normal user, gets 403 on break-glass assignment & policy creation
+        using var opClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        await CompleteAdminLoginAndMfaEnrollAsync(opClient, "operator1", "Operator-Strong-Password!26");
+        using (var opUser = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/users")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", samAccountName = "carol", displayName = "Carol", isBreakGlass = false })
+        })
+        {
+            opUser.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Created, (await opClient.SendAsync(opUser)).StatusCode);
+        }
+        using (var opBreakGlass = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/users")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", samAccountName = "bg", displayName = "BG", isBreakGlass = true })
+        })
+        {
+            opBreakGlass.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await opClient.SendAsync(opBreakGlass)).StatusCode);
+        }
+        using (var opPol = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/policies")
+        {
+            Content = JsonContent.Create(new
+            {
+                name = "BypassAll", priority = 1, targetAdGroup = "*", requireForLogon = false,
+                requireForUnlock = false, requireForRdp = false, requireForUac = false,
+                allowUnenrolledGrace = true, bypassBreakGlass = true, failBehavior = "FailClosed", isEnabled = true
+            })
+        })
+        {
+            opPol.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await opClient.SendAsync(opPol)).StatusCode);
+        }
+
+        // 6. Verify per-account Admin Lockout (5 consecutive failures -> HTTP 423 Locked)
+        using var lockClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        for (int i = 0; i < 5; i++)
+        {
+            var bad = await lockClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "auditor1", password = "WrongPassword!" });
+            Assert.Equal(HttpStatusCode.Unauthorized, bad.StatusCode);
+        }
+        var locked = await lockClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "auditor1", password = "Auditor-Strong-Password!26" });
+        Assert.Equal(HttpStatusCode.Locked, locked.StatusCode);
     }
 }

@@ -6,6 +6,13 @@
     loginForm: document.getElementById('loginForm'),
     loginUsername: document.getElementById('loginUsername'),
     loginPassword: document.getElementById('loginPassword'),
+    loginPasswordStep: document.getElementById('loginPasswordStep'),
+    loginMfaStep: document.getElementById('loginMfaStep'),
+    adminMfaEnrollBox: document.getElementById('adminMfaEnrollBox'),
+    adminMfaQr: document.getElementById('adminMfaQr'),
+    adminMfaSecret: document.getElementById('adminMfaSecret'),
+    loginMfaCode: document.getElementById('loginMfaCode'),
+    loginMfaVerifyBtn: document.getElementById('loginMfaVerifyBtn'),
     loginError: document.getElementById('loginError'),
     appShell: document.getElementById('appShell'),
     adminIdentityText: document.getElementById('adminIdentityText'),
@@ -65,9 +72,31 @@
     return data;
   }
 
+  let pendingMfaEnroll = false;
+
   function showLogin() {
     els.appShell.classList.add('hidden');
     els.loginView.classList.remove('hidden');
+    els.loginPasswordStep.classList.remove('hidden');
+    els.loginMfaStep.classList.add('hidden');
+    els.adminMfaEnrollBox.classList.add('hidden');
+    els.loginMfaCode.value = '';
+    pendingMfaEnroll = false;
+  }
+
+  async function enterAdminMfaStep(needsEnrollment) {
+    pendingMfaEnroll = needsEnrollment;
+    els.loginPasswordStep.classList.add('hidden');
+    els.loginMfaStep.classList.remove('hidden');
+    if (needsEnrollment) {
+      const prov = await apiFetch('/api/v1/admin/mfa/enroll', { method: 'POST' });
+      els.adminMfaQr.src = prov.qrDataUri;
+      els.adminMfaSecret.textContent = `Secret: ${prov.base32Secret}`;
+      els.adminMfaEnrollBox.classList.remove('hidden');
+    } else {
+      els.adminMfaEnrollBox.classList.add('hidden');
+    }
+    els.loginMfaCode.focus();
   }
 
   function showApp(user) {
@@ -451,7 +480,7 @@
     ev.preventDefault();
     els.loginError.classList.add('hidden');
     try {
-      const user = await apiFetch('/api/v1/admin/login', {
+      const res = await apiFetch('/api/v1/admin/login', {
         method: 'POST',
         body: JSON.stringify({
           username: els.loginUsername.value.trim(),
@@ -459,6 +488,22 @@
         })
       });
       els.loginPassword.value = '';
+      await enterAdminMfaStep(Boolean(res.mfaEnrollmentRequired));
+    } catch (err) {
+      els.loginError.textContent = err.message;
+      els.loginError.classList.remove('hidden');
+    }
+  });
+
+  els.loginMfaVerifyBtn.addEventListener('click', async () => {
+    els.loginError.classList.add('hidden');
+    try {
+      const endpoint = pendingMfaEnroll ? '/api/v1/admin/mfa/confirm' : '/api/v1/admin/login/mfa';
+      const user = await apiFetch(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ code: els.loginMfaCode.value.trim() })
+      });
+      els.loginMfaCode.value = '';
       showApp(user);
       loadDashboard();
     } catch (err) {
@@ -553,6 +598,10 @@
   // Bootstrap check
   apiFetch('/api/v1/admin/me')
     .then(user => {
+      if (!user.mfaVerified) {
+        showLogin();
+        return;
+      }
       showApp(user);
       loadDashboard();
     })

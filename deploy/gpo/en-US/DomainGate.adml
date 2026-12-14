@@ -12,7 +12,7 @@
       <string id="ServerConnection">Authentication Server Connection</string>
       <string id="ServerConnection_Help">Configures the HTTPS DomainGate Central Auth Server URL, default NetBIOS domain name, optional mTLS client certificate thumbprint from LocalMachine\MY, and request timeout.</string>
       <string id="MfaScenarios">Protected Logon Scenarios</string>
-      <string id="MfaScenarios_Help">Controls which Windows logon flows enforce DomainGate 2FA and filter out the built-in Windows Password Provider.</string>
+      <string id="MfaScenarios_Help">Controls which Windows logon flows enforce DomainGate 2FA using strict allowlist filtering (blocking Windows Password, Hello PIN/Biometrics, and unapproved tiles). Note: RDP with Network Level Authentication (NLA/CredSSP) authenticates before LogonUI runs; use RD Gateway MFA or Phase 2 PKINIT for NLA-enforced RDP.</string>
       <string id="ResilienceAndRecovery">Failure Mode and Safe Mode Recovery</string>
       <string id="ResilienceAndRecovery_Help">Leave FailOpenOnServerError unchecked (Fail-Closed) in production. Protect physical Safe Mode with BitLocker, UEFI passwords, and LAPS.</string>
     </stringTable>
@@ -27,7 +27,9 @@
         <checkBox refId="EnableForLogon" defaultChecked="true">Require 2FA on interactive Windows logon</checkBox>
         <checkBox refId="EnableForUnlock" defaultChecked="true">Require 2FA on workstation unlock</checkBox>
         <checkBox refId="EnableForRdp" defaultChecked="true">Require 2FA on Remote Desktop logon</checkBox>
-        <checkBox refId="EnableForUac" defaultChecked="true">Require 2FA on UAC elevation (Run as Administrator)</checkBox>
+        <checkBox refId="EnableForUac" defaultChecked="true">Require 2FA on UAC elevation (CREDUIWIN_ENUMERATE_ADMINS)</checkBox>
+        <checkBox refId="ApplyCredUiToAllPrompts" defaultChecked="false">Also intercept non-UAC generic CredUI prompts (leave unchecked unless required)</checkBox>
+        <textBox refId="AllowedExtraProviderGuids"><label>Additional allowlisted provider GUIDs (comma-separated, optional)</label></textBox>
       </presentation>
       <presentation id="ResilienceAndRecovery">
         <checkBox refId="FailOpenOnServerError" defaultChecked="false">Pilot only: allow login if Auth Server is unreachable (NOT recommended for production)</checkBox>

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "SecureMemory.h"
+#include <guiddef.h>
 #include <string>
+#include <vector>
 
 namespace DomainGate {
 
@@ -11,15 +13,21 @@ struct ProviderConfig {
     SecureWString machineHmacKeyB64;
     std::wstring clientCertThumbprint;
     std::wstring defaultDomain;
+    std::vector<GUID> allowedExtraProviders;
     bool enableForLogon = true;
     bool enableForUnlock = true;
     bool enableForRdp = true;
     bool enableForUac = true;
-    bool failOpenOnServerError = false; // Default strictly Fail-Closed
+    bool applyCredUiToAllPrompts = false; // Default false: intercept UAC elevation only, not generic CredUI dialogs
+    bool failOpenOnServerError = false;   // Default strictly Fail-Closed
     bool allowSafeModeBypass = true;
-    bool skipPasswordPreCheck = false;  // Strictly false in production; only for non-domain COM harness
-    bool allowInsecureLocalhostHttp = false;
     DWORD timeoutMs = 8000;
+
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
+    // Compiled ONLY into non-production DomainGateCP.Test.dll for in-process COM harness testing.
+    bool skipPasswordPreCheck = false;
+    bool allowInsecureLocalhostHttp = false;
+#endif
 
     ProviderConfig Clone() const {
         ProviderConfig out;
@@ -28,15 +36,19 @@ struct ProviderConfig {
         out.machineHmacKeyB64.assign(machineHmacKeyB64.str());
         out.clientCertThumbprint = clientCertThumbprint;
         out.defaultDomain = defaultDomain;
+        out.allowedExtraProviders = allowedExtraProviders;
         out.enableForLogon = enableForLogon;
         out.enableForUnlock = enableForUnlock;
         out.enableForRdp = enableForRdp;
         out.enableForUac = enableForUac;
+        out.applyCredUiToAllPrompts = applyCredUiToAllPrompts;
         out.failOpenOnServerError = failOpenOnServerError;
         out.allowSafeModeBypass = allowSafeModeBypass;
+        out.timeoutMs = timeoutMs;
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
         out.skipPasswordPreCheck = skipPasswordPreCheck;
         out.allowInsecureLocalhostHttp = allowInsecureLocalhostHttp;
-        out.timeoutMs = timeoutMs;
+#endif
         return out;
     }
 };

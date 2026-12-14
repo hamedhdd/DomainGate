@@ -310,7 +310,9 @@ public sealed class MachineRegistrationService
         string? apiKeyHeader,
         string? timestampHeader,
         string? hmacSignatureHeader,
-        string canonicalRequestBody,
+        string httpMethod,
+        string pathAndQuery,
+        string bodySha256Hex,
         CancellationToken ct = default)
     {
         // Path 1: mTLS AD CS Client Certificate
@@ -326,12 +328,23 @@ public sealed class MachineRegistrationService
             }
         }
 
-        // Path 2: Per-machine API Key + optional HMAC-SHA256 timestamped signature
-        if (string.IsNullOrWhiteSpace(apiKeyHeader))
+        // Path 2: Per-machine API Key + MANDATORY HMAC-SHA256 timestamped request signature
+        if (string.IsNullOrWhiteSpace(apiKeyHeader) ||
+            string.IsNullOrWhiteSpace(timestampHeader) ||
+            string.IsNullOrWhiteSpace(hmacSignatureHeader))
+        {
             return null;
+        }
 
         int dot = apiKeyHeader.IndexOf('.');
         if (dot <= 0)
+            return null;
+
+        if (!long.TryParse(timestampHeader.Trim(), out long unixTs))
+            return null;
+
+        long drift = Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unixTs);
+        if (drift > 120)
             return null;
 
         string prefix = apiKeyHeader[..dot];
@@ -342,38 +355,28 @@ public sealed class MachineRegistrationService
         if (!_hasher.Verify(apiKeyHeader, machine.ApiKeyHash))
             return null;
 
-        // If HMAC signature header is provided, validate freshness (+/- 120s) and MAC.
-        if (!string.IsNullOrWhiteSpace(hmacSignatureHeader) || !string.IsNullOrWhiteSpace(timestampHeader))
+        byte[] hmacKey = _protector.Decrypt(new EncryptedPayload(
+            machine.EncryptedHmacKeyBase64, machine.HmacNonceBase64, machine.HmacTagBase64));
+        try
         {
-            if (!long.TryParse(timestampHeader, out long unixTs))
-                return null;
-
-            long drift = Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - unixTs);
-            if (drift > 120)
-                return null;
-
-            byte[] hmacKey = _protector.Decrypt(new EncryptedPayload(
-                machine.EncryptedHmacKeyBase64, machine.HmacNonceBase64, machine.HmacTagBase64));
+            string canonical = $"{unixTs}.{httpMethod.ToUpperInvariant()}.{pathAndQuery}.{bodySha256Hex.ToLowerInvariant()}";
+            byte[] expected = HMACSHA256.HashData(hmacKey, System.Text.Encoding.UTF8.GetBytes(canonical));
+            byte[] provided;
             try
             {
-                byte[] expected = HMACSHA256.HashData(hmacKey, System.Text.Encoding.UTF8.GetBytes($"{unixTs}.{canonicalRequestBody}"));
-                byte[] provided;
-                try
-                {
-                    provided = Convert.FromHexString(hmacSignatureHeader ?? string.Empty);
-                }
-                catch (FormatException)
-                {
-                    return null;
-                }
-
-                if (!CryptographicOperations.FixedTimeEquals(expected, provided))
-                    return null;
+                provided = Convert.FromHexString(hmacSignatureHeader.Trim());
             }
-            finally
+            catch (FormatException)
             {
-                CryptographicOperations.ZeroMemory(hmacKey);
+                return null;
             }
+
+            if (provided.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(expected, provided))
+                return null;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(hmacKey);
         }
 
         machine.LastSeenAtUtc = DateTimeOffset.UtcNow;

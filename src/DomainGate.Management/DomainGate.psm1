@@ -52,12 +52,14 @@ function Register-DomainGateMachine {
     param(
         [Parameter(Mandatory)][string]$ServerUrl,
         [Parameter(Mandatory)][string]$MachineApiKey,
+        [Parameter(Mandatory)][string]$MachineHmacKey,
         [string]$DefaultDomain = $env:USERDOMAIN,
         [string]$ClientCertThumbprint = '',
         [bool]$EnableForLogon = $true,
         [bool]$EnableForUnlock = $true,
         [bool]$EnableForRdp = $true,
         [bool]$EnableForUac = $true,
+        [bool]$ApplyCredUiToAllPrompts = $false,
         [bool]$FailOpenOnServerError = $false,
         [int]$TimeoutMs = 8000
     )
@@ -79,10 +81,15 @@ function Register-DomainGateMachine {
         Set-ItemProperty -Path $script:LocalRegPath -Name 'MachineApiKeyDpapi' -Value $dpapiBytes -Type Binary
         Remove-ItemProperty -Path $script:LocalRegPath -Name 'MachineApiKey' -ErrorAction SilentlyContinue
 
+        $hmacBytes = Protect-DomainGateSecret -Plaintext $MachineHmacKey
+        Set-ItemProperty -Path $script:LocalRegPath -Name 'MachineHmacKeyDpapi' -Value $hmacBytes -Type Binary
+        Remove-ItemProperty -Path $script:LocalRegPath -Name 'MachineHmacKey' -ErrorAction SilentlyContinue
+
         Set-ItemProperty -Path $script:LocalRegPath -Name 'EnableForLogon' -Value ([int]$EnableForLogon) -Type DWord
         Set-ItemProperty -Path $script:LocalRegPath -Name 'EnableForUnlock' -Value ([int]$EnableForUnlock) -Type DWord
         Set-ItemProperty -Path $script:LocalRegPath -Name 'EnableForRdp' -Value ([int]$EnableForRdp) -Type DWord
         Set-ItemProperty -Path $script:LocalRegPath -Name 'EnableForUac' -Value ([int]$EnableForUac) -Type DWord
+        Set-ItemProperty -Path $script:LocalRegPath -Name 'ApplyCredUiToAllPrompts' -Value ([int]$ApplyCredUiToAllPrompts) -Type DWord
         Set-ItemProperty -Path $script:LocalRegPath -Name 'FailOpenOnServerError' -Value ([int]$FailOpenOnServerError) -Type DWord
         Set-ItemProperty -Path $script:LocalRegPath -Name 'TimeoutMs' -Value ([Math]::Clamp($TimeoutMs, 2000, 30000)) -Type DWord
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using DomainGate.Core.Interfaces;
@@ -6,20 +7,24 @@ using DomainGate.Core.Models;
 namespace DomainGate.Core.Crypto;
 
 /// <summary>
-/// Issues short-lived (90s) HMAC-SHA256 bound decision tokens returned to the Credential Provider on MFA approval.
+/// Issues short-lived (90s) HMAC-SHA256 decision tokens bound to (domain, username, machine, scenario)
+/// and enforces strict single-use consumption via a replay-prevention nonce cache.
 /// </summary>
 public sealed class HmacDecisionTokenService : IDecisionTokenService
 {
     private readonly byte[] _signingKey;
     private readonly TimeSpan _lifetime;
+    private readonly TimeProvider _timeProvider;
+    private readonly ConcurrentDictionary<string, long> _consumedNonces = new(StringComparer.Ordinal);
 
-    public HmacDecisionTokenService(byte[] signingKey, TimeSpan? lifetime = null)
+    public HmacDecisionTokenService(byte[] signingKey, TimeSpan? lifetime = null, TimeProvider? timeProvider = null)
     {
         if (signingKey is null || signingKey.Length < 32)
             throw new ArgumentException("Decision token signing key must be at least 32 bytes.", nameof(signingKey));
 
         _signingKey = (byte[])signingKey.Clone();
         _lifetime = lifetime ?? TimeSpan.FromSeconds(90);
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public (string Token, DateTimeOffset ExpiresUtc) IssueDecisionToken(
@@ -29,8 +34,8 @@ public sealed class HmacDecisionTokenService : IDecisionTokenService
         LogonScenario scenario,
         MfaFactorType factor)
     {
-        var expires = DateTimeOffset.UtcNow.Add(_lifetime);
-        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+        var expires = _timeProvider.GetUtcNow().Add(_lifetime);
+        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         var claims = $"{domain.Trim().ToUpperInvariant()}|{username.Trim().ToLowerInvariant()}|{machineName.Trim().ToUpperInvariant()}|{(int)scenario}|{(int)factor}|{expires.ToUnixTimeSeconds()}|{nonce}";
         var claimsB64 = Base64UrlEncode(Encoding.UTF8.GetBytes(claims));
         var mac = HMACSHA256.HashData(_signingKey, Encoding.ASCII.GetBytes(claimsB64));
@@ -38,8 +43,30 @@ public sealed class HmacDecisionTokenService : IDecisionTokenService
         return (token, expires);
     }
 
-    public bool ValidateDecisionToken(string token, string domain, string username, string machineName)
+    public bool ValidateDecisionToken(string token, string domain, string username, string machineName, LogonScenario scenario) =>
+        TryParseAndVerify(token, domain, username, machineName, scenario, out _, out _);
+
+    public bool ConsumeDecisionToken(string token, string domain, string username, string machineName, LogonScenario scenario)
     {
+        if (!TryParseAndVerify(token, domain, username, machineName, scenario, out string nonce, out long expUnix))
+            return false;
+
+        PruneExpiredNonces();
+        return _consumedNonces.TryAdd(nonce, expUnix);
+    }
+
+    private bool TryParseAndVerify(
+        string token,
+        string domain,
+        string username,
+        string machineName,
+        LogonScenario scenario,
+        out string nonce,
+        out long expUnix)
+    {
+        nonce = string.Empty;
+        expUnix = 0;
+
         if (string.IsNullOrWhiteSpace(token))
             return false;
 
@@ -72,15 +99,39 @@ public sealed class HmacDecisionTokenService : IDecisionTokenService
         }
 
         var fields = claims.Split('|');
-        if (fields.Length != 7 || !long.TryParse(fields[5], out long expUnix))
+        if (fields.Length != 7 ||
+            !int.TryParse(fields[3], out int tokenScenario) ||
+            !long.TryParse(fields[5], out expUnix))
+        {
+            return false;
+        }
+
+        if (_timeProvider.GetUtcNow().ToUnixTimeSeconds() > expUnix)
             return false;
 
-        if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expUnix)
+        if (!fields[0].Equals(domain.Trim(), StringComparison.OrdinalIgnoreCase) ||
+            !fields[1].Equals(username.Trim(), StringComparison.OrdinalIgnoreCase) ||
+            !fields[2].Equals(machineName.Trim(), StringComparison.OrdinalIgnoreCase) ||
+            tokenScenario != (int)scenario)
+        {
             return false;
+        }
 
-        return fields[0].Equals(domain.Trim(), StringComparison.OrdinalIgnoreCase)
-            && fields[1].Equals(username.Trim(), StringComparison.OrdinalIgnoreCase)
-            && fields[2].Equals(machineName.Trim(), StringComparison.OrdinalIgnoreCase);
+        nonce = fields[6];
+        return !string.IsNullOrWhiteSpace(nonce);
+    }
+
+    private void PruneExpiredNonces()
+    {
+        if (_consumedNonces.Count < 256)
+            return;
+
+        long nowUnix = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
+        foreach (var kv in _consumedNonces)
+        {
+            if (kv.Value < nowUnix)
+                _consumedNonces.TryRemove(kv.Key, out _);
+        }
     }
 
     private static string Base64UrlEncode(byte[] bytes) =>

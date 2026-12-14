@@ -1,6 +1,8 @@
 #include "Config.h"
 #include <dpapi.h>
+#include <objbase.h>
 #include <algorithm>
+#include <sstream>
 #include <vector>
 
 namespace DomainGate {
@@ -54,7 +56,6 @@ bool ReadRegDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DW
     return true;
 }
 
-/// Reads DPAPI-protected REG_BINARY secret if present, otherwise falls back to REG_SZ (for lab/initial setup).
 bool ReadRegProtectedSecret(HKEY root, const wchar_t* subKey, const wchar_t* binValueName, const wchar_t* strValueName, SecureWString& out) noexcept {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
@@ -98,6 +99,21 @@ bool ReadRegProtectedSecret(HKEY root, const wchar_t* subKey, const wchar_t* bin
     return false;
 }
 
+void ParseGuidAllowlist(const std::wstring& csv, std::vector<GUID>& out) {
+    out.clear();
+    std::wstringstream ss(csv);
+    std::wstring token;
+    while (std::getline(ss, token, L',')) {
+        while (!token.empty() && (token.front() == L' ' || token.front() == L'\t')) token.erase(token.begin());
+        while (!token.empty() && (token.back() == L' ' || token.back() == L'\t')) token.pop_back();
+        if (token.empty()) continue;
+        CLSID guid{};
+        if (SUCCEEDED(CLSIDFromString(token.c_str(), &guid))) {
+            out.push_back(guid);
+        }
+    }
+}
+
 void ApplyFromKey(const wchar_t* keyPath, ProviderConfig& cfg) noexcept {
     std::wstring strVal;
     DWORD dwVal = 0;
@@ -108,6 +124,8 @@ void ApplyFromKey(const wchar_t* keyPath, ProviderConfig& cfg) noexcept {
         cfg.clientCertThumbprint = strVal;
     if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"DefaultDomain", strVal))
         cfg.defaultDomain = strVal;
+    if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"AllowedExtraProviderGuids", strVal))
+        ParseGuidAllowlist(strVal, cfg.allowedExtraProviders);
 
     ReadRegProtectedSecret(HKEY_LOCAL_MACHINE, keyPath, L"MachineApiKeyDpapi", L"MachineApiKey", cfg.machineApiKey);
     ReadRegProtectedSecret(HKEY_LOCAL_MACHINE, keyPath, L"MachineHmacKeyDpapi", L"MachineHmacKey", cfg.machineHmacKeyB64);
@@ -116,10 +134,9 @@ void ApplyFromKey(const wchar_t* keyPath, ProviderConfig& cfg) noexcept {
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"EnableForUnlock", dwVal)) cfg.enableForUnlock = (dwVal != 0);
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"EnableForRdp", dwVal)) cfg.enableForRdp = (dwVal != 0);
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"EnableForUac", dwVal)) cfg.enableForUac = (dwVal != 0);
+    if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"ApplyCredUiToAllPrompts", dwVal)) cfg.applyCredUiToAllPrompts = (dwVal != 0);
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"FailOpenOnServerError", dwVal)) cfg.failOpenOnServerError = (dwVal != 0);
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"AllowSafeModeBypass", dwVal)) cfg.allowSafeModeBypass = (dwVal != 0);
-    if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"SkipPasswordPreCheck", dwVal)) cfg.skipPasswordPreCheck = (dwVal != 0);
-    if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"AllowInsecureLocalhostHttp", dwVal)) cfg.allowInsecureLocalhostHttp = (dwVal != 0);
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"TimeoutMs", dwVal)) {
         cfg.timeoutMs = std::clamp<DWORD>(dwVal, 2000, 30000);
     }
@@ -134,7 +151,8 @@ ProviderConfig ConfigLoader::Load() noexcept {
         ApplyFromKey(kLocalKeyPath, cfg);
         ApplyFromKey(kPolicyKeyPath, cfg);
 
-        // Optional environment override strictly for in-process COM test harness outside LogonUI
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
+        // Strictly excluded from production Release builds!
         wchar_t envBuf[512]{};
         if (GetEnvironmentVariableW(L"DOMAINGATE_TEST_SERVER_URL", envBuf, _countof(envBuf)) > 0) {
             cfg.serverUrl = envBuf;
@@ -145,6 +163,14 @@ ProviderConfig ConfigLoader::Load() noexcept {
             cfg.machineApiKey.assign(envBuf);
             SecureZeroMemory(envBuf, sizeof(envBuf));
         }
+        if (GetEnvironmentVariableW(L"DOMAINGATE_TEST_HMAC_KEY", envBuf, _countof(envBuf)) > 0) {
+            cfg.machineHmacKeyB64.assign(envBuf);
+            SecureZeroMemory(envBuf, sizeof(envBuf));
+        }
+        if (GetEnvironmentVariableW(L"DOMAINGATE_TEST_FAIL_OPEN", envBuf, _countof(envBuf)) > 0) {
+            cfg.failOpenOnServerError = (wcscmp(envBuf, L"1") == 0);
+        }
+#endif
     } catch (...) {
         // Return default fail-closed config
     }

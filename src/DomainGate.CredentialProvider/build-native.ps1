@@ -6,7 +6,8 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot  = Resolve-Path (Join-Path $scriptDir "..\..")
 $outDir    = Join-Path $repoRoot "out\native\$Configuration"
-New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+$testDir   = Join-Path $repoRoot "out\native\TestBuild"
+New-Item -ItemType Directory -Force -Path $outDir, $testDir | Out-Null
 
 $vcvars = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $vcvars)) {
@@ -27,18 +28,27 @@ $cpSources = @(
     "DllMain.cpp"
 ) | ForEach-Object { "`"$(Join-Path $cpDir $_)`"" }
 
-$defFile = Join-Path $cpDir "DomainGateCP.def"
-$dllOut  = Join-Path $outDir "DomainGateCP.dll"
-$exeOut  = Join-Path $outDir "DomainGate.CpTestHarness.exe"
+$defFile    = Join-Path $cpDir "DomainGateCP.def"
+$dllOut     = Join-Path $outDir "DomainGateCP.dll"
+$testDllOut = Join-Path $testDir "DomainGateCP.Test.dll"
+$exeOut     = Join-Path $testDir "DomainGate.CpTestHarness.exe"
 $harnessSrc = Join-Path $harnessDir "main.cpp"
 
 $optFlag = if ($Configuration -eq "Debug") { "/Od /Zi /MDd" } else { "/O2 /MD" }
+$libs = "ole32.lib shlwapi.lib secur32.lib winhttp.lib crypt32.lib bcrypt.lib advapi32.lib user32.lib propsys.lib"
 
 $cmd = @"
 call "$vcvars" >nul
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$outDir\\" $($cpSources -join ' ') /LD /Fe"$dllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF ole32.lib shlwapi.lib secur32.lib winhttp.lib crypt32.lib advapi32.lib user32.lib propsys.lib
+echo [1/3] Building PRODUCTION DomainGateCP.dll (zero test hooks)...
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$outDir\\" $($cpSources -join ' ') /LD /Fe"$dllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
 if errorlevel 1 exit /b 1
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$outDir\\" "$harnessSrc" /Fe"$exeOut" /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF ole32.lib advapi32.lib
+
+echo [2/3] Building TEST-ONLY DomainGateCP.Test.dll (with DOMAINGATE_ENABLE_TEST_HOOKS)...
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDOMAINGATE_ENABLE_TEST_HOOKS $optFlag /Fo"$testDir\\" $($cpSources -join ' ') /LD /Fe"$testDllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
+if errorlevel 1 exit /b 1
+
+echo [3/3] Building DomainGate.CpTestHarness.exe...
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$testDir\\" "$harnessSrc" /Fe"$exeOut" /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF ole32.lib advapi32.lib
 if errorlevel 1 exit /b 1
 "@
 
@@ -51,5 +61,6 @@ try {
     Remove-Item $batPath -ErrorAction SilentlyContinue
 }
 
-Write-Host "Built: $dllOut"
-Write-Host "Built: $exeOut"
+Write-Host "Built Production DLL: $dllOut"
+Write-Host "Built Test DLL:       $testDllOut"
+Write-Host "Built COM Harness:    $exeOut"

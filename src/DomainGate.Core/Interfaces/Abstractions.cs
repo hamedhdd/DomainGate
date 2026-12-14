@@ -73,7 +73,8 @@ public interface IAuditLogger
 public interface IDecisionTokenService
 {
     (string Token, DateTimeOffset ExpiresUtc) IssueDecisionToken(string domain, string username, string machineName, LogonScenario scenario, MfaFactorType factor);
-    bool ValidateDecisionToken(string token, string domain, string username, string machineName);
+    bool ValidateDecisionToken(string token, string domain, string username, string machineName, LogonScenario scenario);
+    bool ConsumeDecisionToken(string token, string domain, string username, string machineName, LogonScenario scenario);
 }
 
 /// <summary>

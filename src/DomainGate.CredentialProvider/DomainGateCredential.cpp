@@ -24,7 +24,7 @@ DomainGateCredential::DomainGateCredential(
 }
 
 DomainGateCredential::~DomainGateCredential() noexcept {
-    StopPushThread();
+    CancelActivePushNonBlocking();
     std::lock_guard<std::mutex> lock(_mutex);
     if (_events) {
         _events->Release();
@@ -36,11 +36,8 @@ DomainGateCredential::~DomainGateCredential() noexcept {
     DllRelease();
 }
 
-void DomainGateCredential::StopPushThread() noexcept {
-    _cancelPush.store(true);
-    if (_pushThread.joinable()) {
-        try { _pushThread.join(); } catch (...) {}
-    }
+void DomainGateCredential::CancelActivePushNonBlocking() noexcept {
+    _pushGeneration.fetch_add(1, std::memory_order_acq_rel);
 }
 
 IFACEMETHODIMP_(ULONG) DomainGateCredential::AddRef() noexcept {
@@ -77,7 +74,7 @@ IFACEMETHODIMP DomainGateCredential::Advise(ICredentialProviderCredentialEvents*
 }
 
 IFACEMETHODIMP DomainGateCredential::UnAdvise() noexcept {
-    StopPushThread();
+    CancelActivePushNonBlocking();
     std::lock_guard<std::mutex> lock(_mutex);
     if (_events) {
         _events->Release();
@@ -93,7 +90,7 @@ IFACEMETHODIMP DomainGateCredential::SetSelected(BOOL* pbAutoLogon) noexcept {
 }
 
 IFACEMETHODIMP DomainGateCredential::SetDeselected() noexcept {
-    StopPushThread();
+    CancelActivePushNonBlocking();
     std::lock_guard<std::mutex> lock(_mutex);
     _approvedPush.Clear();
     return S_OK;
@@ -182,10 +179,10 @@ IFACEMETHODIMP DomainGateCredential::SetStringValue(DWORD dwFieldID, PCWSTR psz)
         std::wstring val = psz ? psz : L"";
         if (val.size() > 512) return E_INVALIDARG;
 
-        // SECURITY: Any change to username or password immediately cancels any pending push thread
-        // and clears any previously approved push token to prevent cross-user MFA reuse on "Other user" tiles.
+        // SECURITY & UI RESPONSIVENESS: Atomically bump _pushGeneration without blocking the UI thread
+        // (no thread::join on LogonUI STA -> eliminates freezes during HTTP calls and COM SetFieldString deadlocks).
         if (dwFieldID == FID_USERNAME || dwFieldID == FID_PASSWORD) {
-            StopPushThread();
+            CancelActivePushNonBlocking();
         }
 
         std::lock_guard<std::mutex> lock(_mutex);
@@ -219,17 +216,26 @@ IFACEMETHODIMP DomainGateCredential::SetComboBoxSelectedValue(DWORD /*dwFieldID*
     return E_NOTIMPL;
 }
 
-void DomainGateCredential::UpdateStatusText(const std::wstring& text) noexcept {
+void DomainGateCredential::UpdateStatusText(const std::wstring& text, uint64_t expectedGen) noexcept {
     try {
+        if (expectedGen != 0 && _pushGeneration.load(std::memory_order_acquire) != expectedGen) {
+            return;
+        }
         ICredentialProviderCredentialEvents* ev = nullptr;
         {
             std::lock_guard<std::mutex> lock(_mutex);
+            if (expectedGen != 0 && _pushGeneration.load(std::memory_order_acquire) != expectedGen) {
+                return;
+            }
             _statusText = text;
             ev = _events;
             if (ev) ev->AddRef();
         }
         if (ev) {
-            ev->SetFieldString(this, FID_SMALL_TEXT, text.c_str());
+            // Final generation check immediately before COM callback outside _mutex
+            if (expectedGen == 0 || _pushGeneration.load(std::memory_order_acquire) == expectedGen) {
+                ev->SetFieldString(this, FID_SMALL_TEXT, text.c_str());
+            }
             ev->Release();
         }
     } catch (...) {}
@@ -239,7 +245,7 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
     if (dwFieldID != FID_SEND_PUSH_LINK) return E_INVALIDARG;
 
     try {
-        StopPushThread();
+        const uint64_t myGen = _pushGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
 
         std::wstring domain, user;
         SecureWString pwdCopy;
@@ -257,12 +263,12 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
 #endif
 
         if (user.empty() || (!skipPwd && pwdCopy.empty())) {
-            UpdateStatusText(L"Enter your username and password first, then click Send Push Approval.");
+            UpdateStatusText(L"Enter your username and password first, then click Send Push Approval.", myGen);
             return S_OK;
         }
 
         if (!skipPwd && !VerifyWindowsPassword(domain, user, pwdCopy)) {
-            UpdateStatusText(L"Invalid username or password.");
+            UpdateStatusText(L"Invalid username or password.", myGen);
             return S_OK;
         }
 
@@ -271,62 +277,68 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
 
         PushInitResponse init = client.InitiatePush(domain, user, scenario);
         if (init.networkUnreachable || !init.succeeded) {
-            UpdateStatusText(init.message.empty() ? L"Unable to initiate Push approval." : init.message);
+            UpdateStatusText(init.message.empty() ? L"Unable to initiate Push approval." : init.message, myGen);
             return S_OK;
         }
 
-        UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your Companion device.");
+        UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your Companion device.", myGen);
 
-        _cancelPush.store(false);
         std::wstring challengeId = init.challengeId;
         ProviderConfig cfgCopy = _cfg.Clone();
 
-        AddRef(); // Keep COM object alive for worker thread lifetime
-        _pushThread = std::thread([this, cfgCopy = std::move(cfgCopy), challengeId, domain, user, scenario]() noexcept {
+        AddRef(); // Keep COM object alive for detached polling worker lifetime
+        std::thread([this, cfgCopy = std::move(cfgCopy), challengeId, domain, user, scenario, myGen]() noexcept {
             AuthHttpClient pollClient(cfgCopy);
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(62);
-            while (!_cancelPush.load() && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(400));
-                if (_cancelPush.load()) break;
+            while (_pushGeneration.load(std::memory_order_acquire) == myGen && std::chrono::steady_clock::now() < deadline) {
+                // Sleep in 50ms slices so generation cancellation takes effect promptly without blocking UI
+                for (int slice = 0; slice < 8; ++slice) {
+                    if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
 
                 PushPollResponse st = pollClient.PollPushStatus(challengeId);
+                if (_pushGeneration.load(std::memory_order_acquire) != myGen) break;
                 if (st.networkUnreachable || st.httpStatus != 200) continue;
 
                 if (st.status == L"Approved" && !st.decisionToken.empty()) {
-                    bool identityStillMatches = false;
+                    bool accepted = false;
                     {
                         std::lock_guard<std::mutex> lock(_mutex);
-                        std::wstring curDomain, curUser;
-                        ParseDomainAndUser(_username, curDomain, curUser);
-                        if (_wcsicmp(curDomain.c_str(), domain.c_str()) == 0 &&
-                            _wcsicmp(curUser.c_str(), user.c_str()) == 0) {
-                            _approvedPush.token.assign(st.decisionToken);
-                            _approvedPush.domain = domain;
-                            _approvedPush.username = user;
-                            _approvedPush.scenario = scenario;
-                            identityStillMatches = true;
+                        if (_pushGeneration.load(std::memory_order_acquire) == myGen) {
+                            std::wstring curDomain, curUser;
+                            ParseDomainAndUser(_username, curDomain, curUser);
+                            if (_wcsicmp(curDomain.c_str(), domain.c_str()) == 0 &&
+                                _wcsicmp(curUser.c_str(), user.c_str()) == 0) {
+                                _approvedPush.token.assign(st.decisionToken);
+                                _approvedPush.domain = domain;
+                                _approvedPush.username = user;
+                                _approvedPush.scenario = scenario;
+                                accepted = true;
+                            }
                         }
                     }
-                    if (identityStillMatches) {
-                        UpdateStatusText(L"Push approved. Submit to complete Windows sign-in.");
+                    if (accepted) {
+                        UpdateStatusText(L"Push approved. Submit to complete Windows sign-in.", myGen);
                     }
                     break;
                 }
                 if (st.status == L"Denied") {
-                    UpdateStatusText(L"Push login request was denied on your device.");
+                    UpdateStatusText(L"Push login request was denied on your device.", myGen);
                     break;
                 }
                 if (st.status == L"FailedMatch") {
-                    UpdateStatusText(L"Push rejected after incorrect match number attempts.");
+                    UpdateStatusText(L"Push rejected after incorrect match number attempts.", myGen);
                     break;
                 }
                 if (st.status == L"Expired") {
-                    UpdateStatusText(L"Push approval timed out. Try again or enter a TOTP code.");
+                    UpdateStatusText(L"Push approval timed out. Try again or enter a TOTP code.", myGen);
                     break;
                 }
             }
             Release();
-        });
+        }).detach();
 
         return S_OK;
     } catch (...) {

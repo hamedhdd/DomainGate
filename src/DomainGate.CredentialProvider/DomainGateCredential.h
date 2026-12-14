@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <credentialprovider.h>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -96,8 +97,8 @@ private:
     void ParseDomainAndUser(const std::wstring& input, std::wstring& outDomain, std::wstring& outUser) const;
     std::wstring ScenarioToApiString() const;
     bool VerifyWindowsPassword(const std::wstring& domain, const std::wstring& user, const SecureWString& password) const noexcept;
-    void StopPushThread() noexcept;
-    void UpdateStatusText(const std::wstring& text) noexcept;
+    void CancelActivePushNonBlocking() noexcept;
+    void UpdateStatusText(const std::wstring& text, uint64_t expectedGen = 0) noexcept;
 
     std::atomic<LONG> _refCount{ 1 };
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
@@ -113,8 +114,9 @@ private:
     ApprovedPushState _approvedPush;
     ICredentialProviderCredentialEvents* _events = nullptr;
 
-    std::atomic<bool> _cancelPush{ false };
-    std::thread _pushThread;
+    // Monotonic generation counter: bumping this atomically invalidates any in-flight push polling
+    // thread without ever blocking or calling join() on the LogonUI UI thread.
+    std::atomic<uint64_t> _pushGeneration{ 0 };
 };
 
 } // namespace DomainGate

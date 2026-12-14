@@ -173,7 +173,7 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         Pass("Generic non-UAC CPUS_CREDUI prompts are left intact");
 
-        // UAC elevation (CREDUIWIN_ENUMERATE_ADMINS) MUST enforce strict allowlist
+        // UAC over-the-shoulder (CREDUIWIN_ENUMERATE_ADMINS) MUST enforce strict allowlist
         BOOL allowUac[5] = { TRUE, TRUE, TRUE, TRUE, TRUE };
         hr = filter->Filter(CPUS_CREDUI, CREDUIWIN_ENUMERATE_ADMINS, providers, allowUac, 5);
         if (FAILED(hr) || allowUac[0] != FALSE || allowUac[1] != FALSE || allowUac[4] != TRUE) {
@@ -181,6 +181,15 @@ int wmain(int argc, wchar_t* argv[]) {
             return Fail("UAC CPUS_CREDUI (CREDUIWIN_ENUMERATE_ADMINS) did not enforce strict allowlist!", hr);
         }
         Pass("UAC CPUS_CREDUI (CREDUIWIN_ENUMERATE_ADMINS) enforces strict DomainGate allowlist");
+
+        // UAC Admin self-prompt on secure desktop (ConsentPromptBehaviorAdmin=1 -> CREDUIWIN_SECURE_PROMPT) MUST also enforce strict allowlist
+        BOOL allowAdminSelf[5] = { TRUE, TRUE, TRUE, TRUE, TRUE };
+        hr = filter->Filter(CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT, providers, allowAdminSelf, 5);
+        if (FAILED(hr) || allowAdminSelf[0] != FALSE || allowAdminSelf[1] != FALSE || allowAdminSelf[4] != TRUE) {
+            filter->Release();
+            return Fail("Admin self-elevation UAC (CREDUIWIN_SECURE_PROMPT) did not enforce strict allowlist!", hr);
+        }
+        Pass("Admin self-elevation UAC (CREDUIWIN_SECURE_PROMPT) enforces strict DomainGate allowlist");
         filter->Release();
     }
 
@@ -195,12 +204,14 @@ int wmain(int argc, wchar_t* argv[]) {
         factory->Release();
         if (FAILED(hr) || !provider) return Fail("CreateInstance(Provider) failed", hr);
 
-        // Verify generic CPUS_CREDUI returns E_NOTIMPL while UAC returns S_OK
+        // Verify generic CPUS_CREDUI returns E_NOTIMPL while both UAC flags return S_OK
         if (provider->SetUsageScenario(CPUS_CREDUI, 0) != E_NOTIMPL)
             return Fail("Provider should return E_NOTIMPL for non-UAC generic CPUS_CREDUI");
         if (FAILED(provider->SetUsageScenario(CPUS_CREDUI, CREDUIWIN_ENUMERATE_ADMINS)))
-            return Fail("Provider failed SetUsageScenario for UAC CPUS_CREDUI");
-        Pass("Provider SetUsageScenario properly scopes CPUS_CREDUI to UAC elevation");
+            return Fail("Provider failed SetUsageScenario for UAC over-the-shoulder CPUS_CREDUI");
+        if (FAILED(provider->SetUsageScenario(CPUS_CREDUI, CREDUIWIN_SECURE_PROMPT)))
+            return Fail("Provider failed SetUsageScenario for Admin self-prompt UAC CPUS_CREDUI");
+        Pass("Provider SetUsageScenario properly scopes CPUS_CREDUI to both over-the-shoulder and Admin self-elevation UAC");
 
         if (FAILED(provider->SetUsageScenario(CPUS_LOGON, 0)))
             return Fail("SetUsageScenario(CPUS_LOGON) failed");
@@ -309,6 +320,21 @@ int wmain(int argc, wchar_t* argv[]) {
                     return Fail("SECURITY VIOLATION: Cross-user Push token unlocked victim account!");
                 }
                 Pass("Cross-user Push attack blocked: changing username cleared token & rejected victim sign-in");
+
+                // NON-BLOCKING UI TEST: Initiate another push, immediately edit password while pending,
+                // assert SetStringValue returns in <50ms (no freeze/deadlock!) and cancels stale poll.
+                cred->SetStringValue(2, testUser.c_str());
+                cred->SetStringValue(3, L"LabTestPass!2026");
+                cred->SetStringValue(4, L"");
+                if (FAILED(cred->CommandLinkClicked(5))) return Fail("Second Push initiate failed");
+
+                auto t0 = std::chrono::steady_clock::now();
+                cred->SetStringValue(3, L"EditedPasswordWhilePending!");
+                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+                if (elapsedMs > 50) {
+                    return Fail("UI FREEZE REGRESSION: SetStringValue(FID_PASSWORD) blocked >50ms while push was pending!");
+                }
+                Pass("Editing password while push is pending returned non-blocking (<50ms, zero UI freeze/deadlock)");
             }
         }
 
@@ -348,10 +374,19 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
 
-    if (canUnloadNow() != S_OK) {
+    // Allow any cancelled detached push polling worker (~50ms slice) to observe generation bump & call Release()
+    bool unloaded = false;
+    for (int i = 0; i < 40; ++i) {
+        if (canUnloadNow() == S_OK) {
+            unloaded = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!unloaded) {
         return Fail("DllCanUnloadNow() != S_OK — COM reference count leak!");
     }
-    Pass("DllCanUnloadNow() == S_OK (zero COM reference leaks)");
+    Pass("DllCanUnloadNow() == S_OK (zero COM reference leaks after detached worker cancellation)");
 
     FreeLibrary(hMod);
     CoUninitialize();

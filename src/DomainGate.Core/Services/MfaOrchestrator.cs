@@ -200,6 +200,18 @@ public sealed class MfaOrchestrator
 
         if (challenge.Status == PushChallengeStatus.Approved && challenge.User is not null)
         {
+            // SECURITY: Issue a decision token AT MOST ONCE per approved push challenge, and never after ExpiresAtUtc.
+            bool claimed = await _pushChallenges.TryClaimDecisionTokenAsync(challenge.Id, now, ct);
+            if (!claimed)
+            {
+                return new PushStatusResult(
+                    challenge.Id,
+                    PushChallengeStatus.Approved,
+                    null,
+                    challenge.ExpiresAtUtc,
+                    now > challenge.ExpiresAtUtc ? "Push approval expired." : "Decision token already claimed.");
+            }
+
             var (token, exp) = _decisionTokens.IssueDecisionToken(
                 challenge.User.Domain, challenge.User.SamAccountName, challenge.MachineName, challenge.Scenario, MfaFactorType.Push);
             return new PushStatusResult(challenge.Id, PushChallengeStatus.Approved, token, exp, "Push approved.");
@@ -222,7 +234,7 @@ public sealed class MfaOrchestrator
         var normUser = LogSanitizer.NormalizeUsername(username);
         var normMachine = LogSanitizer.Sanitize(authenticatedMachineName, 128).ToUpperInvariant();
 
-        bool consumed = _decisionTokens.ConsumeDecisionToken(token, normDomain, normUser, normMachine, scenario);
+        bool consumed = await _decisionTokens.ConsumeDecisionTokenAsync(token, normDomain, normUser, normMachine, scenario, ct);
         await _audit.WriteAsync(new AuditEventEntry(
             correlationId,
             "DecisionTokenConsume",

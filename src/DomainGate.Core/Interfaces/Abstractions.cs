@@ -70,11 +70,16 @@ public interface IAuditLogger
     Task WriteAsync(AuditEventEntry entry, CancellationToken ct = default);
 }
 
+public interface IConsumedTokenStore
+{
+    Task<bool> TryConsumeAsync(string nonce, DateTimeOffset expiresAtUtc, CancellationToken ct = default);
+}
+
 public interface IDecisionTokenService
 {
     (string Token, DateTimeOffset ExpiresUtc) IssueDecisionToken(string domain, string username, string machineName, LogonScenario scenario, MfaFactorType factor);
     bool ValidateDecisionToken(string token, string domain, string username, string machineName, LogonScenario scenario);
-    bool ConsumeDecisionToken(string token, string domain, string username, string machineName, LogonScenario scenario);
+    Task<bool> ConsumeDecisionTokenAsync(string token, string domain, string username, string machineName, LogonScenario scenario, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -100,6 +105,7 @@ public interface IPushChallengeRepository
 {
     Task AddAsync(PushChallenge challenge, CancellationToken ct = default);
     Task<PushChallenge?> FindByIdAsync(Guid challengeId, CancellationToken ct = default);
+    Task<bool> TryClaimDecisionTokenAsync(Guid challengeId, DateTimeOffset utcNow, CancellationToken ct = default);
     Task<IReadOnlyList<PushChallenge>> ListPendingForUserAsync(Guid userId, DateTimeOffset utcNow, CancellationToken ct = default);
     Task<IReadOnlyList<PushChallenge>> ListRecentAsync(int limit = 50, CancellationToken ct = default);
     Task SaveChangesAsync(CancellationToken ct = default);

@@ -72,6 +72,8 @@ public sealed class PushChallenge
     public DateTimeOffset ExpiresAtUtc { get; set; }
     public DateTimeOffset? ResolvedAtUtc { get; set; }
     public Guid? ResolvedByDeviceId { get; set; }
+    public bool DecisionTokenIssued { get; set; }
+    public DateTimeOffset? DecisionTokenIssuedAtUtc { get; set; }
     public string CorrelationId { get; set; } = string.Empty;
 }
 
@@ -135,6 +137,13 @@ public sealed class AuditEvent
     public LogonScenario Scenario { get; set; }
     public string? FactorUsed { get; set; }
     public string Detail { get; set; } = string.Empty;
+}
+
+public sealed class ConsumedDecisionToken
+{
+    public string Nonce { get; set; } = string.Empty;
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+    public DateTimeOffset ConsumedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }
 
 public sealed class AdminAccount

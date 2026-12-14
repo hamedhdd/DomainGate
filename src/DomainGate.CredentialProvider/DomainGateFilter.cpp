@@ -1,7 +1,7 @@
 #include "DomainGateFilter.h"
 #include "Config.h"
 #include "Guids.h"
-#include <wincred.h>
+#include "ScenarioPolicy.h"
 
 namespace DomainGate {
 
@@ -53,28 +53,7 @@ IFACEMETHODIMP DomainGateFilter::Filter(
             return S_OK;
         }
 
-        bool shouldEnforce = false;
-        switch (cpus) {
-            case CPUS_LOGON: {
-                const bool isRdp = (GetSystemMetrics(SM_REMOTESESSION) != 0);
-                shouldEnforce = isRdp ? cfg.enableForRdp : cfg.enableForLogon;
-                break;
-            }
-            case CPUS_UNLOCK_WORKSTATION:
-                shouldEnforce = cfg.enableForUnlock;
-                break;
-            case CPUS_CREDUI:
-                // Scope CredUI strictly to UAC administrator elevation prompts (CREDUIWIN_ENUMERATE_ADMINS)
-                // unless an administrator explicitly opts in to filtering all generic CredUI prompts.
-                shouldEnforce = cfg.enableForUac &&
-                    (cfg.applyCredUiToAllPrompts || ((dwFlags & CREDUIWIN_ENUMERATE_ADMINS) != 0));
-                break;
-            default:
-                shouldEnforce = false;
-                break;
-        }
-
-        if (!shouldEnforce) {
+        if (!ShouldEnforceForScenario(cfg, cpus, dwFlags)) {
             return S_OK;
         }
 

@@ -46,6 +46,21 @@ public sealed class PushChallengeRepository(DomainGateDbContext db) : IPushChall
                 .ThenInclude(u => u!.PushDevices)
             .FirstOrDefaultAsync(c => c.Id == challengeId, ct);
 
+    public async Task<bool> TryClaimDecisionTokenAsync(Guid challengeId, DateTimeOffset utcNow, CancellationToken ct = default)
+    {
+        // Atomic SQL conditional UPDATE ensures at most one decision token is ever minted per approved push,
+        // even under concurrent polling or across multi-node HA servers, and never past ExpiresAtUtc.
+        int rows = await db.PushChallenges
+            .Where(c => c.Id == challengeId
+                && c.Status == PushChallengeStatus.Approved
+                && !c.DecisionTokenIssued
+                && c.ExpiresAtUtc >= utcNow)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(c => c.DecisionTokenIssued, true)
+                .SetProperty(c => c.DecisionTokenIssuedAtUtc, utcNow), ct);
+        return rows == 1;
+    }
+
     public async Task<IReadOnlyList<PushChallenge>> ListPendingForUserAsync(Guid userId, DateTimeOffset utcNow, CancellationToken ct = default) =>
         await db.PushChallenges
             .Where(c => c.UserId == userId && c.Status == PushChallengeStatus.Pending && c.ExpiresAtUtc > utcNow)
@@ -148,5 +163,42 @@ public sealed class AuditRepository(DomainGateDbContext db) : IAuditRepository
         int failed = events.Count(e => e.Outcome is "Failed" or "LockedOut" or "RateLimited" or "DeniedByUser" or "WrongMatchNumber" or "InvalidSignature");
         int pushApproved = events.Count(e => e.EventType == "PushRespond" && e.Outcome == "Approved");
         return (total, succeeded, failed, pushApproved);
+    }
+}
+
+/// <summary>
+/// Database-backed consumed decision token store using unique primary-key insert semantics,
+/// guaranteeing single-use replay protection across server restarts and multi-node HA deployments.
+/// </summary>
+public sealed class EfConsumedTokenStore(DomainGateDbContext db) : IConsumedTokenStore
+{
+    public async Task<bool> TryConsumeAsync(string nonce, DateTimeOffset expiresAtUtc, CancellationToken ct = default)
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        // Best-effort pruning of expired nonces so table remains tiny
+        await db.ConsumedDecisionTokens
+            .Where(t => t.ExpiresAtUtc < now)
+            .ExecuteDeleteAsync(ct);
+
+        var entry = new ConsumedDecisionToken
+        {
+            Nonce = nonce,
+            ExpiresAtUtc = expiresAtUtc,
+            ConsumedAtUtc = now
+        };
+
+        db.ConsumedDecisionTokens.Add(entry);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (DbUpdateException)
+        {
+            // Unique primary key violation -> token nonce was already consumed (replay blocked)
+            db.Entry(entry).State = EntityState.Detached;
+            return false;
+        }
     }
 }

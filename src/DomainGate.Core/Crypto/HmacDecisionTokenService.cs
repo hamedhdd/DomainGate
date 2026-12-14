@@ -7,22 +7,51 @@ using DomainGate.Core.Models;
 namespace DomainGate.Core.Crypto;
 
 /// <summary>
+/// In-memory consumed nonce store for standalone Core unit tests (production uses EfConsumedTokenStore).
+/// </summary>
+public sealed class InMemoryConsumedTokenStore(TimeProvider? timeProvider = null) : IConsumedTokenStore
+{
+    private readonly ConcurrentDictionary<string, long> _consumed = new(StringComparer.Ordinal);
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
+
+    public Task<bool> TryConsumeAsync(string nonce, DateTimeOffset expiresAtUtc, CancellationToken ct = default)
+    {
+        if (_consumed.Count >= 256)
+        {
+            long now = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
+            foreach (var kv in _consumed)
+            {
+                if (kv.Value < now)
+                    _consumed.TryRemove(kv.Key, out _);
+            }
+        }
+
+        return Task.FromResult(_consumed.TryAdd(nonce, expiresAtUtc.ToUnixTimeSeconds()));
+    }
+}
+
+/// <summary>
 /// Issues short-lived (90s) HMAC-SHA256 decision tokens bound to (domain, username, machine, scenario)
-/// and enforces strict single-use consumption via a replay-prevention nonce cache.
+/// and delegates single-use replay tracking to an injectable IConsumedTokenStore (DB-backed in Server for restart & HA safety).
 /// </summary>
 public sealed class HmacDecisionTokenService : IDecisionTokenService
 {
     private readonly byte[] _signingKey;
+    private readonly IConsumedTokenStore _consumedStore;
     private readonly TimeSpan _lifetime;
     private readonly TimeProvider _timeProvider;
-    private readonly ConcurrentDictionary<string, long> _consumedNonces = new(StringComparer.Ordinal);
 
-    public HmacDecisionTokenService(byte[] signingKey, TimeSpan? lifetime = null, TimeProvider? timeProvider = null)
+    public HmacDecisionTokenService(
+        byte[] signingKey,
+        IConsumedTokenStore? consumedStore = null,
+        TimeSpan? lifetime = null,
+        TimeProvider? timeProvider = null)
     {
         if (signingKey is null || signingKey.Length < 32)
             throw new ArgumentException("Decision token signing key must be at least 32 bytes.", nameof(signingKey));
 
         _signingKey = (byte[])signingKey.Clone();
+        _consumedStore = consumedStore ?? new InMemoryConsumedTokenStore(timeProvider);
         _lifetime = lifetime ?? TimeSpan.FromSeconds(90);
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -46,13 +75,18 @@ public sealed class HmacDecisionTokenService : IDecisionTokenService
     public bool ValidateDecisionToken(string token, string domain, string username, string machineName, LogonScenario scenario) =>
         TryParseAndVerify(token, domain, username, machineName, scenario, out _, out _);
 
-    public bool ConsumeDecisionToken(string token, string domain, string username, string machineName, LogonScenario scenario)
+    public Task<bool> ConsumeDecisionTokenAsync(
+        string token,
+        string domain,
+        string username,
+        string machineName,
+        LogonScenario scenario,
+        CancellationToken ct = default)
     {
         if (!TryParseAndVerify(token, domain, username, machineName, scenario, out string nonce, out long expUnix))
-            return false;
+            return Task.FromResult(false);
 
-        PruneExpiredNonces();
-        return _consumedNonces.TryAdd(nonce, expUnix);
+        return _consumedStore.TryConsumeAsync(nonce, DateTimeOffset.FromUnixTimeSeconds(expUnix), ct);
     }
 
     private bool TryParseAndVerify(
@@ -119,19 +153,6 @@ public sealed class HmacDecisionTokenService : IDecisionTokenService
 
         nonce = fields[6];
         return !string.IsNullOrWhiteSpace(nonce);
-    }
-
-    private void PruneExpiredNonces()
-    {
-        if (_consumedNonces.Count < 256)
-            return;
-
-        long nowUnix = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
-        foreach (var kv in _consumedNonces)
-        {
-            if (kv.Value < nowUnix)
-                _consumedNonces.TryRemove(kv.Key, out _);
-        }
     }
 
     private static string Base64UrlEncode(byte[] bytes) =>

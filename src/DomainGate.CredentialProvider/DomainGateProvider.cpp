@@ -1,8 +1,8 @@
 #include "DomainGateProvider.h"
 #include "DomainGateFilter.h"
 #include "Guids.h"
+#include "ScenarioPolicy.h"
 #include <propkey.h>
-#include <wincred.h>
 
 namespace DomainGate {
 
@@ -79,22 +79,7 @@ IFACEMETHODIMP DomainGateProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SC
     try {
         _cfg = ConfigLoader::Load();
         _cpus = cpus;
-
-        switch (cpus) {
-            case CPUS_LOGON: {
-                const bool isRdp = (GetSystemMetrics(SM_REMOTESESSION) != 0);
-                return (isRdp ? _cfg.enableForRdp : _cfg.enableForLogon) ? S_OK : E_NOTIMPL;
-            }
-            case CPUS_UNLOCK_WORKSTATION:
-                return _cfg.enableForUnlock ? S_OK : E_NOTIMPL;
-            case CPUS_CREDUI: {
-                bool enabled = _cfg.enableForUac &&
-                    (_cfg.applyCredUiToAllPrompts || ((dwFlags & CREDUIWIN_ENUMERATE_ADMINS) != 0));
-                return enabled ? S_OK : E_NOTIMPL;
-            }
-            default:
-                return E_NOTIMPL;
-        }
+        return ShouldEnforceForScenario(_cfg, cpus, dwFlags) ? S_OK : E_NOTIMPL;
     } catch (...) {
         return E_FAIL;
     }

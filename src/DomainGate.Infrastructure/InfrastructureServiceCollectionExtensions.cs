@@ -21,7 +21,11 @@ public static class InfrastructureServiceCollectionExtensions
         var (vaultKey, tokenSigningKey) = MasterKeyProvider.LoadOrProvisionKeys(dataDir, envKey);
 
         services.AddSingleton<ISecretProtector>(_ => new AesGcmSecretProtector(vaultKey));
-        services.AddSingleton<IDecisionTokenService>(_ => new HmacDecisionTokenService(tokenSigningKey, TimeSpan.FromSeconds(90)));
+        services.AddScoped<IConsumedTokenStore, EfConsumedTokenStore>();
+        services.AddScoped<IDecisionTokenService>(sp => new HmacDecisionTokenService(
+            tokenSigningKey,
+            sp.GetRequiredService<IConsumedTokenStore>(),
+            TimeSpan.FromSeconds(90)));
         services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
         services.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
         services.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();

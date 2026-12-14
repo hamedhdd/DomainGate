@@ -17,15 +17,14 @@ namespace DomainGate.Server.Tests;
 public sealed class EndToEndAuthApiTests : IAsyncLifetime
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), "DomainGateTests_" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly string _sharedMasterKeyB64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
     private WebApplicationFactory<Program> _factory = null!;
     private HttpClient _client = null!;
 
-    public Task InitializeAsync()
+    private WebApplicationFactory<Program> CreateServerFactory()
     {
-        Directory.CreateDirectory(_tempDir);
         string dbPath = Path.Combine(_tempDir, "test.db");
-
-        _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        return new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseContentRoot(_tempDir);
             builder.ConfigureAppConfiguration((_, cfg) =>
@@ -37,12 +36,18 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
                     ["ActiveDirectory:Mode"] = "Local",
                     ["ActiveDirectory:DefaultDomain"] = "CORP",
                     ["ActiveDirectory:DnsDomainName"] = "corp.local",
+                    ["DomainGate:MasterKeyBase64"] = _sharedMasterKeyB64,
                     ["DomainGate:BootstrapAdminUser"] = "secadmin",
                     ["DomainGate:BootstrapAdminPassword"] = "StrongTestAdmin!2026"
                 });
             });
         });
+    }
 
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_tempDir);
+        _factory = CreateServerFactory();
         _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
         return Task.CompletedTask;
     }
@@ -278,9 +283,53 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         Assert.Equal("Approved", stDoc.RootElement.GetProperty("status").GetString());
         string pushToken = stDoc.RootElement.GetProperty("decisionToken").GetString()!;
 
+        // Polling the same approved push challenge a SECOND time MUST NOT mint another decision token!
+        using var statusReq2 = CreateSignedMachineRequest(HttpMethod.Get, $"/api/v1/auth/push/{challengeId}/status", machineKey, hmacKey);
+        var stRes2 = await _client.SendAsync(statusReq2);
+        using var stDoc2 = JsonDocument.Parse(await stRes2.Content.ReadAsStringAsync());
+        Assert.Equal("Approved", stDoc2.RootElement.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, stDoc2.RootElement.GetProperty("decisionToken").ValueKind);
+
         using var consumePush = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", machineKey, hmacKey,
             new { domain = "CORP", username = "alice", scenario = "RemoteDesktop", decisionToken = pushToken });
         Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(consumePush)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Consumed_Decision_Token_Stays_Rejected_Across_Server_Restarts_And_HA_Nodes()
+    {
+        string machineKey, hmacKey, totpBase32;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+
+            var user = await enroll.EnsureUserAsync("CORP", "hauser", "HA User");
+            totpBase32 = (await enroll.BeginTotpEnrollmentAsync(user.Id, "Token", autoConfirm: true)).Base32Secret;
+            var reg = await machSvc.RegisterOrRotateMachineAsync("CORP", "WKSTN-HA");
+            machineKey = reg.ApiKeyPlaintext;
+            hmacKey = reg.HmacSecretBase64;
+        }
+
+        string code = new TotpAlgorithm().ComputeCode(Base32Encoder.Decode(totpBase32), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        using var vReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/verify", machineKey, hmacKey,
+            new { domain = "CORP", username = "hauser", factor = "Totp", code, scenario = "InteractiveLogon" });
+        var vRes = await _client.SendAsync(vReq);
+        Assert.Equal(HttpStatusCode.OK, vRes.StatusCode);
+        using var vDoc = JsonDocument.Parse(await vRes.Content.ReadAsStringAsync());
+        string token = vDoc.RootElement.GetProperty("decisionToken").GetString()!;
+
+        // Consume on Node 1 -> succeeds
+        using var c1 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", machineKey, hmacKey,
+            new { domain = "CORP", username = "hauser", scenario = "InteractiveLogon", decisionToken = token });
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(c1)).StatusCode);
+
+        // Spin up independent Node 2 (or restarted server) sharing the same DB & master key -> replay MUST STILL fail (401)!
+        await using var node2Factory = CreateServerFactory();
+        using var node2Client = node2Factory.CreateClient();
+        using var c2 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", machineKey, hmacKey,
+            new { domain = "CORP", username = "hauser", scenario = "InteractiveLogon", decisionToken = token });
+        Assert.Equal(HttpStatusCode.Unauthorized, (await node2Client.SendAsync(c2)).StatusCode);
     }
 
     [Fact]

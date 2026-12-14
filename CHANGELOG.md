@@ -2,6 +2,19 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.2.0] - 2026-12-14
+
+### Security
+- **Single-Shot Push Token Issuance (`MfaOrchestrator.cs`, `Repositories.cs`):** Added `DecisionTokenIssued` flag on `PushChallenge` claimed atomically via SQL `ExecuteUpdateAsync` (checking `Status == Approved && !DecisionTokenIssued && ExpiresAtUtc >= now`), ensuring one approved push can mint at most one decision token and never past expiry.
+- **Database-Backed Consumed Decision Tokens (`EfConsumedTokenStore`, `ConsumedDecisionToken`):** Replaced in-memory nonce tracking in `DomainGate.Server` with a unique-PK `ConsumedDecisionTokens` table so consumed decision tokens cannot be replayed across server restarts or multi-node HA clusters.
+- **Expanded UAC Self-Elevation Coverage (`ScenarioPolicy.h`):** Consolidated filter and provider scenario logic into a shared `ShouldEnforceForScenario` helper covering `CREDUIWIN_ENUMERATE_ADMINS` (over-the-shoulder UAC), `CREDUIWIN_SECURE_PROMPT`, and `%SystemRoot%\System32\consent.exe` (Admin self-elevation `ConsentPromptBehaviorAdmin = 1`) while keeping ordinary non-UAC app CredUI dialogs untouched.
+
+### Fixed
+- **Eliminated LogonUI Thread Freeze & Deadlock on Credential Edit (`DomainGateCredential.cpp`):** Replaced synchronous `StopPushThread()` (`std::thread::join()`) in `SetStringValue` with an atomic monotonic `_pushGeneration` counter and detached polling worker; editing username/password during an active push returns immediately (`< 50ms`) without blocking on WinHTTP or risking a `SetFieldString` COM STA deadlock, while stale polling workers drop late approvals cleanly.
+
+### Added
+- Regression tests for single-shot push claim, cross-restart / multi-node HA consumed-token replay rejection (`EndToEndAuthApiTests.cs`), `CREDUIWIN_SECURE_PROMPT` UAC filtering, and `< 50ms` non-blocking password edits during pending push (`tests/DomainGate.CpTestHarness/main.cpp`).
+
 ## [1.1.0] - 2026-12-14
 
 ### Security

@@ -50,6 +50,7 @@ DomainGate/
 │   │       └── js/companion.js                     # IndexedDB non-extractable ECDSA P-256 Push Approver client
 │   ├── DomainGate.CredentialProvider/
 │   │   ├── Guids.h                                 # COM CLSIDs for Provider, Filter & Windows Password Provider
+│   │   ├── ScenarioPolicy.h                        # Shared Logon/RDP/Unlock/UAC (CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT | consent.exe) policy
 │   │   ├── SecureMemory.h                          # RAII SecureWString, CoTaskMemBuffer, checked KERB_INTERACTIVE_UNLOCK_LOGON serializer
 │   │   ├── Config.h / Config.cpp                   # GPO > Local HKLM registry reader with DPAPI decryption
 │   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + optional mTLS JSON client
@@ -123,6 +124,7 @@ DomainGate/
 | `RegisteredMachines` | `Id` (`Guid`) | `UNIQUE (Domain, MachineName)`, `UNIQUE (ApiKeyPrefix)`, `INDEX (ClientCertThumbprint)` | — |
 | `PolicyRules` | `Id` (`Guid`) | `(IsEnabled, Priority)` | — |
 | `AuditEvents` | `Id` (`long` identity) | `(TimestampUtc)`, `(Username, TimestampUtc)` | — |
+| `ConsumedDecisionTokens` | `Nonce` (`string[64]`) | `INDEX (ExpiresAtUtc)` (unique PK prevents restart/HA replay) | — |
 | `AdminAccounts` | `Id` (`Guid`) | `UNIQUE (Username)` | — |
 
 ---

@@ -1,0 +1,283 @@
+# DomainGate v1.2.2 — Step-by-Step Deployment & Usage Guide
+
+This guide walks you from a **5-minute local lab test** all the way to a **production Active Directory domain-wide rollout**, including TLS/LDAPS hardening, Break-Glass safety, GPO/MSI deployment, and emergency rollback.
+
+---
+
+## Before You Start: Safety Rules
+
+1. **Never install `DomainGateEndpoint-1.2.2-x64.msi` directly on your primary workstation first.** Always validate on a domain-joined test VM with **WinRM enabled** (`Enable-PSRemoting -Force`) so you can roll back remotely if anything is misconfigured.
+2. **Always create at least one Break-Glass account** (marked `Break-Glass` in DomainGate) before enabling MFA policies on Domain Admins.
+3. **Production endpoints must use HTTPS (TLS 1.2/1.3).** The production `DomainGateCP.dll` refuses plain HTTP unconditionally.
+4. **Know the Phase 1 security boundary:** Phase 1 enforces 2FA on interactive UI logons (Console, Lock Screen, UAC elevation, non-NLA RDP). Non-interactive protocols (SMB, WinRM, LDAP) and CredSSP/NLA RDP require firewall/RD Gateway controls until Phase 2 PKINIT (`SMARTCARD_REQUIRED`) is enabled.
+
+---
+
+## Part 1 — Download or Build the Release
+
+### Option A: Use Prebuilt Artifacts from GitHub Release (`v1.2.2`)
+Download from [GitHub Releases (`v1.2.2`)](https://github.com/hamedhdd/DomainGate/releases/tag/v1.2.2):
+- `DomainGateServer-1.2.2-win-x64.zip` — Central Auth Server + Admin Console + Companion Push PWA
+- `DomainGateEndpoint-1.2.2-x64.msi` — Windows x64 Credential Provider v2 installer (GPO-ready)
+- `SHA256SUMS-1.2.2.txt` — Verify integrity before deploying:
+  ```powershell
+  Get-FileHash .\DomainGateEndpoint-1.2.2-x64.msi, .\DomainGateServer-1.2.2-win-x64.zip -Algorithm SHA256
+  ```
+
+### Option B: Build from Source
+Prerequisites: **.NET 9 SDK**, **Visual Studio 2022 (MSVC C++20 x64 + Windows 10/11 SDK)**, **WiX v5** (`dotnet tool install -g wix`).
+
+```powershell
+git clone https://github.com/hamedhdd/DomainGate.git
+cd DomainGate
+
+# 1. Build and run all 18 .NET unit & API security tests
+dotnet test DomainGate.sln --nologo
+
+# 2. Build hardened native Production DLL, Test DLL, and safe COM Harness
+powershell -ExecutionPolicy Bypass -File src\DomainGate.CredentialProvider\build-native.ps1 -Configuration Release
+
+# 3. Build x64 GPO-deployable MSI
+powershell -ExecutionPolicy Bypass -File deploy\msi\build-msi.ps1
+```
+
+---
+
+## Part 2 — Quick 5-Minute Local Lab Walkthrough (No AD Required)
+
+Run the Auth Server locally to explore the Admin Console, TOTP enrollment, Companion Push PWA, and safe COM testing without modifying Windows logon.
+
+### Step 1: Start `DomainGate.Server`
+```powershell
+$env:DomainGate__BootstrapAdminUser = "secadmin"
+$env:DomainGate__BootstrapAdminPassword = "ChangeMe-Lab-Admin!2026"
+dotnet run --project src\DomainGate.Server
+```
+Verify health:
+```powershell
+Invoke-RestMethod http://127.0.0.1:8443/api/v1/health
+# Expected: status = healthy, version = 1.2.2
+```
+
+### Step 2: Sign In & Enroll Mandatory Admin TOTP MFA
+1. Open `http://127.0.0.1:8443/` in your browser.
+2. Enter `secadmin` and your bootstrap password, then click **Continue**.
+3. On first login, DomainGate enforces **mandatory Admin MFA**:
+   - Scan the QR code with any RFC 6238 authenticator app (REINER SCT Authenticator, Microsoft Authenticator, Google Authenticator, 2FAS, etc.).
+   - Enter the live 6-digit code and click **Verify and sign in**.
+   - Your session rotates to an MFA-verified `SuperAdmin` session.
+
+### Step 3: Add a Test User & Enroll 2FA Factors
+1. Open **Users and factors** in the left sidebar.
+2. Under **Add domain user**, enter Domain `CORP`, sAMAccountName `alice`, Display name `Alice Chen`, and click **Add user**.
+3. Click **Enroll TOTP** on `CORP\alice`, scan the QR code with an authenticator app, enter a 6-digit code, and click **Confirm enrollment**.
+4. Click **Recovery codes** on `CORP\alice` to generate 10 single-use Argon2id-hashed backup codes (save them offline; they are shown once).
+
+### Step 4: Pair the Companion Push Approver PWA
+1. In the same browser (signed in as admin), click **Companion Push PWA** in the sidebar (opens `/companion.html`).
+2. Copy `alice`'s User ID (or query `GET /api/v1/admin/users`) into **User ID**, enter a device label (e.g. `Work Phone`), and click **Generate ECDSA key and pair**.
+3. Your browser generates a non-extractable **ECDSA P-256** key pair in IndexedDB/Web Crypto and starts listening for Windows login Push prompts.
+
+### Step 5: Register a Test Workstation & Run the Safe COM Harness
+1. In the Admin Console, open **Endpoints**, enter Domain `CORP` and Computer name `$env:COMPUTERNAME`, and click **Register endpoint**.
+2. Copy the one-time **API Key** and **HMAC Key (Base64)**.
+3. Run the user-mode COM harness (loads `DomainGateCP.Test.dll` safely outside `LogonUI.exe`):
+   ```powershell
+   .\out\native\TestBuild\DomainGate.CpTestHarness.exe `
+     --dll .\out\native\TestBuild\DomainGateCP.Test.dll `
+     --prod-dll .\out\native\Release\DomainGateCP.dll `
+     --server-url "http://127.0.0.1:8443" `
+     --machine-key "<API_KEY>" `
+     --hmac-key "<HMAC_BASE64>" `
+     --user "CORP\alice" `
+     --totp "<LIVE_6_DIGIT_TOTP>"
+   ```
+   You should see `ALL_HARDENED_COM_HARNESS_CHECKS_PASSED` and the live event immediately appear in the Admin Console **Overview** and **Audit log** tabs.
+
+---
+
+## Part 3 — Production Active Directory Deployment
+
+### Step 1: Provision the Central Auth Server (Windows Server)
+
+1. **Publish & extract the server** to `C:\Services\DomainGateServer`:
+   ```powershell
+   dotnet publish src\DomainGate.Server\DomainGate.Server.csproj -c Release -o C:\Services\DomainGateServer
+   # Or extract DomainGateServer-1.2.2-win-x64.zip to C:\Services\DomainGateServer
+   ```
+
+2. **Issue an Enterprise PKI TLS Certificate (AD CS):**
+   - Enroll a Web Server certificate for the Auth Server's FQDN (e.g. `mfa.corp.local`) with RSA ≥ 2048 or ECDSA P-256+, SHA-256, and matching DNS SAN (`DNS=mfa.corp.local`), installed in `LocalMachine\My`.
+   - Ensure all domain workstations trust your Enterprise Root CA via GPO (standard in AD CS).
+
+3. **Configure Production `appsettings.Production.json`** in `C:\Services\DomainGateServer`:
+   ```json
+   {
+     "Kestrel": {
+       "Endpoints": {
+         "Https": {
+           "Url": "https://0.0.0.0:8443",
+           "Certificate": {
+             "Subject": "mfa.corp.local",
+             "Store": "My",
+             "Location": "LocalMachine"
+           }
+         }
+       }
+     },
+     "Database": {
+       "Provider": "SqlServer",
+       "ConnectionString": "Server=sql01.corp.local;Database=DomainGate;Integrated Security=True;Encrypt=True;TrustServerCertificate=False;"
+     },
+     "ActiveDirectory": {
+       "Mode": "Ldaps",
+       "DomainController": "dc01.corp.local",
+       "Port": 636,
+       "BaseDn": "DC=corp,DC=local",
+       "DefaultDomain": "CORP",
+       "DnsDomainName": "corp.local",
+       "UseKerberosServiceAccount": true
+     },
+     "DomainGate": {
+       "BootstrapAdminUser": "secadmin"
+     }
+   }
+   ```
+   > **Single-server vs. Multi-Node HA:** For a single server, `"Provider": "Sqlite"` works out of the box (WAL mode + DPAPI-protected `data\master.key.dpapi`). For **multi-node HA** behind a load balancer, use **SQL Server** or **PostgreSQL** and set the same 32-byte Base64 cluster master key in `DOMAINGATE_MASTER_KEY_B64` (stored via a hardened gMSA/machine secret store, backed up offline!).
+   >
+   > Generate a 32-byte HA master key:
+   > ```powershell
+   > $b = New-Object byte[] 32; [System.Security.Cryptography.RandomNumberGenerator]::Fill($b); [Convert]::ToBase64String($b)
+   > ```
+
+4. **Install & Start as a Native Windows Service** (run under a Group Managed Service Account or dedicated least-privilege AD service account that has read access to AD user `memberOf` and SQL DB):
+   ```powershell
+   sc.exe create DomainGateAuthServer binPath= "C:\Services\DomainGateServer\DomainGate.Server.exe" start= auto DisplayName= "DomainGate MFA Authentication Server"
+   sc.exe start DomainGateAuthServer
+   ```
+   - Restrict `C:\Services\DomainGateServer\data` NTFS ACLs to `SYSTEM`, `Administrators`, and the service account only.
+   - Retrieve the one-time initial password from `C:\Services\DomainGateServer\data\initial-admin-password.txt`, sign in at `https://mfa.corp.local:8443/`, enroll your Admin TOTP MFA, and **immediately delete `initial-admin-password.txt`**.
+   - Lock down firewall TCP `8443`: allow `/api/v1/auth/*` from domain workstation subnets, and restrict Admin Console access to your management/jump-host VLAN (or reverse proxy).
+
+---
+
+### Step 2: Configure Break-Glass Accounts & Domain Policies
+
+1. In **Users and factors**, add your emergency break-glass domain account(s) (e.g., `CORP\bg-admin`) with **Break-glass exemption** checked (`SuperAdmin` only). Store break-glass credentials in a physical/offline vault and alert on any `BypassBreakGlass` audit event.
+2. In **Domain policies**, configure priority-ordered rules (lower priority number evaluates first):
+   - **Rule 10 — `Domain Admins Strict`:** Target AD Group `Domain Admins`, Logon + Unlock + RDP + UAC checked, `AllowUnenrolledGrace = false`, `FailBehavior = FailClosed`.
+   - **Rule 50 — `Pilot Group`:** Target AD Group `MFA-Pilot-Users`, enable scenarios needed, optionally set `AllowUnenrolledGrace = false` once users have enrolled TOTP/Push.
+   - **Rule 100 — `Default Domain MFA`:** Target AD Group `*` (catch-all). Remember: accounts that cannot be resolved in AD or match no rule fail closed (`Deny` or enforced `RequireMfa`), never `Bypass`.
+3. Create **Operator** (helpdesk user enrollment) and **Auditor** (read-only SIEM/compliance) admin accounts via `POST /api/v1/admin/accounts` so day-to-day operators cannot alter security policies or break-glass exemptions.
+4. Enroll pilot users' TOTP authenticators (hardware tokens like REINER SCT Authenticator / Authenticator mini or phone apps), Companion Push devices, and print/store their recovery codes **before** installing the endpoint MSI on their workstations.
+
+---
+
+### Step 3: Validate on an Isolated Pilot Lab VM First
+
+1. On a domain-joined Windows 10/11 test VM, **confirm remote rollback access works first**:
+   ```powershell
+   # From your management machine, confirm WinRM works before installing:
+   Invoke-Command -ComputerName LAB-VM01 -ScriptBlock { hostname }
+   ```
+2. Register `LAB-VM01` in the Admin Console (**Endpoints -> Register endpoint**) and copy the **API Key** and **HMAC Key (Base64)** (or enter the VM's AD CS Computer certificate SHA-1 thumbprint for mTLS!).
+3. Install the MSI on `LAB-VM01`:
+   ```powershell
+   msiexec /i DomainGateEndpoint-1.2.2-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
+   ```
+4. Apply the machine credentials securely (DPAPI `LocalMachine` + `SYSTEM`/`Administrators`-only registry ACL):
+   ```powershell
+   Import-Module "C:\Program Files\DomainGate\PowerShell\DomainGate.psd1"
+   Register-DomainGateMachine `
+     -ServerUrl "https://mfa.corp.local:8443" `
+     -MachineApiKey "<API_KEY>" `
+     -MachineHmacKey "<HMAC_BASE64>" `
+     -DefaultDomain "CORP"
+
+   Test-DomainGateConnection
+   Get-DomainGateStatus
+   ```
+5. **Run the Lab Verification Checklist on `LAB-VM01`:**
+   - [ ] Lock the workstation (`Win+L`) -> confirm ONLY the **DomainGate MFA** tile is shown (Windows Password & Windows Hello PIN are hidden).
+   - [ ] Unlock with AD password + 6-digit TOTP code -> succeeds; verify immediate TOTP code reuse is rejected.
+   - [ ] Sign out & sign back in using **Send Push Approval** -> verify 2-digit match number appears on `LogonUI`, approve in Companion PWA, submit -> succeeds.
+   - [ ] Trigger a **UAC elevation prompt** (Run PowerShell as Administrator) under both `ConsentPromptBehaviorUser = 1` (standard user over-the-shoulder) and `ConsentPromptBehaviorAdmin = 1` (admin self-prompt) -> confirm DomainGate MFA appears and Windows Hello PIN cannot bypass it.
+   - [ ] Open a normal SMB share (`\\fileserver\share`) credential prompt -> confirm generic non-UAC CredUI still works normally.
+   - [ ] Confirm your Break-Glass account can sign in cleanly.
+   - [ ] Test emergency rollback script (`Uninstall-DomainGateLab.ps1`) via remote WinRM so you know recovery works under pressure.
+
+---
+
+### Step 4: Domain-Wide Rollout via Group Policy (GPO)
+
+1. **Install GPO ADMX Templates into AD Central Store:**
+   Copy to your Domain Controller:
+   - `deploy\gpo\DomainGate.admx` -> `\\<your-domain>\SYSVOL\<your-domain>\Policies\PolicyDefinitions\DomainGate.admx`
+   - `deploy\gpo\en-US\DomainGate.adml` -> `\\<your-domain>\SYSVOL\<your-domain>\Policies\PolicyDefinitions\en-US\DomainGate.adml`
+
+2. **Create and Link a GPO** (start with a Pilot OU, then expand to all Workstation & Server OUs):
+   Open **Group Policy Management** -> Edit GPO -> **Computer Configuration -> Policies -> Administrative Templates -> DomainGate MFA**:
+   - **Authentication Server Connection:**
+     - Auth Server HTTPS URL: `https://mfa.corp.local:8443`
+     - Default NetBIOS Domain: `CORP`
+     - mTLS Machine Certificate Thumbprint: *(optional if deploying per-machine mTLS via AD CS)*
+     - HTTP Timeout: `8000` ms
+   - **Protected Logon Scenarios:**
+     - Check **Interactive Windows logon**, **Workstation unlock**, **Remote Desktop logon**, and **UAC elevation**.
+     - Leave **Also intercept non-UAC generic CredUI prompts** unchecked.
+     - Leave **Additional allowlisted provider GUIDs** empty unless explicitly authorizing hardware Smartcard/FIDO2 alongside DomainGate.
+   - **Failure Mode and Safe Mode Recovery:**
+     - Keep **Pilot only: allow login if Auth Server is unreachable** **UNCHECKED** (`Fail-Closed`) in production!
+
+3. **Deploy `DomainGateEndpoint-1.2.2-x64.msi` Across the Domain:**
+   - Via **GPO Software Installation** (*Computer Configuration -> Policies -> Software Settings -> Software installation -> New -> Package* pointing to a DFS/UNC share holding `DomainGateEndpoint-1.2.2-x64.msi`), OR via **Intune / SCCM / PDQ**:
+     ```powershell
+     msiexec /i "\\fileserver\deploy$\DomainGateEndpoint-1.2.2-x64.msi" /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
+     ```
+   - For fleets, **AD CS Machine mTLS certificates** eliminate per-machine API/HMAC key distribution; otherwise automate `Register-DomainGateMachine` during workstation onboarding.
+
+4. **Pair with Endpoint OS Hardening (Mandatory for Production):**
+   - Enable **BitLocker** + **UEFI/BIOS password** + **Windows LAPS** via GPO/Intune to protect against physical Safe Mode bypasses.
+   - Restrict **SMB (445)**, **WinRM (5985/5986)**, and **RDP (3389)** with Windows Firewall rules; use **RD Gateway / NPS** for NLA RDP until Phase 2 PKINIT is deployed.
+
+---
+
+## Part 4 — Day-2 Operations & Emergency Recovery
+
+### Checking Endpoint Status
+```powershell
+Import-Module "C:\Program Files\DomainGate\PowerShell\DomainGate.psd1"
+Get-DomainGateStatus
+Test-DomainGateConnection
+```
+
+### Emergency Uninstallation / Rollback (Remote WinRM or Safe Mode)
+If a workstation cannot reach the Auth Server or gets misconfigured in a lab:
+```powershell
+# Remotely via WinRM from an admin workstation:
+Invoke-Command -ComputerName WKSTN-01 -FilePath .\deploy\scripts\Uninstall-DomainGateLab.ps1
+
+# Or locally after booting into Windows Safe Mode:
+powershell -ExecutionPolicy Bypass -File deploy\scripts\Uninstall-DomainGateLab.ps1
+```
+This immediately unregisters the DomainGate Credential Provider & Filter CLSIDs and restores the built-in Windows Password Provider without rebooting.
+
+### Troubleshooting Quick Reference
+
+| Symptom | Likely Cause | Fix |
+| :--- | :--- | :--- |
+| `DomainGate MFA server unreachable (fail-closed)` | TLS trust error, firewall blocking TCP 8443, or plain `http://` configured in production DLL | Run `Test-DomainGateConnection` on endpoint; verify Enterprise Root CA is trusted in `LocalMachine\Root` and `ServerUrl` starts with `https://`. |
+| `DomainGate server returned HTTP error 401` | Missing/invalid machine API key, missing HMAC key, or clock skew `> 120s` | Check domain NTP/W32Time sync (`w32tm /query /status`); re-run `Register-DomainGateMachine` with both `-MachineApiKey` and `-MachineHmacKey`. |
+| `Account is not authorized for domain MFA bypass` | User typed local `MACHINE\user` or unmanaged domain, or account doesn't exist in AD | Sign in with `CORP\username`; verify `ActiveDirectory:DefaultDomain` and `DnsDomainName` match your AD domain. |
+| `Push was approved, but the approval token was lost or already claimed` | Network drop lost the single-shot poll response | Click **Send Push Approval** again or enter a 6-digit TOTP code. |
+| Locked out after 5 failed attempts | Account hit 5-minute user lockout (or 15-minute admin lockout) | Wait for lockout window to expire, or an Operator/SuperAdmin clicks **Unlock** in **Users and factors**. |
+
+---
+
+## Part 5 — Planning Phase 2 (True Passwordless PKINIT)
+
+When ready to remove AD user passwords domain-wide (just like REINER SCT Login's passwordless tier):
+1. Deploy **Active Directory Certificate Services (AD CS)** with a **Smartcard Logon** certificate template (short validity, e.g. 15 minutes) and an **Enrollment Agent** certificate bound to the DomainGate Auth Server.
+2. Implement `IPkinitCertificateIssuer` in `DomainGate.Infrastructure` and register it in `InfrastructureServiceCollectionExtensions.cs` (plugs directly into `POST /api/v1/auth/pkinit/issue`).
+3. Add a `KERB_CERTIFICATE_LOGON` serialization path in `DomainGateCredential.cpp` alongside `SerializeKerberosLogon`.
+4. Flip pilot users' `PreferredCompletionMode` to `PkinitCertificateIssued` and enable `SMARTCARD_REQUIRED` on their AD accounts—eliminating usable AD password hashes domain-wide.

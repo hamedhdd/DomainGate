@@ -5,6 +5,8 @@
 - **Phase 1 (Shipped in v1.2.2):** Enterprise **Password + 2FA** across Interactive Windows Logon, Workstation Unlock, non-NLA Remote Desktop (RDP), and UAC Elevation (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI` covering `CREDUIWIN_ENUMERATE_ADMINS`, `CREDUIWIN_SECURE_PROMPT`, and `consent.exe`) with **TOTP (RFC 6238)**, **Push Approval with 2-Digit Number Matching**, and **Single-Use Recovery Codes**.
 - **Phase 2 (Architected Upgrade Seam):** Clean `IPkinitCertificateIssuer` and `AuthCompletionMode.PkinitCertificateIssued` interfaces ready for AD CS Enrollment Agent short-lived smartcard certificates (`SMARTCARD_REQUIRED` + Kerberos PKINIT) to transition to true domain-wide passwordless authentication.
 
+> **Step-by-Step Deployment & Operations Guide:** See [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) for the complete walkthrough from a 5-minute local lab setup to a production Active Directory GPO/MSI rollout.
+
 ---
 
 ## Visual Walkthrough (Previews)

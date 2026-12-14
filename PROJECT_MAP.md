@@ -9,6 +9,7 @@ DomainGate/
 ├── CHANGELOG.md                                    # Semantic version release history
 ├── PROJECT_MAP.md                                  # Living architecture & codebase reference (this file)
 ├── docs/
+│   ├── DEPLOYMENT_GUIDE.md                         # Complete step-by-step lab and production AD GPO/MSI rollout guide
 │   └── screenshots/                                # Visual preview screenshots embedded in README.md (windows11-logon, companion-push-pwa, admin-console-overview)
 ├── src/
 │   ├── DomainGate.Core/

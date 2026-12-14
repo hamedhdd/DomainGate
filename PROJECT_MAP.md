@@ -5,9 +5,11 @@
 ```text
 DomainGate/
 ├── DomainGate.sln                                  # .NET 9 solution (Core, Infrastructure, Server, Tests)
-├── README.md                                       # Setup, GPO deployment, configuration & security guide
+├── README.md                                       # Setup, visual walkthrough previews, GPO deployment & security guide
 ├── CHANGELOG.md                                    # Semantic version release history
 ├── PROJECT_MAP.md                                  # Living architecture & codebase reference (this file)
+├── docs/
+│   └── screenshots/                                # Visual preview screenshots embedded in README.md (windows11-logon, companion-push-pwa, admin-console-overview)
 ├── src/
 │   ├── DomainGate.Core/
 │   │   ├── Models/Enums.cs                         # LogonScenario, MfaFactorType, PolicyDecision, AuthCompletionMode, PushChallengeStatus

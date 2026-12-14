@@ -7,6 +7,25 @@
 
 ---
 
+## Visual Walkthrough (Previews)
+
+### 1. Windows 11 Sign-In Screen (`DomainGateCP.dll`)
+Strict allowlist filtering hides Windows Password, Windows Hello PIN/biometrics, Smartcard, and unapproved third-party tiles. After validating the AD password via `LogonUserW`, the endpoint sends an HMAC-SHA256 signed Push challenge and displays the 2-digit match number.
+
+![Windows 11 LogonUI running DomainGate MFA Credential Provider](docs/screenshots/windows11-logon.jpg)
+
+### 2. Companion Push Approver PWA (`/companion.html`)
+The user enters the 2-digit number shown on the Windows screen (`47`) into the Companion PWA, which cryptographically signs the approval using its non-extractable **ECDSA P-256** Web Crypto key.
+
+![DomainGate Companion Push Approver PWA with 2-digit number matching](docs/screenshots/companion-push-pwa.jpg)
+
+### 3. Admin Console Overview (`/`)
+Protected by mandatory Admin TOTP MFA, per-account lockout, and `SuperAdmin` / `Operator` / `Auditor` RBAC—showing live 24-hour authentication telemetry, push challenges, and tamper-aware audit logs.
+
+![DomainGate Admin Console Overview Dashboard](docs/screenshots/admin-console-overview.jpg)
+
+---
+
 ## Architecture Overview
 
 ```text

@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.2.2] - 2026-12-14
+
+### Fixed
+- **Exception-Safe `HMODULE` Pinning (`DomainGateCredential.cpp`):** Construct `std::unique_ptr<PushPollContext>` (including `_cfg.Clone()` and string copies) before `GetModuleHandleExW` and `AddRef()`, eliminating the OOM exception path that could leak a module reference.
+
 ## [1.2.1] - 2026-12-14
 
 ### Fixed

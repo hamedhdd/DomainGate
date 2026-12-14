@@ -4,6 +4,7 @@
 #include "Guids.h"
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <new>
 
 namespace DomainGate {
@@ -297,8 +298,19 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
 
         UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your Companion device.", myGen);
 
-        // Pin our own DLL module so FreeLibraryAndExitThread guarantees the thread never executes
-        // inside unloaded DLL memory even if Release() allows LogonUI to unload the COM server immediately.
+        // Allocate and populate PushPollContext BEFORE pinning our DLL module or calling AddRef(),
+        // so any std::bad_alloc inside _cfg.Clone() or string copies cannot leak an HMODULE or COM refcount.
+        auto ctx = std::make_unique<PushPollContext>(PushPollContext{
+            this,
+            nullptr,
+            _cfg.Clone(),
+            init.challengeId,
+            domain,
+            user,
+            scenario,
+            myGen
+        });
+
         HMODULE hSelfMod = nullptr;
         if (!GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -307,31 +319,18 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
             UpdateStatusText(L"Unable to start Push polling worker.", myGen);
             return S_OK;
         }
+        ctx->selfModule = hSelfMod;
 
-        auto* ctx = new (std::nothrow) PushPollContext{
-            this,
-            hSelfMod,
-            _cfg.Clone(),
-            init.challengeId,
-            domain,
-            user,
-            scenario,
-            myGen
-        };
-        if (!ctx) {
-            FreeLibrary(hSelfMod);
-            return E_OUTOFMEMORY;
-        }
-
-        AddRef(); // Transferred to PushPollThreadProc
-        HANDLE hThread = CreateThread(nullptr, 0, &DomainGateCredential::PushPollThreadProc, ctx, 0, nullptr);
+        AddRef(); // Transferred to PushPollThreadProc on CreateThread success
+        HANDLE hThread = CreateThread(nullptr, 0, &DomainGateCredential::PushPollThreadProc, ctx.get(), 0, nullptr);
         if (!hThread) {
-            delete ctx;
+            ctx.reset();
             Release();
             FreeLibrary(hSelfMod);
             UpdateStatusText(L"Unable to start Push polling thread.", myGen);
             return S_OK;
         }
+        ctx.release();
         CloseHandle(hThread);
 
         return S_OK;

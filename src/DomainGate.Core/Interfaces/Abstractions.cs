@@ -1,0 +1,131 @@
+using DomainGate.Core.Models;
+
+namespace DomainGate.Core.Interfaces;
+
+public interface ISecretProtector
+{
+    EncryptedPayload Encrypt(ReadOnlySpan<byte> plaintext);
+    byte[] Decrypt(EncryptedPayload payload);
+}
+
+public interface IPasswordHasher
+{
+    string Hash(string secret);
+    bool Verify(string secret, string encodedHash);
+}
+
+public interface ITotpAlgorithm
+{
+    byte[] GenerateSecret(int byteLength = 20);
+    string EncodeBase32(ReadOnlySpan<byte> bytes);
+    byte[] DecodeBase32(string base32);
+    string ComputeCode(ReadOnlySpan<byte> secret, long timeStep, int digits = 6, string algorithm = "SHA1");
+    bool TryVerify(
+        ReadOnlySpan<byte> secret,
+        string code,
+        DateTimeOffset utcNow,
+        long lastUsedTimeStep,
+        out long matchedTimeStep,
+        int digits = 6,
+        int periodSeconds = 30,
+        int allowedDriftSteps = 1,
+        string algorithm = "SHA1");
+}
+
+public interface IPushSignatureVerifier
+{
+    bool VerifyApprovalSignature(
+        string publicKeySpkiPem,
+        Guid challengeId,
+        string challengeNonce,
+        string matchNumber,
+        bool approved,
+        string signatureBase64);
+}
+
+public interface IMfaFactorProvider
+{
+    MfaFactorType FactorType { get; }
+    Task<MfaVerificationResult> VerifyAsync(UserAccount user, MfaVerificationRequest request, CancellationToken ct = default);
+}
+
+public interface IActiveDirectoryService
+{
+    Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default);
+}
+
+public interface IPolicyEngine
+{
+    Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default);
+}
+
+public interface IRateLimiter
+{
+    RateLimitDecision CheckAndConsume(string bucketKey, int maxAttempts, TimeSpan window);
+    void Reset(string bucketKey);
+}
+
+public interface IAuditLogger
+{
+    Task WriteAsync(AuditEventEntry entry, CancellationToken ct = default);
+}
+
+public interface IDecisionTokenService
+{
+    (string Token, DateTimeOffset ExpiresUtc) IssueDecisionToken(string domain, string username, string machineName, LogonScenario scenario, MfaFactorType factor);
+    bool ValidateDecisionToken(string token, string domain, string username, string machineName);
+}
+
+/// <summary>
+/// Phase 2 extension contract: plug in an AD CS Enrollment Agent implementation to transition from
+/// Password + 2FA to passwordless Kerberos PKINIT (SMARTCARD_REQUIRED) without refactoring Core/Server.
+/// </summary>
+public interface IPkinitCertificateIssuer
+{
+    bool IsConfigured { get; }
+    Task<PkinitIssuanceResult> IssueShortLivedLogonCertAsync(PkinitIssuanceRequest request, CancellationToken ct = default);
+}
+
+public interface IUserRepository
+{
+    Task<UserAccount?> FindByDomainUserAsync(string domain, string samAccountName, CancellationToken ct = default);
+    Task<UserAccount?> FindByIdAsync(Guid userId, CancellationToken ct = default);
+    Task<IReadOnlyList<UserAccount>> ListAllAsync(CancellationToken ct = default);
+    Task AddAsync(UserAccount user, CancellationToken ct = default);
+    Task SaveChangesAsync(CancellationToken ct = default);
+}
+
+public interface IPushChallengeRepository
+{
+    Task AddAsync(PushChallenge challenge, CancellationToken ct = default);
+    Task<PushChallenge?> FindByIdAsync(Guid challengeId, CancellationToken ct = default);
+    Task<IReadOnlyList<PushChallenge>> ListPendingForUserAsync(Guid userId, DateTimeOffset utcNow, CancellationToken ct = default);
+    Task<IReadOnlyList<PushChallenge>> ListRecentAsync(int limit = 50, CancellationToken ct = default);
+    Task SaveChangesAsync(CancellationToken ct = default);
+}
+
+public interface IMachineRepository
+{
+    Task<RegisteredMachine?> FindByApiKeyPrefixAsync(string prefix, CancellationToken ct = default);
+    Task<RegisteredMachine?> FindByCertThumbprintAsync(string thumbprint, CancellationToken ct = default);
+    Task<RegisteredMachine?> FindByNameAsync(string domain, string machineName, CancellationToken ct = default);
+    Task<IReadOnlyList<RegisteredMachine>> ListAllAsync(CancellationToken ct = default);
+    Task AddAsync(RegisteredMachine machine, CancellationToken ct = default);
+    Task SaveChangesAsync(CancellationToken ct = default);
+}
+
+public interface IPolicyRepository
+{
+    Task<IReadOnlyList<DomainPolicyRule>> ListEnabledOrderedAsync(CancellationToken ct = default);
+    Task<IReadOnlyList<DomainPolicyRule>> ListAllOrderedAsync(CancellationToken ct = default);
+    Task<DomainPolicyRule?> FindByIdAsync(Guid id, CancellationToken ct = default);
+    Task AddAsync(DomainPolicyRule rule, CancellationToken ct = default);
+    Task SaveChangesAsync(CancellationToken ct = default);
+}
+
+public interface IAuditRepository
+{
+    Task AddAsync(AuditEvent auditEvent, CancellationToken ct = default);
+    Task<IReadOnlyList<AuditEvent>> QueryRecentAsync(string? username, string? machineName, string? outcome, int limit = 100, CancellationToken ct = default);
+    Task<(int Total24h, int Succeeded24h, int Failed24h, int PushApproved24h)> GetLast24hStatsAsync(DateTimeOffset utcNow, CancellationToken ct = default);
+}

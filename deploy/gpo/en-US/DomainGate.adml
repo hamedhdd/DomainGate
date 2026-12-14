@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0"
+                           schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>DomainGate Windows MFA</displayName>
+  <description>Group Policy settings for DomainGate Windows Credential Provider v2.</description>
+  <resources>
+    <stringTable>
+      <string id="DomainGateRoot">DomainGate MFA</string>
+      <string id="ServerConnection">Authentication Server Connection</string>
+      <string id="ServerConnection_Help">Configures the HTTPS DomainGate Central Auth Server URL, default NetBIOS domain name, optional mTLS client certificate thumbprint from LocalMachine\MY, and request timeout.</string>
+      <string id="MfaScenarios">Protected Logon Scenarios</string>
+      <string id="MfaScenarios_Help">Controls which Windows logon flows enforce DomainGate 2FA and filter out the built-in Windows Password Provider.</string>
+      <string id="ResilienceAndRecovery">Failure Mode and Safe Mode Recovery</string>
+      <string id="ResilienceAndRecovery_Help">Leave FailOpenOnServerError unchecked (Fail-Closed) in production. Protect physical Safe Mode with BitLocker, UEFI passwords, and LAPS.</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="ServerConnection">
+        <textBox refId="ServerUrl"><label>Auth Server HTTPS URL (e.g. https://mfa.corp.local:8443)</label></textBox>
+        <textBox refId="DefaultDomain"><label>Default NetBIOS Domain</label></textBox>
+        <textBox refId="ClientCertThumbprint"><label>mTLS Machine Certificate Thumbprint (optional)</label></textBox>
+        <decimalTextBox refId="TimeoutMs" defaultValue="8000">HTTP Timeout (ms, 2000-30000)</decimalTextBox>
+      </presentation>
+      <presentation id="MfaScenarios">
+        <checkBox refId="EnableForLogon" defaultChecked="true">Require 2FA on interactive Windows logon</checkBox>
+        <checkBox refId="EnableForUnlock" defaultChecked="true">Require 2FA on workstation unlock</checkBox>
+        <checkBox refId="EnableForRdp" defaultChecked="true">Require 2FA on Remote Desktop logon</checkBox>
+        <checkBox refId="EnableForUac" defaultChecked="true">Require 2FA on UAC elevation (Run as Administrator)</checkBox>
+      </presentation>
+      <presentation id="ResilienceAndRecovery">
+        <checkBox refId="FailOpenOnServerError" defaultChecked="false">Pilot only: allow login if Auth Server is unreachable (NOT recommended for production)</checkBox>
+        <checkBox refId="AllowSafeModeBypass" defaultChecked="true">Bypass third-party provider filter in Windows Safe Mode</checkBox>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

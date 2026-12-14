@@ -1,0 +1,114 @@
+namespace DomainGate.Core.Models;
+
+public sealed record EncryptedPayload(
+    string CiphertextBase64,
+    string NonceBase64,
+    string TagBase64,
+    int KeyVersion = 1);
+
+public sealed record AdUserInfo(
+    string Domain,
+    string SamAccountName,
+    string? UserPrincipalName,
+    string DisplayName,
+    string? DistinguishedName,
+    IReadOnlyList<string> MemberOfGroups,
+    bool IsEnabled);
+
+public sealed record PolicyEvaluationRequest(
+    string Domain,
+    string Username,
+    string MachineName,
+    string ClientIp,
+    LogonScenario Scenario,
+    string CorrelationId);
+
+public sealed record PolicyEvaluationResult(
+    PolicyDecision Decision,
+    AuthCompletionMode CompletionMode,
+    IReadOnlyList<MfaFactorType> AvailableFactors,
+    string? MatchedRuleName,
+    string Message);
+
+public sealed record MfaVerificationRequest(
+    string Domain,
+    string Username,
+    MfaFactorType Factor,
+    string CredentialInput,
+    string MachineName,
+    string ClientIp,
+    LogonScenario Scenario,
+    string CorrelationId);
+
+public sealed record MfaVerificationResult(
+    bool Succeeded,
+    MfaFactorType Factor,
+    AuthCompletionMode CompletionMode,
+    string Message,
+    string? DecisionToken = null,
+    DateTimeOffset? DecisionExpiresUtc = null);
+
+public sealed record PushInitiationRequest(
+    string Domain,
+    string Username,
+    string MachineName,
+    string ClientIp,
+    LogonScenario Scenario,
+    string CorrelationId);
+
+public sealed record PushInitiationResult(
+    bool Succeeded,
+    Guid ChallengeId,
+    string MatchNumber,
+    DateTimeOffset ExpiresAtUtc,
+    string Message);
+
+public sealed record PushResponseRequest(
+    Guid ChallengeId,
+    Guid DeviceId,
+    bool Approved,
+    string MatchNumber,
+    string SignatureBase64,
+    string ClientIp,
+    string CorrelationId);
+
+public sealed record PushStatusResult(
+    Guid ChallengeId,
+    PushChallengeStatus Status,
+    string? DecisionToken,
+    DateTimeOffset? ExpiresAtUtc,
+    string Message);
+
+public sealed record RateLimitDecision(
+    bool Allowed,
+    int RetryAfterSeconds,
+    string Reason);
+
+public sealed record AuditEventEntry(
+    string CorrelationId,
+    string EventType,
+    string Outcome,
+    string Domain,
+    string Username,
+    string MachineName,
+    string ClientIp,
+    LogonScenario Scenario,
+    string? FactorUsed,
+    string Detail);
+
+/// <summary>
+/// Phase 2 Passwordless PKINIT seam: contract for issuing short-lived AD CS Smartcard Logon certificates.
+/// </summary>
+public sealed record PkinitIssuanceRequest(
+    string Domain,
+    string Username,
+    string UserPrincipalName,
+    byte[] PublicKeyCsrDer,
+    TimeSpan Lifetime,
+    string CorrelationId);
+
+public sealed record PkinitIssuanceResult(
+    bool Succeeded,
+    byte[]? CertificateDer,
+    DateTimeOffset? NotAfterUtc,
+    string Message);

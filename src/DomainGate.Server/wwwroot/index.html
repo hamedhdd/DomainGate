@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DomainGate Console</title>
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <div id="loginView" class="login-wrap hidden">
+    <form id="loginForm" class="login-panel" autocomplete="on">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </span>
+        <span class="brand-name">DomainGate</span>
+      </div>
+      <div>
+        <h1 class="page-title">Sign in to console</h1>
+        <p class="page-subtitle">Manage Active Directory MFA policies, factors, and Windows endpoints</p>
+      </div>
+      <div id="loginError" class="banner banner-err hidden" role="alert"></div>
+      <div class="field">
+        <label for="loginUsername">Username</label>
+        <input id="loginUsername" class="input" type="text" name="username" autocomplete="username" required>
+      </div>
+      <div class="field">
+        <label for="loginPassword">Password</label>
+        <input id="loginPassword" class="input" type="password" name="password" autocomplete="current-password" required>
+      </div>
+      <button id="loginSubmit" class="btn btn-primary" type="submit">Sign in</button>
+      <a class="nav-item" href="/companion.html">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+        <span>Open Companion Push Approver</span>
+      </a>
+    </form>
+  </div>
+
+  <div id="appShell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </span>
+        <span class="brand-name">DomainGate</span>
+      </div>
+
+      <nav class="nav-group" aria-label="Primary navigation">
+        <div class="nav-section-label">Directory security</div>
+        <button class="nav-item active" data-tab="overview" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          <span>Overview</span>
+        </button>
+        <button class="nav-item" data-tab="users" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>Users and factors</span>
+        </button>
+        <button class="nav-item" data-tab="policies" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+          <span>Domain policies</span>
+        </button>
+        <button class="nav-item" data-tab="machines" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>Endpoints</span>
+        </button>
+        <button class="nav-item" data-tab="audit" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          <span>Audit log</span>
+        </button>
+      </nav>
+
+      <div class="nav-group">
+        <div class="nav-section-label">User tools</div>
+        <a class="nav-item" href="/companion.html" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          <span>Companion Push PWA</span>
+        </a>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="status-row">
+          <span class="live-dot" id="serverHealthDot"></span>
+          <span id="serverStatusText">Auth service active</span>
+        </div>
+        <div class="status-row">
+          <span id="adminIdentityText" class="mono">-</span>
+        </div>
+        <button id="logoutBtn" class="btn btn-sm" type="button">Sign out</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <div id="globalBanner" class="banner hidden" role="status"></div>
+
+      <!-- Tab: Overview -->
+      <section id="tab-overview" class="tab-view">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Overview</h1>
+            <p class="page-subtitle">Last 24 hours across Active Directory interactive logon, unlock, RDP, and UAC prompts</p>
+          </div>
+          <div class="header-actions">
+            <button id="refreshDashboardBtn" class="btn" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div class="metric-grid">
+          <div class="stat-card">
+            <div class="stat-label">Enrolled users</div>
+            <div class="stat-value" id="metricEnrolled">0</div>
+            <div class="stat-meta" id="metricTotalUsers">0 total tracked</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">MFA checks (24h)</div>
+            <div class="stat-value" id="metricAuthTotal">0</div>
+            <div class="stat-meta" id="metricAuthSplit">0 succeeded, 0 failed</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Registered endpoints</div>
+            <div class="stat-value" id="metricMachines">0</div>
+            <div class="stat-meta" id="metricPolicies">0 active policies</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Logon mode</div>
+            <div class="stat-value" id="metricPkinitMode">Phase 1</div>
+            <div class="stat-meta" id="metricPkinitMeta">Password + 2FA active</div>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Recent authentication events</h2>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time (UTC)</th>
+                    <th>Account</th>
+                    <th>Endpoint</th>
+                    <th>Scenario</th>
+                    <th>Factor</th>
+                    <th>Outcome</th>
+                  </tr>
+                </thead>
+                <tbody id="overviewAuditBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Recent push challenges</h2>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Account</th>
+                    <th>Endpoint</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="overviewPushBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Users & Factors -->
+      <section id="tab-users" class="tab-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Users and factors</h1>
+            <p class="page-subtitle">Enroll TOTP authenticators, Companion Push devices, single-use recovery codes, and break-glass exemptions</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Add domain user</h2>
+          </div>
+          <div class="panel-body">
+            <form id="createUserForm" class="form-grid">
+              <div class="field">
+                <label for="newUserDomain">Domain</label>
+                <input id="newUserDomain" class="input" type="text" value="CORP" required>
+              </div>
+              <div class="field">
+                <label for="newUserSam">sAMAccountName</label>
+                <input id="newUserSam" class="input" type="text" placeholder="jdoe" required>
+              </div>
+              <div class="field">
+                <label for="newUserDisplay">Display name</label>
+                <input id="newUserDisplay" class="input" type="text" placeholder="Jane Doe">
+              </div>
+              <div class="field">
+                <label class="checkbox-row">
+                  <input id="newUserBreakGlass" type="checkbox">
+                  <span>Break-glass exemption</span>
+                </label>
+              </div>
+              <div>
+                <button class="btn btn-primary" type="submit">Add user</button>
+              </div>
+            </form>
+            <div id="enrollmentResult" class="result-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Directory accounts</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Account</th>
+                  <th>Factors</th>
+                  <th>Recovery codes</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="usersTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Policies -->
+      <section id="tab-policies" class="tab-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Domain policies</h1>
+            <p class="page-subtitle">Rules evaluated in priority order against AD groups, OUs, and Windows logon scenarios</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Create policy rule</h2>
+          </div>
+          <div class="panel-body">
+            <form id="createPolicyForm" class="form-grid">
+              <div class="field">
+                <label for="polName">Rule name</label>
+                <input id="polName" class="input" type="text" placeholder="Domain Admins Strict" required>
+              </div>
+              <div class="field">
+                <label for="polPriority">Priority</label>
+                <input id="polPriority" class="input tabular" type="number" value="50" min="1" max="9999" required>
+              </div>
+              <div class="field">
+                <label for="polGroup">Target AD group</label>
+                <input id="polGroup" class="input" type="text" value="Domain Admins" required>
+              </div>
+              <div class="field">
+                <label for="polOu">Target OU DN (optional)</label>
+                <input id="polOu" class="input" type="text" placeholder="OU=IT,DC=corp,DC=local">
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polLogon" type="checkbox" checked><span>Interactive logon</span></label>
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polUnlock" type="checkbox" checked><span>Workstation unlock</span></label>
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polRdp" type="checkbox" checked><span>Remote Desktop</span></label>
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polUac" type="checkbox" checked><span>UAC elevation</span></label>
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polGrace" type="checkbox"><span>Allow unenrolled grace</span></label>
+              </div>
+              <div>
+                <button class="btn btn-primary" type="submit">Save policy</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Active rule chain</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="num-col">Priority</th>
+                  <th>Rule</th>
+                  <th>AD group / OU</th>
+                  <th>Scenarios</th>
+                  <th>Fail mode</th>
+                  <th>State</th>
+                </tr>
+              </thead>
+              <tbody id="policiesTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Machines -->
+      <section id="tab-machines" class="tab-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Registered endpoints</h1>
+            <p class="page-subtitle">Domain workstations and servers authorized to call the Credential Provider auth API via mTLS or machine key</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Register or rotate workstation</h2>
+          </div>
+          <div class="panel-body">
+            <form id="registerMachineForm" class="form-grid">
+              <div class="field">
+                <label for="machDomain">Domain</label>
+                <input id="machDomain" class="input" type="text" value="CORP" required>
+              </div>
+              <div class="field">
+                <label for="machName">Computer name</label>
+                <input id="machName" class="input" type="text" placeholder="WKSTN-01" required>
+              </div>
+              <div class="field">
+                <label for="machThumb">mTLS cert thumbprint (optional)</label>
+                <input id="machThumb" class="input mono" type="text" placeholder="SHA-1 / SHA-256 thumbprint">
+              </div>
+              <div>
+                <button class="btn btn-primary" type="submit">Register endpoint</button>
+              </div>
+            </form>
+            <div id="machineSecretResult" class="result-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Enrolled machines</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Endpoint</th>
+                  <th>Key prefix</th>
+                  <th>mTLS thumbprint</th>
+                  <th>Last seen (UTC)</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="machinesTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Audit Log -->
+      <section id="tab-audit" class="tab-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Audit log</h1>
+            <p class="page-subtitle">Tamper-aware authentication telemetry with correlation IDs and zero secret retention</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-body">
+            <form id="auditFilterForm" class="form-grid">
+              <div class="field">
+                <label for="filterUser">Username</label>
+                <input id="filterUser" class="input" type="text" placeholder="Filter by user">
+              </div>
+              <div class="field">
+                <label for="filterMachine">Endpoint</label>
+                <input id="filterMachine" class="input" type="text" placeholder="Filter by machine">
+              </div>
+              <div class="field">
+                <label for="filterOutcome">Outcome</label>
+                <select id="filterOutcome" class="select">
+                  <option value="">All outcomes</option>
+                  <option value="Succeeded">Succeeded</option>
+                  <option value="Approved">Approved</option>
+                  <option value="Failed">Failed</option>
+                  <option value="DeniedByUser">Denied by user</option>
+                  <option value="WrongMatchNumber">Wrong match number</option>
+                  <option value="LockedOut">Locked out</option>
+                  <option value="RateLimited">Rate limited</option>
+                </select>
+              </div>
+              <div>
+                <button class="btn btn-primary" type="submit">Apply filter</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Correlation ID</th>
+                  <th>Event</th>
+                  <th>Account</th>
+                  <th>Endpoint</th>
+                  <th>Scenario</th>
+                  <th>Outcome</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="auditTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/js/admin.js"></script>
+</body>
+</html>

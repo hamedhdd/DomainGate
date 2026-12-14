@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DomainGate Companion</title>
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <main class="companion-wrap">
+    <div class="brand-row">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      </span>
+      <span class="brand-name">DomainGate Companion</span>
+    </div>
+
+    <div id="companionBanner" class="banner hidden" role="status"></div>
+
+    <section id="enrollPanel" class="panel">
+      <div class="panel-header">
+        <h1 class="panel-title">Pair this device for Push approvals</h1>
+      </div>
+      <div class="panel-body">
+        <p class="page-subtitle">Generates a non-extractable ECDSA P-256 signing key in this browser's Web Crypto store to cryptographically sign Windows login approvals.</p>
+        <form id="pairForm" class="field">
+          <div class="field">
+            <label for="pairUserId">User ID (from Admin Console)</label>
+            <input id="pairUserId" class="input mono" type="text" placeholder="00000000-0000-0000-0000-000000000000" required>
+          </div>
+          <div class="field">
+            <label for="pairDeviceName">Device label</label>
+            <input id="pairDeviceName" class="input" type="text" value="Work Phone" required>
+          </div>
+          <button id="pairBtn" class="btn btn-primary" type="submit">Generate ECDSA key and pair</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="activeDevicePanel" class="panel hidden">
+      <div class="panel-header">
+        <h2 class="panel-title">Paired authenticator</h2>
+        <span class="tag tag-ok">ECDSA P-256</span>
+      </div>
+      <div class="panel-body">
+        <div class="status-row">
+          <span class="live-dot"></span>
+          <span id="pairedDeviceLabel">Listening for Windows login prompts</span>
+        </div>
+        <div class="mono" id="pairedDeviceId">-</div>
+        <div class="row-actions">
+          <button id="pollNowBtn" class="btn btn-sm" type="button">Check now</button>
+          <button id="unpairBtn" class="btn btn-danger btn-sm" type="button">Unpair local device</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="challengesContainer"></section>
+  </main>
+
+  <script src="/js/companion.js"></script>
+</body>
+</html>

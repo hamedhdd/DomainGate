@@ -1,0 +1,560 @@
+'use strict';
+
+(() => {
+  const els = {
+    loginView: document.getElementById('loginView'),
+    loginForm: document.getElementById('loginForm'),
+    loginUsername: document.getElementById('loginUsername'),
+    loginPassword: document.getElementById('loginPassword'),
+    loginError: document.getElementById('loginError'),
+    appShell: document.getElementById('appShell'),
+    adminIdentityText: document.getElementById('adminIdentityText'),
+    logoutBtn: document.getElementById('logoutBtn'),
+    globalBanner: document.getElementById('globalBanner'),
+    refreshDashboardBtn: document.getElementById('refreshDashboardBtn'),
+    enrollmentResult: document.getElementById('enrollmentResult'),
+    machineSecretResult: document.getElementById('machineSecretResult')
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function formatUtc(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '-';
+    return d.toISOString().replace('T', ' ').slice(0, 19);
+  }
+
+  function showBanner(msg, isError) {
+    els.globalBanner.textContent = msg;
+    els.globalBanner.className = 'banner ' + (isError ? 'banner-err' : 'banner-ok');
+    window.setTimeout(() => {
+      els.globalBanner.className = 'banner hidden';
+    }, 5000);
+  }
+
+  async function apiFetch(url, options = {}) {
+    const headers = Object.assign({ 'Accept': 'application/json' }, options.headers || {});
+    const method = (options.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      headers['X-DomainGate-Csrf'] = '1';
+      if (options.body && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+      }
+    }
+    const res = await fetch(url, { ...options, method, headers, credentials: 'same-origin' });
+    if (res.status === 401 && url !== '/api/v1/admin/login') {
+      showLogin();
+      throw new Error('Authentication required');
+    }
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    if (!res.ok) {
+      throw new Error((data && (data.error || data.message || data.detail)) || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  function showLogin() {
+    els.appShell.classList.add('hidden');
+    els.loginView.classList.remove('hidden');
+  }
+
+  function showApp(user) {
+    els.loginView.classList.add('hidden');
+    els.appShell.classList.remove('hidden');
+    els.adminIdentityText.textContent = `${user.username} (${user.role})`;
+  }
+
+  function outcomeTag(outcome) {
+    const okSet = new Set(['Succeeded', 'Approved', 'Confirmed', 'BypassBreakGlass']);
+    const warnSet = new Set(['Pending', 'EnrollRequired', 'GraceBypass', 'RequireMfa']);
+    const cls = okSet.has(outcome) ? 'tag tag-ok' : warnSet.has(outcome) ? 'tag tag-warn' : 'tag tag-err';
+    return el('span', cls, outcome);
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll('.nav-item[data-tab]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.tab === tabName);
+    });
+    document.querySelectorAll('.tab-view').forEach(sec => {
+      sec.classList.toggle('hidden', sec.id !== `tab-${tabName}`);
+    });
+    if (tabName === 'overview') loadDashboard();
+    if (tabName === 'users') loadUsers();
+    if (tabName === 'policies') loadPolicies();
+    if (tabName === 'machines') loadMachines();
+    if (tabName === 'audit') loadAudit();
+  }
+
+  async function loadDashboard() {
+    try {
+      const data = await apiFetch('/api/v1/admin/dashboard');
+      const m = data.metrics;
+      document.getElementById('metricEnrolled').textContent = String(m.enrolledUsers);
+      document.getElementById('metricTotalUsers').textContent = `${m.totalUsers} tracked, ${m.breakGlassUsers} break-glass`;
+      document.getElementById('metricAuthTotal').textContent = String(m.authTotal24h);
+      document.getElementById('metricAuthSplit').textContent = `${m.authSucceeded24h} succeeded, ${m.authFailed24h} failed`;
+      document.getElementById('metricMachines').textContent = String(m.activeMachines);
+      document.getElementById('metricPolicies').textContent = `${m.enabledPolicies} enabled policies`;
+      document.getElementById('metricPkinitMode').textContent = m.pkinitEnabled ? 'Phase 2' : 'Phase 1';
+      document.getElementById('metricPkinitMeta').textContent = m.pkinitEnabled ? 'PKINIT passwordless active' : 'Password + 2FA active';
+
+      const auditBody = document.getElementById('overviewAuditBody');
+      clearChildren(auditBody);
+      if (!data.recentAudit.length) {
+        const tr = el('tr');
+        const td = el('td', 'empty-state', 'No authentication events recorded yet');
+        td.colSpan = 6;
+        tr.appendChild(td);
+        auditBody.appendChild(tr);
+      } else {
+        for (const ev of data.recentAudit) {
+          const tr = el('tr');
+          tr.appendChild(el('td', 'mono', formatUtc(ev.timestampUtc)));
+          tr.appendChild(el('td', 'mono', `${ev.domain}\\${ev.username}`));
+          tr.appendChild(el('td', 'mono', ev.machineName));
+          tr.appendChild(el('td', '', ev.scenario));
+          tr.appendChild(el('td', '', ev.factorUsed || '-'));
+          const tdOut = el('td');
+          tdOut.appendChild(outcomeTag(ev.outcome));
+          tr.appendChild(tdOut);
+          auditBody.appendChild(tr);
+        }
+      }
+
+      const pushBody = document.getElementById('overviewPushBody');
+      clearChildren(pushBody);
+      if (!data.recentChallenges.length) {
+        const tr = el('tr');
+        const td = el('td', 'empty-state', 'No push challenges initiated');
+        td.colSpan = 3;
+        tr.appendChild(td);
+        pushBody.appendChild(tr);
+      } else {
+        for (const ch of data.recentChallenges) {
+          const tr = el('tr');
+          tr.appendChild(el('td', 'mono', ch.user));
+          tr.appendChild(el('td', 'mono', ch.machineName));
+          const tdSt = el('td');
+          tdSt.appendChild(outcomeTag(ch.status));
+          tr.appendChild(tdSt);
+          pushBody.appendChild(tr);
+        }
+      }
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  async function loadUsers() {
+    try {
+      const users = await apiFetch('/api/v1/admin/users');
+      const body = document.getElementById('usersTableBody');
+      clearChildren(body);
+      if (!users.length) {
+        const tr = el('tr');
+        const td = el('td', 'empty-state', 'Add a domain user above to provision TOTP, Push, or recovery codes');
+        td.colSpan = 5;
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+
+      for (const u of users) {
+        const tr = el('tr');
+
+        const tdAcc = el('td');
+        tdAcc.appendChild(el('div', 'mono', `${u.domain}\\${u.samAccountName}`));
+        tdAcc.appendChild(el('div', 'stat-meta', u.displayName || ''));
+        tr.appendChild(tdAcc);
+
+        const tdFac = el('td');
+        const facWrap = el('div', 'row-actions');
+        if (u.totpCount > 0) facWrap.appendChild(el('span', 'tag tag-ok', `TOTP (${u.totpCount})`));
+        if (u.pendingTotpCount > 0) facWrap.appendChild(el('span', 'tag tag-warn', `TOTP pending (${u.pendingTotpCount})`));
+        if (u.pushDeviceCount > 0) facWrap.appendChild(el('span', 'tag tag-accent', `Push (${u.pushDeviceCount})`));
+        if (!u.totpCount && !u.pendingTotpCount && !u.pushDeviceCount) {
+          facWrap.appendChild(el('span', 'tag', 'Unenrolled'));
+        }
+        tdFac.appendChild(facWrap);
+        tr.appendChild(tdFac);
+
+        tr.appendChild(el('td', 'tabular', `${u.unusedRecoveryCodes} remaining`));
+
+        const tdStatus = el('td');
+        if (u.isDisabled) tdStatus.appendChild(el('span', 'tag tag-err', 'Disabled'));
+        else if (u.lockoutUntilUtc && new Date(u.lockoutUntilUtc) > new Date()) tdStatus.appendChild(el('span', 'tag tag-err', 'Locked out'));
+        else if (u.isBreakGlass) tdStatus.appendChild(el('span', 'tag tag-warn', 'Break-glass'));
+        else tdStatus.appendChild(el('span', 'tag tag-ok', 'Active'));
+        tr.appendChild(tdStatus);
+
+        const tdAct = el('td');
+        const acts = el('div', 'row-actions');
+
+        const btnTotp = el('button', 'btn btn-sm', 'Enroll TOTP');
+        btnTotp.type = 'button';
+        btnTotp.addEventListener('click', () => provisionTotp(u));
+        acts.appendChild(btnTotp);
+
+        const btnRec = el('button', 'btn btn-sm', 'Recovery codes');
+        btnRec.type = 'button';
+        btnRec.addEventListener('click', () => provisionRecoveryCodes(u));
+        acts.appendChild(btnRec);
+
+        const btnBg = el('button', 'btn btn-sm', u.isBreakGlass ? 'Remove break-glass' : 'Set break-glass');
+        btnBg.type = 'button';
+        btnBg.addEventListener('click', async () => {
+          await apiFetch(`/api/v1/admin/users/${u.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ isBreakGlass: !u.isBreakGlass })
+          });
+          showBanner(`Updated break-glass setting for ${u.domain}\\${u.samAccountName}`, false);
+          loadUsers();
+        });
+        acts.appendChild(btnBg);
+
+        if (u.lockoutUntilUtc && new Date(u.lockoutUntilUtc) > new Date()) {
+          const btnUnlock = el('button', 'btn btn-sm', 'Unlock');
+          btnUnlock.type = 'button';
+          btnUnlock.addEventListener('click', async () => {
+            await apiFetch(`/api/v1/admin/users/${u.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ unlockAccount: true })
+            });
+            showBanner(`Unlocked ${u.domain}\\${u.samAccountName}`, false);
+            loadUsers();
+          });
+          acts.appendChild(btnUnlock);
+        }
+
+        tdAct.appendChild(acts);
+        tr.appendChild(tdAct);
+        body.appendChild(tr);
+      }
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  async function provisionTotp(user) {
+    try {
+      const res = await apiFetch(`/api/v1/admin/users/${user.id}/totp`, {
+        method: 'POST',
+        body: JSON.stringify({ label: 'DomainGate Authenticator', autoConfirm: false })
+      });
+
+      const box = els.enrollmentResult;
+      clearChildren(box);
+      box.classList.remove('hidden');
+
+      box.appendChild(el('div', 'panel-title', `TOTP provisioning for ${user.domain}\\${user.samAccountName}`));
+      const layout = el('div', 'qr-layout');
+
+      const qrFrame = el('div', 'qr-frame');
+      const img = document.createElement('img');
+      img.src = res.qrDataUri;
+      img.alt = 'TOTP enrollment QR code';
+      qrFrame.appendChild(img);
+      layout.appendChild(qrFrame);
+
+      const details = el('div', 'field');
+      details.appendChild(el('div', 'stat-meta', 'Scan this QR code with REINER SCT Authenticator, Microsoft Authenticator, or any RFC 6238 app, then confirm with a live 6-digit code.'));
+      details.appendChild(el('div', 'mono', `Secret: ${res.base32Secret}`));
+
+      const confirmForm = el('form', 'row-actions');
+      const codeInput = el('input', 'input mono');
+      codeInput.type = 'text';
+      codeInput.placeholder = '6-digit code';
+      codeInput.maxLength = 6;
+      codeInput.required = true;
+      const submitBtn = el('button', 'btn btn-primary btn-sm', 'Confirm enrollment');
+      submitBtn.type = 'submit';
+      confirmForm.appendChild(codeInput);
+      confirmForm.appendChild(submitBtn);
+
+      confirmForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        try {
+          await apiFetch(`/api/v1/admin/users/${user.id}/totp/${res.enrollmentId}/confirm`, {
+            method: 'POST',
+            body: JSON.stringify({ code: codeInput.value.trim() })
+          });
+          box.classList.add('hidden');
+          showBanner(`TOTP confirmed for ${user.domain}\\${user.samAccountName}`, false);
+          loadUsers();
+        } catch (err) {
+          showBanner(err.message, true);
+        }
+      });
+
+      details.appendChild(confirmForm);
+      layout.appendChild(details);
+      box.appendChild(layout);
+      loadUsers();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  async function provisionRecoveryCodes(user) {
+    try {
+      const res = await apiFetch(`/api/v1/admin/users/${user.id}/recovery-codes`, { method: 'POST' });
+      const box = els.enrollmentResult;
+      clearChildren(box);
+      box.classList.remove('hidden');
+      box.appendChild(el('div', 'panel-title', `Single-use recovery codes for ${user.domain}\\${user.samAccountName}`));
+      box.appendChild(el('div', 'stat-meta', 'Store these codes offline. Only Argon2id hashes are retained by the server and these values cannot be displayed again.'));
+
+      const grid = el('div', 'code-grid');
+      for (const code of res.codes) {
+        grid.appendChild(el('div', 'code-cell', code));
+      }
+      box.appendChild(grid);
+      loadUsers();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  async function loadPolicies() {
+    try {
+      const policies = await apiFetch('/api/v1/admin/policies');
+      const body = document.getElementById('policiesTableBody');
+      clearChildren(body);
+      for (const p of policies) {
+        const tr = el('tr');
+        tr.appendChild(el('td', 'num-col mono', String(p.priority)));
+        tr.appendChild(el('td', '', p.name));
+        tr.appendChild(el('td', 'mono', p.targetOuDn ? `${p.targetAdGroup} (${p.targetOuDn})` : p.targetAdGroup));
+
+        const sc = [];
+        if (p.requireForLogon) sc.push('Logon');
+        if (p.requireForUnlock) sc.push('Unlock');
+        if (p.requireForRdp) sc.push('RDP');
+        if (p.requireForUac) sc.push('UAC');
+        tr.appendChild(el('td', '', sc.join(', ') || 'None'));
+
+        tr.appendChild(el('td', '', p.failBehavior));
+        const tdState = el('td');
+        tdState.appendChild(el('span', p.isEnabled ? 'tag tag-ok' : 'tag', p.isEnabled ? 'Enabled' : 'Disabled'));
+        tr.appendChild(tdState);
+        body.appendChild(tr);
+      }
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  async function loadMachines() {
+    try {
+      const machines = await apiFetch('/api/v1/admin/machines');
+      const body = document.getElementById('machinesTableBody');
+      clearChildren(body);
+      if (!machines.length) {
+        const tr = el('tr');
+        const td = el('td', 'empty-state', 'Register a Windows domain workstation above to generate its Credential Provider credentials');
+        td.colSpan = 6;
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+
+      for (const m of machines) {
+        const tr = el('tr');
+        tr.appendChild(el('td', 'mono', `${m.domain}\\${m.machineName}`));
+        tr.appendChild(el('td', 'mono', m.apiKeyPrefix));
+        tr.appendChild(el('td', 'mono', m.clientCertThumbprint || '-'));
+        tr.appendChild(el('td', 'mono', formatUtc(m.lastSeenAtUtc)));
+        const tdSt = el('td');
+        tdSt.appendChild(el('span', m.isActive ? 'tag tag-ok' : 'tag tag-err', m.isActive ? 'Active' : 'Revoked'));
+        tr.appendChild(tdSt);
+
+        const tdAct = el('td');
+        if (m.isActive) {
+          const btnRevoke = el('button', 'btn btn-danger btn-sm', 'Revoke');
+          btnRevoke.type = 'button';
+          btnRevoke.addEventListener('click', async () => {
+            await apiFetch(`/api/v1/admin/machines/${m.id}`, { method: 'DELETE' });
+            showBanner(`Revoked endpoint ${m.domain}\\${m.machineName}`, false);
+            loadMachines();
+          });
+          tdAct.appendChild(btnRevoke);
+        }
+        tr.appendChild(tdAct);
+        body.appendChild(tr);
+      }
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  async function loadAudit() {
+    try {
+      const params = new URLSearchParams();
+      const u = document.getElementById('filterUser').value.trim();
+      const m = document.getElementById('filterMachine').value.trim();
+      const o = document.getElementById('filterOutcome').value;
+      if (u) params.set('username', u);
+      if (m) params.set('machineName', m);
+      if (o) params.set('outcome', o);
+
+      const events = await apiFetch(`/api/v1/admin/audit?${params.toString()}`);
+      const body = document.getElementById('auditTableBody');
+      clearChildren(body);
+      if (!events.length) {
+        const tr = el('tr');
+        const td = el('td', 'empty-state', 'No matching audit events');
+        td.colSpan = 8;
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+
+      for (const ev of events) {
+        const tr = el('tr');
+        tr.appendChild(el('td', 'mono', formatUtc(ev.timestampUtc)));
+        tr.appendChild(el('td', 'mono', ev.correlationId));
+        tr.appendChild(el('td', '', ev.eventType));
+        tr.appendChild(el('td', 'mono', `${ev.domain}\\${ev.username}`));
+        tr.appendChild(el('td', 'mono', ev.machineName));
+        tr.appendChild(el('td', '', ev.scenario));
+        const tdOut = el('td');
+        tdOut.appendChild(outcomeTag(ev.outcome));
+        tr.appendChild(tdOut);
+        tr.appendChild(el('td', '', ev.detail));
+        body.appendChild(tr);
+      }
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  // Event bindings
+  document.querySelectorAll('.nav-item[data-tab]').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  els.refreshDashboardBtn.addEventListener('click', loadDashboard);
+
+  els.loginForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    els.loginError.classList.add('hidden');
+    try {
+      const user = await apiFetch('/api/v1/admin/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: els.loginUsername.value.trim(),
+          password: els.loginPassword.value
+        })
+      });
+      els.loginPassword.value = '';
+      showApp(user);
+      loadDashboard();
+    } catch (err) {
+      els.loginError.textContent = err.message;
+      els.loginError.classList.remove('hidden');
+    }
+  });
+
+  els.logoutBtn.addEventListener('click', async () => {
+    await fetch('/api/v1/admin/logout', { method: 'POST', credentials: 'same-origin' });
+    showLogin();
+  });
+
+  document.getElementById('createUserForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      await apiFetch('/api/v1/admin/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          domain: document.getElementById('newUserDomain').value.trim(),
+          samAccountName: document.getElementById('newUserSam').value.trim(),
+          displayName: document.getElementById('newUserDisplay').value.trim(),
+          isBreakGlass: document.getElementById('newUserBreakGlass').checked
+        })
+      });
+      document.getElementById('newUserSam').value = '';
+      document.getElementById('newUserDisplay').value = '';
+      showBanner('Domain user added', false);
+      loadUsers();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById('createPolicyForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      await apiFetch('/api/v1/admin/policies', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('polName').value.trim(),
+          priority: Number(document.getElementById('polPriority').value),
+          targetAdGroup: document.getElementById('polGroup').value.trim(),
+          targetOuDn: document.getElementById('polOu').value.trim() || null,
+          requireForLogon: document.getElementById('polLogon').checked,
+          requireForUnlock: document.getElementById('polUnlock').checked,
+          requireForRdp: document.getElementById('polRdp').checked,
+          requireForUac: document.getElementById('polUac').checked,
+          allowUnenrolledGrace: document.getElementById('polGrace').checked,
+          bypassBreakGlass: true,
+          failBehavior: 'FailClosed',
+          isEnabled: true
+        })
+      });
+      document.getElementById('polName').value = '';
+      showBanner('Policy rule saved', false);
+      loadPolicies();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById('registerMachineForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      const res = await apiFetch('/api/v1/admin/machines', {
+        method: 'POST',
+        body: JSON.stringify({
+          domain: document.getElementById('machDomain').value.trim(),
+          machineName: document.getElementById('machName').value.trim(),
+          clientCertThumbprint: document.getElementById('machThumb').value.trim() || null
+        })
+      });
+      const box = els.machineSecretResult;
+      clearChildren(box);
+      box.classList.remove('hidden');
+      box.appendChild(el('div', 'panel-title', 'Endpoint credentials generated (shown once)'));
+      box.appendChild(el('div', 'mono', `API Key: ${res.apiKeyPlaintext}`));
+      box.appendChild(el('div', 'mono', `HMAC Key (Base64): ${res.hmacSecretBase64}`));
+      box.appendChild(el('div', 'stat-meta', 'Apply to workstation via Register-DomainGateMachine or GPO ADMX policy.'));
+      loadMachines();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById('auditFilterForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    loadAudit();
+  });
+
+  // Bootstrap check
+  apiFetch('/api/v1/admin/me')
+    .then(user => {
+      showApp(user);
+      loadDashboard();
+    })
+    .catch(() => showLogin());
+})();

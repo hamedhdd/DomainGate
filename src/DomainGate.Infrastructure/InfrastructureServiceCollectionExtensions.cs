@@ -1,0 +1,99 @@
+using DomainGate.Core.Crypto;
+using DomainGate.Core.Interfaces;
+using DomainGate.Core.Services;
+using DomainGate.Infrastructure.ActiveDirectory;
+using DomainGate.Infrastructure.Crypto;
+using DomainGate.Infrastructure.Logging;
+using DomainGate.Infrastructure.Persistence;
+using DomainGate.Infrastructure.Services;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace DomainGate.Infrastructure;
+
+public static class InfrastructureServiceCollectionExtensions
+{
+    public static IServiceCollection AddDomainGateServices(this IServiceCollection services, IConfiguration configuration, string contentRootPath)
+    {
+        var dataDir = Path.Combine(contentRootPath, "data");
+        var envKey = configuration["DomainGate:MasterKeyBase64"] ?? Environment.GetEnvironmentVariable("DOMAINGATE_MASTER_KEY_B64");
+        var (vaultKey, tokenSigningKey) = MasterKeyProvider.LoadOrProvisionKeys(dataDir, envKey);
+
+        services.AddSingleton<ISecretProtector>(_ => new AesGcmSecretProtector(vaultKey));
+        services.AddSingleton<IDecisionTokenService>(_ => new HmacDecisionTokenService(tokenSigningKey, TimeSpan.FromSeconds(90)));
+        services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
+        services.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
+        services.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
+        services.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
+        services.AddSingleton<IPkinitCertificateIssuer, UnconfiguredPkinitCertificateIssuer>();
+
+        var dbProvider = (configuration["Database:Provider"] ?? "Sqlite").Trim();
+        var connStr = configuration["Database:ConnectionString"];
+        if (string.IsNullOrWhiteSpace(connStr))
+        {
+            Directory.CreateDirectory(dataDir);
+            connStr = $"Data Source={Path.Combine(dataDir, "domaingate.db")}";
+        }
+
+        services.AddDbContext<DomainGateDbContext>(opt =>
+        {
+            switch (dbProvider.ToLowerInvariant())
+            {
+                case "sqlserver":
+                    opt.UseSqlServer(connStr);
+                    break;
+                case "postgres":
+                case "postgresql":
+                    opt.UseNpgsql(connStr);
+                    break;
+                default:
+                    opt.UseSqlite(connStr);
+                    break;
+            }
+        });
+
+        var adSec = configuration.GetSection("ActiveDirectory");
+        var adOptions = new ActiveDirectoryOptions
+        {
+            Mode = adSec["Mode"] ?? "Local",
+            DomainController = adSec["DomainController"] ?? string.Empty,
+            Port = int.TryParse(adSec["Port"], out int p) ? p : 636,
+            BaseDn = adSec["BaseDn"] ?? string.Empty,
+            DefaultDomain = adSec["DefaultDomain"] ?? "CORP",
+            BindUsername = adSec["BindUsername"],
+            BindPassword = adSec["BindPassword"],
+            UseKerberosServiceAccount = !bool.TryParse(adSec["UseKerberosServiceAccount"], out bool useKerb) || useKerb
+        };
+        services.AddSingleton(adOptions);
+
+        if (adOptions.Mode.Equals("Ldaps", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddScoped<IActiveDirectoryService, LdapActiveDirectoryService>();
+        }
+        else if (adOptions.Mode.Equals("Local", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddScoped<IActiveDirectoryService, LocalDirectoryService>();
+        }
+        else
+        {
+            throw new InvalidOperationException($"Unsupported ActiveDirectory:Mode '{adOptions.Mode}'. Use 'Ldaps' or 'Local'.");
+        }
+
+        services.AddScoped<IUserRepository, UserRepository>();
+        services.AddScoped<IPushChallengeRepository, PushChallengeRepository>();
+        services.AddScoped<IMachineRepository, MachineRepository>();
+        services.AddScoped<IPolicyRepository, PolicyRepository>();
+        services.AddScoped<IAuditRepository, AuditRepository>();
+        services.AddScoped<IAuditLogger, CompositeAuditLogger>();
+
+        services.AddScoped<IMfaFactorProvider, TotpFactorProvider>();
+        services.AddScoped<IMfaFactorProvider, RecoveryCodeFactorProvider>();
+        services.AddScoped<IPolicyEngine, PolicyEngine>();
+        services.AddScoped<MfaOrchestrator>();
+        services.AddScoped<EnrollmentService>();
+        services.AddScoped<MachineRegistrationService>();
+
+        return services;
+    }
+}

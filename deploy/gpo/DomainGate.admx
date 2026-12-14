@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   revision="1.0"
+                   schemaVersion="1.0"
+                   xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="domaingate" namespace="DomainGate.Policies.MFA" />
+    <using prefix="windows" namespace="Microsoft.Policies.Windows" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <categories>
+    <category name="DomainGateRoot" displayName="$(string.DomainGateRoot)" />
+  </categories>
+  <policies>
+    <policy name="ServerConnection"
+            class="Machine"
+            displayName="$(string.ServerConnection)"
+            explainText="$(string.ServerConnection_Help)"
+            presentation="$(presentation.ServerConnection)"
+            key="SOFTWARE\Policies\DomainGate">
+      <parentCategory ref="DomainGateRoot" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <text id="ServerUrl" valueName="ServerUrl" required="true" maxLength="512" />
+        <text id="DefaultDomain" valueName="DefaultDomain" maxLength="64" />
+        <text id="ClientCertThumbprint" valueName="ClientCertThumbprint" maxLength="128" />
+        <decimal id="TimeoutMs" valueName="TimeoutMs" minValue="2000" maxValue="30000" />
+      </elements>
+    </policy>
+
+    <policy name="MfaScenarios"
+            class="Machine"
+            displayName="$(string.MfaScenarios)"
+            explainText="$(string.MfaScenarios_Help)"
+            presentation="$(presentation.MfaScenarios)"
+            key="SOFTWARE\Policies\DomainGate">
+      <parentCategory ref="DomainGateRoot" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <boolean id="EnableForLogon" valueName="EnableForLogon">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="EnableForUnlock" valueName="EnableForUnlock">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="EnableForRdp" valueName="EnableForRdp">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="EnableForUac" valueName="EnableForUac">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+      </elements>
+    </policy>
+
+    <policy name="ResilienceAndRecovery"
+            class="Machine"
+            displayName="$(string.ResilienceAndRecovery)"
+            explainText="$(string.ResilienceAndRecovery_Help)"
+            presentation="$(presentation.ResilienceAndRecovery)"
+            key="SOFTWARE\Policies\DomainGate">
+      <parentCategory ref="DomainGateRoot" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <boolean id="FailOpenOnServerError" valueName="FailOpenOnServerError">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="AllowSafeModeBypass" valueName="AllowSafeModeBypass">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+      </elements>
+    </policy>
+  </policies>
+</policyDefinitions>

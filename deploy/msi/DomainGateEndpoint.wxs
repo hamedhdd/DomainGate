@@ -1,0 +1,77 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="DomainGate Windows MFA Endpoint"
+           Manufacturer="DomainGate"
+           Version="1.0.0.0"
+           UpgradeCode="E47B19D2-2C98-4F4A-A061-9B18C3D271AA"
+           Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of DomainGate Endpoint is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="SERVERURL" Value="https://mfa.corp.local:8443" />
+    <Property Id="DEFAULTDOMAIN" Value="CORP" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="DomainGate">
+        <Directory Id="PSMODULEDIR" Name="PowerShell" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="EndpointComponents" Directory="INSTALLFOLDER">
+      <Component Id="CredentialProviderDll" Guid="C192A8F1-5E81-40B2-89B6-3A7E4D92F101" Bitness="always64">
+        <File Id="DomainGateCPDll" Source="$(var.NativeOutDir)\DomainGateCP.dll" KeyPath="yes" />
+
+        <!-- COM CLSID Registration for Credential Provider v2 -->
+        <RegistryKey Root="HKCR" Key="CLSID\{7D4E91A2-8C3B-4F61-B912-3A5E7C8D2E10}">
+          <RegistryValue Type="string" Value="DomainGate Credential Provider v2" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key="CLSID\{7D4E91A2-8C3B-4F61-B912-3A5E7C8D2E10}\InprocServer32">
+          <RegistryValue Type="string" Value="[#DomainGateCPDll]" />
+          <RegistryValue Name="ThreadingModel" Type="string" Value="Apartment" />
+        </RegistryKey>
+
+        <!-- COM CLSID Registration for Credential Provider Filter -->
+        <RegistryKey Root="HKCR" Key="CLSID\{7D4E91A2-8C3B-4F61-B912-3A5E7C8D2E11}">
+          <RegistryValue Type="string" Value="DomainGate Credential Provider Filter" />
+        </RegistryKey>
+        <RegistryKey Root="HKCR" Key="CLSID\{7D4E91A2-8C3B-4F61-B912-3A5E7C8D2E11}\InprocServer32">
+          <RegistryValue Type="string" Value="[#DomainGateCPDll]" />
+          <RegistryValue Name="ThreadingModel" Type="string" Value="Apartment" />
+        </RegistryKey>
+
+        <!-- Windows LogonUI Registration -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{7D4E91A2-8C3B-4F61-B912-3A5E7C8D2E10}">
+          <RegistryValue Type="string" Value="DomainGate Credential Provider v2" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Provider Filters\{7D4E91A2-8C3B-4F61-B912-3A5E7C8D2E11}">
+          <RegistryValue Type="string" Value="DomainGate Credential Provider Filter" />
+        </RegistryKey>
+
+        <!-- Default Fail-Closed Endpoint Configuration (overridden by GPO HKLM\SOFTWARE\Policies\DomainGate) -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\DomainGate">
+          <RegistryValue Name="ServerUrl" Type="string" Value="[SERVERURL]" />
+          <RegistryValue Name="DefaultDomain" Type="string" Value="[DEFAULTDOMAIN]" />
+          <RegistryValue Name="EnableForLogon" Type="integer" Value="1" />
+          <RegistryValue Name="EnableForUnlock" Type="integer" Value="1" />
+          <RegistryValue Name="EnableForRdp" Type="integer" Value="1" />
+          <RegistryValue Name="EnableForUac" Type="integer" Value="1" />
+          <RegistryValue Name="FailOpenOnServerError" Type="integer" Value="0" />
+          <RegistryValue Name="AllowSafeModeBypass" Type="integer" Value="1" />
+          <RegistryValue Name="TimeoutMs" Type="integer" Value="8000" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="PowerShellComponents" Directory="PSMODULEDIR">
+      <Component Id="PowerShellModule" Guid="C192A8F1-5E81-40B2-89B6-3A7E4D92F102" Bitness="always64">
+        <File Id="DomainGatePsm1" Source="$(var.PsDir)\DomainGate.psm1" KeyPath="yes" />
+        <File Id="DomainGatePsd1" Source="$(var.PsDir)\DomainGate.psd1" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="DomainGate Credential Provider v2" Level="1">
+      <ComponentGroupRef Id="EndpointComponents" />
+      <ComponentGroupRef Id="PowerShellComponents" />
+    </Feature>
+  </Package>
+</Wix>

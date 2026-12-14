@@ -1,0 +1,46 @@
+# Build results
+bin/
+obj/
+out/
+x64/
+x86/
+Release/
+Debug/
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.obj
+*.msi
+*.wixpdb
+
+# Allow committed scripts or resources if explicitly tracked later
+!.gitignore
+
+# Visual Studio & VS Code
+.vs/
+*.user
+*.suo
+*.sln.docstates
+.vscode/
+
+# Runtime data & secrets
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.pfx
+*.p12
+*.key
+*.pem
+*.crt
+*.cer
+appsettings.Local.json
+appsettings.Production.json
+.env
+data/
+logs/
+artifacts/
+dist/

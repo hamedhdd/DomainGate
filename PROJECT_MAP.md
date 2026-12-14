@@ -1,0 +1,133 @@
+# DomainGate — Living Codebase Map (`PROJECT_MAP.md`)
+
+## 1. Directory Tree & Component Index
+
+```text
+DomainGate/
+├── DomainGate.sln                                  # .NET 9 solution (Core, Infrastructure, Server, Tests)
+├── README.md                                       # Setup, GPO deployment, configuration & security guide
+├── CHANGELOG.md                                    # Semantic version release history
+├── PROJECT_MAP.md                                  # Living architecture & codebase reference (this file)
+├── src/
+│   ├── DomainGate.Core/
+│   │   ├── Models/Enums.cs                         # LogonScenario, MfaFactorType, PolicyDecision, AuthCompletionMode, PushChallengeStatus
+│   │   ├── Models/Entities.cs                      # EF domain entities (UserAccount, TotpEnrollment, PushDevice, PushChallenge, RecoveryCode, RegisteredMachine, DomainPolicyRule, AuditEvent, AdminAccount)
+│   │   ├── Models/Contracts.cs                     # Immutable request/response DTOs including Phase 2 PkinitIssuanceRequest/Result
+│   │   ├── Interfaces/Abstractions.cs              # Narrow SOLID interfaces (ISecretProtector, ITotpAlgorithm, IMfaFactorProvider, IActiveDirectoryService, IPkinitCertificateIssuer, repositories)
+│   │   ├── Crypto/Base32Encoder.cs                 # RFC 4648 Base32 encoder/decoder
+│   │   ├── Crypto/TotpAlgorithm.cs                 # RFC 6238 TOTP generator/verifier with constant-time compare & anti-replay
+│   │   ├── Crypto/Argon2PasswordHasher.cs          # Argon2id (m=32 MiB, t=2, p=1) PHC-format hasher
+│   │   ├── Crypto/PushSignatureVerifier.cs         # ECDSA >= P-256 (IEEE P1363 & DER) signature validator
+│   │   ├── Crypto/HmacDecisionTokenService.cs      # Short-lived (90s) HMAC-SHA256 bound decision tokens
+│   │   ├── Services/LogSanitizer.cs                # CR/LF stripping & domain/username normalization
+│   │   ├── Services/SlidingWindowRateLimiter.cs    # Thread-safe sliding window throttle
+│   │   ├── Services/PolicyEngine.cs                # Priority rule matcher against AD groups, OUs, scenarios, break-glass
+│   │   ├── Services/FactorProviders.cs             # TotpFactorProvider, RecoveryCodeFactorProvider, UnconfiguredPkinitCertificateIssuer
+│   │   └── Services/MfaOrchestrator.cs             # End-to-end MFA verify, Push number-matching lifecycle, lockout & audit
+│   ├── DomainGate.Infrastructure/
+│   │   ├── Crypto/AesGcmSecretProtector.cs         # AES-256-GCM envelope vault + Windows DPAPI & HKDF MasterKeyProvider
+│   │   ├── Persistence/DomainGateDbContext.cs      # EF Core 9 DbContext with unique indexes & SQLite UTC ms converters
+│   │   ├── Persistence/Repositories.cs             # User, PushChallenge, Machine, Policy, and Audit repositories
+│   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636) AD resolver with RFC 4515 escaping + Local dev provider
+│   │   ├── Logging/CompositeAuditLogger.cs         # Dual DB + structured ILogger/EventLog audit sink
+│   │   ├── Services/EnrollmentAndMachineServices.cs # TOTP/Recovery/Push enrollment & machine key/mTLS authentication
+│   │   └── InfrastructureServiceCollectionExtensions.cs # DI registration (AddDomainGateServices)
+│   ├── DomainGate.Server/
+│   │   ├── Program.cs                              # Kestrel TLS 1.2/1.3 + mTLS host, Windows Service setup, route wiring
+│   │   ├── appsettings.json                        # Default server, DB, and AD configuration
+│   │   ├── Security/SecurityHeadersMiddleware.cs   # Strict CSP, HSTS, X-Frame-Options, no-store API headers, Correlation ID
+│   │   ├── Security/AdminSessionStore.cs           # Opaque SHA-256 session store + CSRF header/origin endpoint filter
+│   │   ├── Security/MachineAuthEndpointFilter.cs   # Endpoint auth filter (mTLS thumbprint or machine key/HMAC)
+│   │   ├── Endpoints/EndpointAuthRoutes.cs         # /api/v1/health & /api/v1/auth/* routes
+│   │   ├── Endpoints/MobilePushRoutes.cs           # /api/v1/mobile/* Companion PWA routes
+│   │   ├── Endpoints/AdminRoutes.cs                # /api/v1/admin/* console management & SVG QR generation routes
+│   │   ├── Endpoints/DatabaseInitializer.cs        # Schema creation, SQLite WAL, default policy & one-time admin bootstrap
+│   │   └── wwwroot/
+│   │       ├── index.html                          # Graphite Operate-mode Admin Console shell
+│   │       ├── companion.html                      # Web Crypto ECDSA P-256 Companion Push Approver PWA
+│   │       ├── css/app.css                         # 4px-grid Graphite design system tokens & component states
+│   │       ├── js/admin.js                         # Zero-innerHTML Admin Console client logic
+│   │       └── js/companion.js                     # IndexedDB non-extractable ECDSA P-256 Push Approver client
+│   ├── DomainGate.CredentialProvider/
+│   │   ├── Guids.h                                 # COM CLSIDs for Provider, Filter & Windows Password Provider
+│   │   ├── SecureMemory.h                          # RAII SecureWString, CoTaskMemBuffer, checked KERB_INTERACTIVE_UNLOCK_LOGON serializer
+│   │   ├── Config.h / Config.cpp                   # GPO > Local HKLM registry reader with DPAPI decryption
+│   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + optional mTLS JSON client
+│   │   ├── DomainGateFilter.h / .cpp               # ICredentialProviderFilter hiding built-in Password Provider
+│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile, password pre-check, async Push polling
+│   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + ICredentialProviderSetUserArray tile builder
+│   │   ├── DllMain.cpp / DomainGateCP.def          # COM class factory & DllRegisterServer / DllUnregisterServer
+│   │   └── build-native.ps1                        # Hardened MSVC x64 build script (/W4 /WX /GS /guard:cf /sdl)
+│   └── DomainGate.Management/
+│       ├── DomainGate.psm1 / DomainGate.psd1       # PowerShell endpoint registration (DPAPI + ACL) & diagnostics module
+├── tests/
+│   ├── DomainGate.Core.Tests/SecurityCryptoTests.cs # RFC 6238, Argon2id, AES-GCM, ECDSA, HMAC, LDAP escape, log sanitizer tests
+│   ├── DomainGate.Server.Tests/EndToEndAuthApiTests.cs # Full WebApplicationFactory API, CSRF, anti-replay & Push tests
+│   └── DomainGate.CpTestHarness/main.cpp           # User-mode C++ COM test harness for DomainGateCP.dll
+└── deploy/
+    ├── gpo/DomainGate.admx & en-US/DomainGate.adml # Active Directory Group Policy Administrative Templates
+    ├── msi/DomainGateEndpoint.wxs & build-msi.ps1  # WiX v5 silent GPO/Intune x64 MSI installer
+    └── scripts/Uninstall-DomainGateLab.ps1         # Safe Mode / WinRM emergency rollback script
+```
+
+---
+
+## 2. Data & Authentication Telemetry Flow
+
+1. **LogonUI Entry (`DomainGateCP.dll`)**: Windows invokes `DomainGateFilter::Filter` (hiding the built-in Password Provider for enabled scenarios) and loads `DomainGateProvider` tiles (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI`).
+2. **Pre-Authentication (`LogonUserW`)**: Before contacting the server, `DomainGateCredential` verifies the user's AD password via `LOGON32_LOGON_NETWORK` and immediately closes the handle—stopping unauthenticated push bombing.
+3. **Policy Evaluation (`POST /api/v1/auth/policy`)**: `DomainGate.Server` authenticates the workstation (mTLS / machine key), resolves AD group/OU membership via `IActiveDirectoryService` (LDAPS), and returns `RequireMfa | Bypass | EnrollRequired | Deny`.
+4. **MFA Challenge & Verification**:
+   - **TOTP / Recovery**: `POST /api/v1/auth/verify` verifies TOTP against decrypted AES-256-GCM seed (updating `LastUsedTimeStep` atomically) or consumes an Argon2id-hashed recovery code.
+   - **Push + Number Matching**: `POST /api/v1/auth/push/initiate` issues a 2-digit CSPRNG `matchNumber` displayed in `LogonUI`; the Companion PWA signs `(challengeId|nonce|matchNumber|APPROVE)` with its non-extractable ECDSA P-256 key (`POST /api/v1/mobile/challenges/{id}/respond`); the Credential Provider polls `/status` until `Approved`.
+5. **Kerberos Logon & Audit**: `SerializeKerberosLogon` packs `KERB_INTERACTIVE_UNLOCK_LOGON` using checked arithmetic, scrubs memory via `SecureZeroMemory`, and returns `CPGSR_RETURN_CREDENTIAL_FINISHED` to `LogonUI`/`LSASS`. Every step writes sanitized telemetry to `AuditEvents` and Windows Event Log.
+
+---
+
+## 3. API & Route Catalog
+
+| Route | Method | Auth Requirement | Purpose |
+| :--- | :--- | :--- | :--- |
+| `/api/v1/health` | `GET` | Public | Server liveness, version, PKINIT readiness flag |
+| `/api/v1/auth/policy` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Evaluate AD MFA policy for user & scenario |
+| `/api/v1/auth/verify` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Verify TOTP or single-use Recovery Code |
+| `/api/v1/auth/push/initiate` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Start Push challenge & return 2-digit `matchNumber` |
+| `/api/v1/auth/push/{id}/status` | `GET` | Machine mTLS or `X-DomainGate-Machine-Key` | Poll Push challenge state & decision token |
+| `/api/v1/auth/pkinit/issue` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Phase 2 seam: request short-lived AD CS logon cert |
+| `/api/v1/mobile/challenges/pending` | `GET` | `X-DomainGate-Device-Id` + `Bearer <deviceToken>` | List active Push challenges (omits `matchNumber`) |
+| `/api/v1/mobile/challenges/{id}/respond` | `POST` | `X-DomainGate-Device-Id` + `Bearer <deviceToken>` | Submit ECDSA-signed Push approval/denial + match number |
+| `/api/v1/admin/login` | `POST` | Rate-limited credentials | Establish `HttpOnly; SameSite=Strict` admin session |
+| `/api/v1/admin/logout` | `POST` | Admin cookie | Revoke server-side session token |
+| `/api/v1/admin/me` | `GET` | Admin cookie | Current admin session identity |
+| `/api/v1/admin/dashboard` | `GET` | Admin cookie | 24h metrics, recent audit log, recent push challenges |
+| `/api/v1/admin/users` (+ `/{id}`, `/totp`, `/recovery-codes`, `/push-devices`) | `GET/POST/PATCH/DELETE` | Admin cookie + `X-DomainGate-Csrf: 1` on mutations | Manage domain users, TOTP QR enrollment, backup codes & push devices |
+| `/api/v1/admin/policies` (+ `/{id}`) | `GET/POST/PUT` | Admin cookie + `X-DomainGate-Csrf: 1` | Manage priority-ordered AD MFA policies |
+| `/api/v1/admin/machines` (+ `/{id}`) | `GET/POST/DELETE` | Admin cookie + `X-DomainGate-Csrf: 1` | Register/rotate/revoke Windows endpoints |
+| `/api/v1/admin/audit` | `GET` | Admin cookie | Query filtered audit telemetry |
+
+---
+
+## 4. Database & Schema Map (`DomainGateDbContext`)
+
+| Table | Primary Key | Key Indexes / Constraints | Foreign Keys |
+| :--- | :--- | :--- | :--- |
+| `Users` | `Id` (`Guid`, client-generated) | `UNIQUE (Domain, SamAccountName)` | — |
+| `TotpEnrollments` | `Id` (`Guid`) | `LastUsedTimeStep` monotonic anti-replay | `UserId -> Users.Id` (Cascade) |
+| `PushDevices` | `Id` (`Guid`) | `PublicKeySpkiPem` (ECDSA >= P-256), `DeviceTokenHash` | `UserId -> Users.Id` (Cascade) |
+| `PushChallenges` | `Id` (`Guid`) | `(UserId, Status, ExpiresAtUtc)` | `UserId -> Users.Id` (Cascade) |
+| `RecoveryCodes` | `Id` (`Guid`) | `CodeHash` (Argon2id), `IsUsed` | `UserId -> Users.Id` (Cascade) |
+| `RegisteredMachines` | `Id` (`Guid`) | `UNIQUE (Domain, MachineName)`, `UNIQUE (ApiKeyPrefix)`, `INDEX (ClientCertThumbprint)` | — |
+| `PolicyRules` | `Id` (`Guid`) | `(IsEnabled, Priority)` | — |
+| `AuditEvents` | `Id` (`long` identity) | `(TimestampUtc)`, `(Username, TimestampUtc)` | — |
+| `AdminAccounts` | `Id` (`Guid`) | `UNIQUE (Username)` | — |
+
+---
+
+## 5. Frontend / View Layout (`wwwroot/`)
+
+- **Admin Console (`index.html` + `js/admin.js`)**:
+  - Views: `#loginView`, `#appShell`
+  - Navigation Tabs (`data-tab` -> section ID): `overview` (`#tab-overview`), `users` (`#tab-users`), `policies` (`#tab-policies`), `machines` (`#tab-machines`), `audit` (`#tab-audit`)
+  - Vital DOM Targets: `#overviewAuditBody`, `#overviewPushBody`, `#usersTableBody`, `#enrollmentResult` (inline QR + recovery code grid), `#policiesTableBody`, `#machinesTableBody`, `#machineSecretResult`, `#auditTableBody`, `#globalBanner`
+- **Companion Push PWA (`companion.html` + `js/companion.js`)**:
+  - Panels: `#enrollPanel` (`#pairForm`), `#activeDevicePanel` (`#pairedDeviceLabel`, `#pairedDeviceId`), `#challengesContainer` (live number-matching approval cards)

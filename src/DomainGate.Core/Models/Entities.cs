@@ -1,0 +1,149 @@
+namespace DomainGate.Core.Models;
+
+public sealed class UserAccount
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Domain { get; set; } = string.Empty;
+    public string SamAccountName { get; set; } = string.Empty;
+    public string? UserPrincipalName { get; set; }
+    public string DisplayName { get; set; } = string.Empty;
+    public bool IsBreakGlass { get; set; }
+    public bool IsDisabled { get; set; }
+    public int FailedAttempts { get; set; }
+    public DateTimeOffset? LockoutUntilUtc { get; set; }
+    public AuthCompletionMode PreferredCompletionMode { get; set; } = AuthCompletionMode.PasswordValidated;
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? LastAuthenticatedAtUtc { get; set; }
+
+    public ICollection<TotpEnrollment> TotpEnrollments { get; set; } = [];
+    public ICollection<PushDevice> PushDevices { get; set; } = [];
+    public ICollection<RecoveryCode> RecoveryCodes { get; set; } = [];
+}
+
+public sealed class TotpEnrollment
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid UserId { get; set; }
+    public UserAccount? User { get; set; }
+    public string Label { get; set; } = "Authenticator";
+    public string EncryptedSecretBase64 { get; set; } = string.Empty;
+    public string NonceBase64 { get; set; } = string.Empty;
+    public string TagBase64 { get; set; } = string.Empty;
+    public int KeyVersion { get; set; } = 1;
+    public int Digits { get; set; } = 6;
+    public int PeriodSeconds { get; set; } = 30;
+    public string HashAlgorithm { get; set; } = "SHA1";
+    public bool IsConfirmed { get; set; }
+    public bool IsActive { get; set; } = true;
+
+    /// <summary>
+    /// Highest accepted TOTP time step (UnixTimeSeconds / PeriodSeconds) to enforce strict single-use anti-replay.
+    /// </summary>
+    public long LastUsedTimeStep { get; set; } = -1;
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class PushDevice
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid UserId { get; set; }
+    public UserAccount? User { get; set; }
+    public string DeviceName { get; set; } = "Companion Device";
+    public string PublicKeySpkiPem { get; set; } = string.Empty;
+    public string DeviceTokenHash { get; set; } = string.Empty;
+    public bool IsActive { get; set; } = true;
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? LastSeenAtUtc { get; set; }
+}
+
+public sealed class PushChallenge
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid UserId { get; set; }
+    public UserAccount? User { get; set; }
+    public string MachineName { get; set; } = string.Empty;
+    public string ClientIp { get; set; } = string.Empty;
+    public LogonScenario Scenario { get; set; }
+    public string MatchNumber { get; set; } = string.Empty;
+    public string ChallengeNonce { get; set; } = string.Empty;
+    public PushChallengeStatus Status { get; set; } = PushChallengeStatus.Pending;
+    public int MatchFailures { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+    public DateTimeOffset? ResolvedAtUtc { get; set; }
+    public Guid? ResolvedByDeviceId { get; set; }
+    public string CorrelationId { get; set; } = string.Empty;
+}
+
+public sealed class RecoveryCode
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid UserId { get; set; }
+    public UserAccount? User { get; set; }
+    public string CodeHash { get; set; } = string.Empty;
+    public bool IsUsed { get; set; }
+    public DateTimeOffset? UsedAtUtc { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class RegisteredMachine
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string MachineName { get; set; } = string.Empty;
+    public string Domain { get; set; } = string.Empty;
+    public string? ClientCertThumbprint { get; set; }
+    public string ApiKeyPrefix { get; set; } = string.Empty;
+    public string ApiKeyHash { get; set; } = string.Empty;
+    public string EncryptedHmacKeyBase64 { get; set; } = string.Empty;
+    public string HmacNonceBase64 { get; set; } = string.Empty;
+    public string HmacTagBase64 { get; set; } = string.Empty;
+    public bool IsActive { get; set; } = true;
+    public string AgentVersion { get; set; } = "1.0.0";
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? LastSeenAtUtc { get; set; }
+}
+
+public sealed class DomainPolicyRule
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Name { get; set; } = "Default Domain MFA";
+    public int Priority { get; set; } = 100;
+    public string TargetAdGroup { get; set; } = "*";
+    public string? TargetOuDn { get; set; }
+    public bool RequireForLogon { get; set; } = true;
+    public bool RequireForUnlock { get; set; } = true;
+    public bool RequireForRdp { get; set; } = true;
+    public bool RequireForUac { get; set; } = true;
+    public bool AllowUnenrolledGrace { get; set; }
+    public bool BypassBreakGlass { get; set; } = true;
+    public FailBehavior FailBehavior { get; set; } = FailBehavior.FailClosed;
+    public bool IsEnabled { get; set; } = true;
+    public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class AuditEvent
+{
+    public long Id { get; set; }
+    public DateTimeOffset TimestampUtc { get; set; } = DateTimeOffset.UtcNow;
+    public string CorrelationId { get; set; } = string.Empty;
+    public string EventType { get; set; } = string.Empty;
+    public string Outcome { get; set; } = string.Empty;
+    public string Domain { get; set; } = string.Empty;
+    public string Username { get; set; } = string.Empty;
+    public string MachineName { get; set; } = string.Empty;
+    public string ClientIp { get; set; } = string.Empty;
+    public LogonScenario Scenario { get; set; }
+    public string? FactorUsed { get; set; }
+    public string Detail { get; set; } = string.Empty;
+}
+
+public sealed class AdminAccount
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Username { get; set; } = string.Empty;
+    public string PasswordHash { get; set; } = string.Empty;
+    public string Role { get; set; } = "Admin";
+    public bool IsActive { get; set; } = true;
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? LastLoginAtUtc { get; set; }
+}

@@ -1,0 +1,296 @@
+using System.Security.Cryptography;
+using DomainGate.Core.Interfaces;
+using DomainGate.Core.Models;
+
+namespace DomainGate.Core.Services;
+
+/// <summary>
+/// Coordinates MFA verification (TOTP, Recovery Code, Push with Number Matching), lockout/rate limiting,
+/// short-lived decision token issuance, and tamper-evident audit logging.
+/// </summary>
+public sealed class MfaOrchestrator
+{
+    private const int MaxConsecutiveFailures = 5;
+    private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan PushLifetime = TimeSpan.FromSeconds(60);
+
+    private readonly IUserRepository _users;
+    private readonly IPushChallengeRepository _pushChallenges;
+    private readonly IReadOnlyDictionary<MfaFactorType, IMfaFactorProvider> _providers;
+    private readonly IPushSignatureVerifier _pushSignatureVerifier;
+    private readonly IDecisionTokenService _decisionTokens;
+    private readonly IRateLimiter _rateLimiter;
+    private readonly IAuditLogger _audit;
+    private readonly TimeProvider _timeProvider;
+
+    public MfaOrchestrator(
+        IUserRepository users,
+        IPushChallengeRepository pushChallenges,
+        IEnumerable<IMfaFactorProvider> providers,
+        IPushSignatureVerifier pushSignatureVerifier,
+        IDecisionTokenService decisionTokens,
+        IRateLimiter rateLimiter,
+        IAuditLogger audit,
+        TimeProvider? timeProvider = null)
+    {
+        _users = users;
+        _pushChallenges = pushChallenges;
+        _providers = providers.ToDictionary(p => p.FactorType);
+        _pushSignatureVerifier = pushSignatureVerifier;
+        _decisionTokens = decisionTokens;
+        _rateLimiter = rateLimiter;
+        _audit = audit;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    public async Task<MfaVerificationResult> VerifyFactorAsync(MfaVerificationRequest request, CancellationToken ct = default)
+    {
+        var domain = LogSanitizer.NormalizeDomain(request.Domain);
+        var username = LogSanitizer.NormalizeUsername(request.Username);
+        var now = _timeProvider.GetUtcNow();
+
+        var rl = _rateLimiter.CheckAndConsume($"verify:{domain}\\{username}", 10, TimeSpan.FromMinutes(1));
+        if (!rl.Allowed)
+        {
+            await WriteAuditAsync(request, "MfaVerify", "RateLimited", request.Factor.ToString(), $"Retry after {rl.RetryAfterSeconds}s.", ct);
+            return new MfaVerificationResult(false, request.Factor, AuthCompletionMode.PasswordValidated, "Too many attempts. Try again shortly.");
+        }
+
+        var user = await _users.FindByDomainUserAsync(domain, username, ct);
+        if (user is null || user.IsDisabled)
+        {
+            await WriteAuditAsync(request, "MfaVerify", "Failed", request.Factor.ToString(), "User not found or disabled.", ct);
+            return new MfaVerificationResult(false, request.Factor, AuthCompletionMode.PasswordValidated, "Verification failed.");
+        }
+
+        if (user.LockoutUntilUtc is not null && user.LockoutUntilUtc > now)
+        {
+            await WriteAuditAsync(request, "MfaVerify", "LockedOut", request.Factor.ToString(), $"Account locked until {user.LockoutUntilUtc:O}.", ct);
+            return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode, "Verification temporarily locked. Try again later.");
+        }
+
+        if (!_providers.TryGetValue(request.Factor, out var provider))
+        {
+            await WriteAuditAsync(request, "MfaVerify", "UnsupportedFactor", request.Factor.ToString(), "No provider registered.", ct);
+            return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode, "Verification failed.");
+        }
+
+        var result = await provider.VerifyAsync(user, request, ct);
+        if (result.Succeeded)
+        {
+            user.FailedAttempts = 0;
+            user.LockoutUntilUtc = null;
+            user.LastAuthenticatedAtUtc = now;
+            await _users.SaveChangesAsync(ct);
+
+            var (token, exp) = _decisionTokens.IssueDecisionToken(domain, username, request.MachineName, request.Scenario, request.Factor);
+            await WriteAuditAsync(request, "MfaVerify", "Succeeded", request.Factor.ToString(), result.Message, ct);
+
+            return result with { DecisionToken = token, DecisionExpiresUtc = exp };
+        }
+
+        user.FailedAttempts++;
+        if (user.FailedAttempts >= MaxConsecutiveFailures)
+        {
+            user.LockoutUntilUtc = now.Add(LockoutDuration);
+            user.FailedAttempts = 0;
+        }
+        await _users.SaveChangesAsync(ct);
+
+        await WriteAuditAsync(request, "MfaVerify", "Failed", request.Factor.ToString(), "Factor verification rejected.", ct);
+        return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode, "Verification failed.");
+    }
+
+    public async Task<PushInitiationResult> InitiatePushAsync(PushInitiationRequest request, CancellationToken ct = default)
+    {
+        var domain = LogSanitizer.NormalizeDomain(request.Domain);
+        var username = LogSanitizer.NormalizeUsername(request.Username);
+        var now = _timeProvider.GetUtcNow();
+
+        // Strict push throttling to defeat MFA fatigue / bombing.
+        var rl = _rateLimiter.CheckAndConsume($"push:{domain}\\{username}", 4, TimeSpan.FromMinutes(2));
+        if (!rl.Allowed)
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                request.CorrelationId, "PushInitiate", "RateLimited", domain, username,
+                LogSanitizer.Sanitize(request.MachineName, 128), LogSanitizer.Sanitize(request.ClientIp, 64),
+                request.Scenario, nameof(MfaFactorType.Push), $"Push throttled ({rl.RetryAfterSeconds}s)."), ct);
+            return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Too many push requests. Use TOTP or wait.");
+        }
+
+        var user = await _users.FindByDomainUserAsync(domain, username, ct);
+        if (user is null || user.IsDisabled || !user.PushDevices.Any(d => d.IsActive))
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                request.CorrelationId, "PushInitiate", "Failed", domain, username,
+                LogSanitizer.Sanitize(request.MachineName, 128), LogSanitizer.Sanitize(request.ClientIp, 64),
+                request.Scenario, nameof(MfaFactorType.Push), "No active push device enrolled."), ct);
+            return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Unable to initiate push challenge.");
+        }
+
+        if (user.LockoutUntilUtc is not null && user.LockoutUntilUtc > now)
+        {
+            return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Verification temporarily locked.");
+        }
+
+        // CSPRNG 2-digit number matching (10..99)
+        string matchNumber = RandomNumberGenerator.GetInt32(10, 100).ToString();
+        string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+
+        var challenge = new PushChallenge
+        {
+            Id = Guid.NewGuid(),
+            UserId = user.Id,
+            MachineName = LogSanitizer.Sanitize(request.MachineName, 128),
+            ClientIp = LogSanitizer.Sanitize(request.ClientIp, 64),
+            Scenario = request.Scenario,
+            MatchNumber = matchNumber,
+            ChallengeNonce = nonce,
+            Status = PushChallengeStatus.Pending,
+            CreatedAtUtc = now,
+            ExpiresAtUtc = now.Add(PushLifetime),
+            CorrelationId = LogSanitizer.Sanitize(request.CorrelationId, 64)
+        };
+
+        await _pushChallenges.AddAsync(challenge, ct);
+        await _pushChallenges.SaveChangesAsync(ct);
+
+        await _audit.WriteAsync(new AuditEventEntry(
+            request.CorrelationId, "PushInitiate", "Pending", domain, username,
+            challenge.MachineName, challenge.ClientIp, request.Scenario, nameof(MfaFactorType.Push),
+            $"Challenge {challenge.Id:N} created (expires {challenge.ExpiresAtUtc:O})."), ct);
+
+        return new PushInitiationResult(true, challenge.Id, matchNumber, challenge.ExpiresAtUtc, "Push challenge initiated.");
+    }
+
+    public async Task<PushStatusResult> GetPushStatusAsync(Guid challengeId, string machineName, CancellationToken ct = default)
+    {
+        var now = _timeProvider.GetUtcNow();
+        var challenge = await _pushChallenges.FindByIdAsync(challengeId, ct);
+        if (challenge is null || !challenge.MachineName.Equals(LogSanitizer.Sanitize(machineName, 128), StringComparison.OrdinalIgnoreCase))
+        {
+            return new PushStatusResult(challengeId, PushChallengeStatus.Expired, null, null, "Challenge not found.");
+        }
+
+        if (challenge.Status == PushChallengeStatus.Pending && now >= challenge.ExpiresAtUtc)
+        {
+            challenge.Status = PushChallengeStatus.Expired;
+            challenge.ResolvedAtUtc = now;
+            await _pushChallenges.SaveChangesAsync(ct);
+        }
+
+        if (challenge.Status == PushChallengeStatus.Approved && challenge.User is not null)
+        {
+            var (token, exp) = _decisionTokens.IssueDecisionToken(
+                challenge.User.Domain, challenge.User.SamAccountName, challenge.MachineName, challenge.Scenario, MfaFactorType.Push);
+            return new PushStatusResult(challenge.Id, PushChallengeStatus.Approved, token, exp, "Push approved.");
+        }
+
+        return new PushStatusResult(challenge.Id, challenge.Status, null, challenge.ExpiresAtUtc, $"Status: {challenge.Status}");
+    }
+
+    public async Task<(bool Accepted, string Message)> RespondToPushAsync(PushResponseRequest request, CancellationToken ct = default)
+    {
+        var now = _timeProvider.GetUtcNow();
+        var challenge = await _pushChallenges.FindByIdAsync(request.ChallengeId, ct);
+        if (challenge is null || challenge.User is null)
+            return (false, "Challenge not found.");
+
+        if (challenge.Status != PushChallengeStatus.Pending)
+            return (false, "Challenge is no longer pending.");
+
+        if (now >= challenge.ExpiresAtUtc)
+        {
+            challenge.Status = PushChallengeStatus.Expired;
+            challenge.ResolvedAtUtc = now;
+            await _pushChallenges.SaveChangesAsync(ct);
+            return (false, "Challenge expired.");
+        }
+
+        var device = challenge.User.PushDevices.FirstOrDefault(d => d.Id == request.DeviceId && d.IsActive);
+        if (device is null)
+            return (false, "Unrecognized or revoked device.");
+
+        bool sigOk = _pushSignatureVerifier.VerifyApprovalSignature(
+            device.PublicKeySpkiPem,
+            challenge.Id,
+            challenge.ChallengeNonce,
+            request.MatchNumber,
+            request.Approved,
+            request.SignatureBase64);
+
+        if (!sigOk)
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                request.CorrelationId, "PushRespond", "InvalidSignature", challenge.User.Domain, challenge.User.SamAccountName,
+                challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                $"Invalid device signature from device {device.Id:N}."), ct);
+            return (false, "Invalid cryptographic signature.");
+        }
+
+        device.LastSeenAtUtc = now;
+
+        if (!request.Approved)
+        {
+            challenge.Status = PushChallengeStatus.Denied;
+            challenge.ResolvedAtUtc = now;
+            challenge.ResolvedByDeviceId = device.Id;
+            await _pushChallenges.SaveChangesAsync(ct);
+
+            await _audit.WriteAsync(new AuditEventEntry(
+                request.CorrelationId, "PushRespond", "DeniedByUser", challenge.User.Domain, challenge.User.SamAccountName,
+                challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                "User explicitly denied login push notification."), ct);
+            return (true, "Challenge denied.");
+        }
+
+        // Constant-time match number check (anti-MFA fatigue)
+        var expectedBytes = System.Text.Encoding.ASCII.GetBytes(challenge.MatchNumber);
+        var actualBytes = System.Text.Encoding.ASCII.GetBytes((request.MatchNumber ?? string.Empty).Trim());
+        bool matchOk = expectedBytes.Length == actualBytes.Length && CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
+
+        if (!matchOk)
+        {
+            challenge.MatchFailures++;
+            if (challenge.MatchFailures >= 3)
+            {
+                challenge.Status = PushChallengeStatus.FailedMatch;
+                challenge.ResolvedAtUtc = now;
+            }
+            await _pushChallenges.SaveChangesAsync(ct);
+
+            await _audit.WriteAsync(new AuditEventEntry(
+                request.CorrelationId, "PushRespond", "WrongMatchNumber", challenge.User.Domain, challenge.User.SamAccountName,
+                challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                $"Incorrect matching number attempt {challenge.MatchFailures}/3."), ct);
+            return (false, "Matching number did not match.");
+        }
+
+        challenge.Status = PushChallengeStatus.Approved;
+        challenge.ResolvedAtUtc = now;
+        challenge.ResolvedByDeviceId = device.Id;
+        challenge.User.FailedAttempts = 0;
+        challenge.User.LockoutUntilUtc = null;
+        challenge.User.LastAuthenticatedAtUtc = now;
+        await _pushChallenges.SaveChangesAsync(ct);
+
+        await _audit.WriteAsync(new AuditEventEntry(
+            request.CorrelationId, "PushRespond", "Approved", challenge.User.Domain, challenge.User.SamAccountName,
+            challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+            $"Approved with number match via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'."), ct);
+        return (true, "Challenge approved.");
+    }
+
+    private Task WriteAuditAsync(MfaVerificationRequest req, string eventType, string outcome, string factor, string detail, CancellationToken ct) =>
+        _audit.WriteAsync(new AuditEventEntry(
+            req.CorrelationId,
+            eventType,
+            outcome,
+            LogSanitizer.NormalizeDomain(req.Domain),
+            LogSanitizer.NormalizeUsername(req.Username),
+            LogSanitizer.Sanitize(req.MachineName, 128),
+            LogSanitizer.Sanitize(req.ClientIp, 64),
+            req.Scenario,
+            factor,
+            detail), ct);
+}

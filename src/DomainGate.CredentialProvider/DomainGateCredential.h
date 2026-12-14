@@ -1,0 +1,99 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <credentialprovider.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <thread>
+#include "Config.h"
+#include "SecureMemory.h"
+
+namespace DomainGate {
+
+enum FieldId : DWORD {
+    FID_LARGE_TEXT     = 0,
+    FID_SMALL_TEXT     = 1,
+    FID_USERNAME       = 2,
+    FID_PASSWORD       = 3,
+    FID_MFA_CODE       = 4,
+    FID_SEND_PUSH_LINK = 5,
+    FID_SUBMIT         = 6,
+    FID_COUNT          = 7
+};
+
+class DomainGateCredential final : public ICredentialProviderCredential2 {
+public:
+    DomainGateCredential(
+        CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
+        const ProviderConfig& cfg,
+        const std::wstring& userSid,
+        const std::wstring& qualifiedUserName,
+        const std::wstring& displayName) noexcept;
+
+    ~DomainGateCredential() noexcept;
+
+    // IUnknown
+    IFACEMETHODIMP_(ULONG) AddRef() noexcept override;
+    IFACEMETHODIMP_(ULONG) Release() noexcept override;
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override;
+
+    // ICredentialProviderCredential
+    IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents* pcpce) noexcept override;
+    IFACEMETHODIMP UnAdvise() noexcept override;
+    IFACEMETHODIMP SetSelected(BOOL* pbAutoLogon) noexcept override;
+    IFACEMETHODIMP SetDeselected() noexcept override;
+    IFACEMETHODIMP GetFieldState(DWORD dwFieldID, CREDENTIAL_PROVIDER_FIELD_STATE* pcpfs, CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* pcpfis) noexcept override;
+    IFACEMETHODIMP GetStringValue(DWORD dwFieldID, PWSTR* ppsz) noexcept override;
+    IFACEMETHODIMP GetBitmapValue(DWORD dwFieldID, HBITMAP* phbmp) noexcept override;
+    IFACEMETHODIMP GetCheckboxValue(DWORD dwFieldID, BOOL* pbChecked, PWSTR* ppszLabel) noexcept override;
+    IFACEMETHODIMP GetSubmitButtonValue(DWORD dwFieldID, DWORD* pdwAdjacentTo) noexcept override;
+    IFACEMETHODIMP GetComboBoxValueCount(DWORD dwFieldID, DWORD* pcItems, DWORD* pdwSelectedItem) noexcept override;
+    IFACEMETHODIMP GetComboBoxValueAt(DWORD dwFieldID, DWORD dwItem, PWSTR* ppszItem) noexcept override;
+    IFACEMETHODIMP SetStringValue(DWORD dwFieldID, PCWSTR psz) noexcept override;
+    IFACEMETHODIMP SetCheckboxValue(DWORD dwFieldID, BOOL bChecked) noexcept override;
+    IFACEMETHODIMP SetComboBoxSelectedValue(DWORD dwFieldID, DWORD dwSelectedItem) noexcept override;
+    IFACEMETHODIMP CommandLinkClicked(DWORD dwFieldID) noexcept override;
+    IFACEMETHODIMP GetSerialization(
+        CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* pcpgsr,
+        CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs,
+        PWSTR* ppszOptionalStatusText,
+        CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) noexcept override;
+    IFACEMETHODIMP ReportResult(
+        NTSTATUS ntsStatus,
+        NTSTATUS ntsSubstatus,
+        PWSTR* ppszOptionalStatusText,
+        CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) noexcept override;
+
+    // ICredentialProviderCredential2
+    IFACEMETHODIMP GetUserSid(PWSTR* sid) noexcept override;
+
+private:
+    void ParseDomainAndUser(const std::wstring& input, std::wstring& outDomain, std::wstring& outUser) const;
+    std::wstring ScenarioToApiString() const;
+    bool VerifyWindowsPassword(const std::wstring& domain, const std::wstring& user, const SecureWString& password) const noexcept;
+    void StopPushThread() noexcept;
+    void UpdateStatusText(const std::wstring& text) noexcept;
+
+    std::atomic<LONG> _refCount{ 1 };
+    CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
+    ProviderConfig _cfg;
+    std::wstring _userSid;
+    std::wstring _displayName;
+
+    mutable std::mutex _mutex;
+    std::wstring _username;
+    SecureWString _password;
+    SecureWString _mfaCode;
+    std::wstring _statusText;
+    std::wstring _approvedPushToken;
+    ICredentialProviderCredentialEvents* _events = nullptr;
+
+    std::atomic<bool> _cancelPush{ false };
+    std::thread _pushThread;
+};
+
+} // namespace DomainGate

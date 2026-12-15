@@ -85,8 +85,10 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
 /// and data\ (Modify for service account), copies DomainGate.Server binaries, and seals any supplied HA cluster master key
 /// via Windows DPAPI into data\master.key.dpapi (never plaintext Registry Environment).
 /// </summary>
-public sealed class CopyServerBinariesAndHardenAclStep : ISetupStep
+public sealed class CopyServerBinariesAndHardenAclStep(IServiceRegistryKeyStore? registryKeyStore = null) : ISetupStep
 {
+    private readonly IServiceRegistryKeyStore _registryKeyStore = registryKeyStore ?? new WindowsServiceRegistryKeyStore();
+
     public string StepId => "copy-server";
     public string StepName => "Install server binaries and harden NTFS ACLs";
     public bool ShouldRun(WizardInstallOptions options) => !string.IsNullOrWhiteSpace(options.InstallDirectory);
@@ -104,7 +106,9 @@ public sealed class CopyServerBinariesAndHardenAclStep : ISetupStep
         {
             string haNote = string.IsNullOrWhiteSpace(options.HaMasterKeyBase64)
                 ? string.Empty
-                : " and seal the 32-byte HA cluster master key into DPAPI-encrypted data\\master.key.dpapi";
+                : (options.ForceOverwriteMasterKey
+                    ? " and seal/force-overwrite the 32-byte HA cluster master key in DPAPI-encrypted data\\master.key.dpapi"
+                    : " and seal/verify the 32-byte HA cluster master key in DPAPI-encrypted data\\master.key.dpapi (refusing if a different key already exists)");
             return Task.FromResult(new InstallStepResult(StepId, StepName, true, false,
                 $"[Dry-Run] Would harden '{options.InstallDirectory}' (SYSTEM/Admins Full, '{options.ServiceAccount}' ReadAndExecute), copy server files from '{options.ServerSourceDirectory}', lock down '{dataDir}' (Modify for '{options.ServiceAccount}'){haNote}.",
                 warnings));
@@ -114,6 +118,18 @@ public sealed class CopyServerBinariesAndHardenAclStep : ISetupStep
         {
             return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
                 $"Server source directory not found: '{options.ServerSourceDirectory}'.", warnings));
+        }
+
+        // Pre-validate supplied HA master key against any existing master.key.dpapi or legacy v1.3.0 Registry key BEFORE touching files
+        string? legacyRegKey = _registryKeyStore.TryReadLegacyMasterKey(options.ServiceName);
+        if (!string.IsNullOrWhiteSpace(options.HaMasterKeyBase64))
+        {
+            if (!DpapiMasterKeySealer.TryDecodeMasterKey(options.HaMasterKeyBase64, out byte[] tmpDecode))
+            {
+                return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
+                    "HA cluster master key must be valid Base64 decoding to exactly 32 bytes (256-bit).", warnings));
+            }
+            CryptographicOperations.ZeroMemory(tmpDecode);
         }
 
         bool isElevated = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
@@ -135,15 +151,10 @@ public sealed class CopyServerBinariesAndHardenAclStep : ISetupStep
 
         if (!string.IsNullOrWhiteSpace(options.HaMasterKeyBase64))
         {
-            try
-            {
-                string keyPath = DpapiMasterKeySealer.SealToDataDirectory(dataDir, options.HaMasterKeyBase64);
-                warnings.Add($"Sealed HA cluster master key with Windows DPAPI into '{keyPath}'. Back up the Base64 HA key offline for additional HA nodes.");
-            }
-            catch (ArgumentException ex)
-            {
-                return Task.FromResult(new InstallStepResult(StepId, StepName, false, false, ex.Message, warnings));
-            }
+            var sealRes = DpapiMasterKeySealer.SealOrVerify(dataDir, options.HaMasterKeyBase64, options.ForceOverwriteMasterKey, legacyRegKey);
+            if (!sealRes.Succeeded)
+                return Task.FromResult(new InstallStepResult(StepId, StepName, false, false, sealRes.Message, warnings));
+            warnings.Add(sealRes.Message);
         }
 
         if (!isElevated)
@@ -289,8 +300,10 @@ public sealed class WriteServerConfigStep(ICertificateInspector certInspector) :
 /// Step 3: Registers/updates and starts DomainGateAuthServer Windows Service with explicit service identity,
 /// unrestricted service SID, auto-restart recovery, and legacy plaintext registry key cleanup.
 /// </summary>
-public sealed class InstallWindowsServiceStep(IProcessRunner runner) : ISetupStep
+public sealed class InstallWindowsServiceStep(IProcessRunner runner, IServiceRegistryKeyStore? registryKeyStore = null) : ISetupStep
 {
+    private readonly IServiceRegistryKeyStore _registryKeyStore = registryKeyStore ?? new WindowsServiceRegistryKeyStore();
+
     public string StepId => "windows-service";
     public string StepName => "Install and start DomainGate Windows Service";
     public bool ShouldRun(WizardInstallOptions options) => options.InstallWindowsService;
@@ -303,7 +316,7 @@ public sealed class InstallWindowsServiceStep(IProcessRunner runner) : ISetupSte
         if (options.DryRun)
         {
             return new InstallStepResult(StepId, StepName, true, false,
-                $"[Dry-Run] Would install/update Windows Service '{options.ServiceName}' pointing to '{exePath}' under '{options.ServiceAccount}' with unrestricted service SID and auto-recovery.", warnings);
+                $"[Dry-Run] Would install/update Windows Service '{options.ServiceName}' pointing to '{exePath}' under '{options.ServiceAccount}' with unrestricted service SID, safe legacy key migration, and auto-recovery.", warnings);
         }
 
         if (!File.Exists(exePath))
@@ -348,9 +361,15 @@ public sealed class InstallWindowsServiceStep(IProcessRunner runner) : ISetupSte
         await runner.RunAsync("sc.exe", ["sidtype", options.ServiceName, "unrestricted"], ct);
         await runner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000"], ct);
 
-        // Security remediation: scrub any legacy plaintext DOMAINGATE_MASTER_KEY_B64 from service Registry Environment
-        // (HKLM\SYSTEM\CurrentControlSet\Services\<name> is readable by BUILTIN\Users; HA key now lives DPAPI-sealed in data\master.key.dpapi).
-        ScrubLegacyPlaintextMasterKeyFromServiceRegistry(options.ServiceName, warnings);
+        // Safe legacy v1.3.0 migration: migrate DOMAINGATE_MASTER_KEY_B64 -> data\master.key.dpapi (or verify exact match) BEFORE deleting Registry entry;
+        // abort before starting the service if a key mismatch is detected so existing TOTP/HMAC secrets are never orphaned!
+        string dataDir = Path.Combine(options.InstallDirectory, "data");
+        var migrateRes = DpapiMasterKeySealer.MigrateAndScrubLegacyRegistryKey(
+            dataDir, options.ServiceName, _registryKeyStore, options.ForceOverwriteMasterKey);
+        if (!migrateRes.Succeeded)
+            return new InstallStepResult(StepId, StepName, false, false, migrateRes.Message, warnings);
+        if (migrateRes.Status != MasterKeyActionStatus.None)
+            warnings.Add(migrateRes.Message);
 
         var startRes = await runner.RunAsync("sc.exe", ["start", options.ServiceName], ct);
         if (startRes.ExitCode != 0 && !startRes.StandardOutput.Contains("1056")) // 1056 = already running
@@ -386,34 +405,6 @@ public sealed class InstallWindowsServiceStep(IProcessRunner runner) : ISetupSte
         }
 
         return args;
-    }
-
-    private static void ScrubLegacyPlaintextMasterKeyFromServiceRegistry(string serviceName, List<string> warnings)
-    {
-        try
-        {
-            using var svcKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}", writable: true);
-            if (svcKey?.GetValue("Environment") is string[] existing && existing.Length > 0)
-            {
-                var filtered = existing
-                    .Where(line => !line.StartsWith("DOMAINGATE_MASTER_KEY_B64=", StringComparison.OrdinalIgnoreCase))
-                    .ToArray();
-
-                if (filtered.Length != existing.Length)
-                {
-                    if (filtered.Length == 0)
-                        svcKey.DeleteValue("Environment", throwOnMissingValue: false);
-                    else
-                        svcKey.SetValue("Environment", filtered, Microsoft.Win32.RegistryValueKind.MultiString);
-
-                    warnings.Add("Removed legacy plaintext DOMAINGATE_MASTER_KEY_B64 from service Registry Environment (now stored DPAPI-protected in ACL-restricted data\\master.key.dpapi).");
-                }
-            }
-        }
-        catch
-        {
-            // Non-fatal if key does not exist (e.g. unit test fake runner)
-        }
     }
 }
 

@@ -71,6 +71,7 @@ public sealed class WizardInstallOptions
     public string DatabaseProvider { get; set; } = "Sqlite"; // Sqlite | SqlServer | Postgres
     public string DatabaseConnectionString { get; set; } = string.Empty;
     public string HaMasterKeyBase64 { get; set; } = string.Empty;
+    public bool ForceOverwriteMasterKey { get; set; }
 
     // Active Directory
     public string AdMode { get; set; } = "Ldaps"; // Ldaps | Local

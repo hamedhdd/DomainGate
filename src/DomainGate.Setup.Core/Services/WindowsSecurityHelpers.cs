@@ -3,6 +3,9 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 
+using DomainGate.Setup.Core.Interfaces;
+using Microsoft.Win32;
+
 namespace DomainGate.Setup.Core.Services;
 
 /// <summary>
@@ -141,43 +144,316 @@ public static class NtfsAclHardener
 }
 
 /// <summary>
-/// Seals a 32-byte HA cluster master key directly into ACL-protected data\master.key.dpapi
-/// using the exact DPAPI LocalMachine entropy expected by MasterKeyProvider (never plaintext registry Environment).
+/// Reads and removes legacy plaintext DOMAINGATE_MASTER_KEY_B64 entries from a Windows Service's
+/// Registry Environment value (HKLM\SYSTEM\CurrentControlSet\Services\&lt;ServiceName&gt;).
+/// </summary>
+public sealed class WindowsServiceRegistryKeyStore : IServiceRegistryKeyStore
+{
+    private const string Prefix = "DOMAINGATE_MASTER_KEY_B64=";
+
+    public string? TryReadLegacyMasterKey(string serviceName)
+    {
+        try
+        {
+            using var svcKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}", writable: false);
+            if (svcKey?.GetValue("Environment") is string[] lines)
+            {
+                foreach (string line in lines)
+                {
+                    if (line.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
+                        return line[Prefix.Length..].Trim();
+                }
+            }
+        }
+        catch
+        {
+            // Service key absent or inaccessible
+        }
+        return null;
+    }
+
+    public bool RemoveLegacyMasterKey(string serviceName)
+    {
+        using var svcKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}", writable: true);
+        if (svcKey?.GetValue("Environment") is not string[] existing || existing.Length == 0)
+            return false;
+
+        var filtered = existing
+            .Where(line => !line.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        if (filtered.Length == existing.Length)
+            return false;
+
+        if (filtered.Length == 0)
+            svcKey.DeleteValue("Environment", throwOnMissingValue: false);
+        else
+            svcKey.SetValue("Environment", filtered, RegistryValueKind.MultiString);
+
+        return true;
+    }
+}
+
+public enum MasterKeyActionStatus
+{
+    None,
+    Created,
+    MatchedExisting,
+    Overwritten,
+    MigratedAndScrubbed,
+    VerifiedMatchAndScrubbed,
+    ForceScrubbed,
+    Conflict,
+    InvalidKey
+}
+
+public sealed record MasterKeyOperationResult(
+    bool Succeeded,
+    MasterKeyActionStatus Status,
+    string Message,
+    string? KeyFilePath = null);
+
+/// <summary>
+/// Safely seals, verifies, and migrates 32-byte HA cluster master keys in ACL-protected data\master.key.dpapi
+/// using the exact DPAPI LocalMachine entropy expected by MasterKeyProvider (never silently overwriting an existing key
+/// or deleting a legacy v1.3.0 Registry key before migrating/verifying it).
 /// </summary>
 public static class DpapiMasterKeySealer
 {
     // Must match DomainGate.Infrastructure.Crypto.MasterKeyProvider.DpapiEntropy byte-for-byte
     private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("DomainGate.MasterKey.v1");
 
-    public static string SealToDataDirectory(string dataDirectory, string masterKeyBase64)
+    public static string GetKeyFilePath(string dataDirectory) =>
+        Path.Combine(dataDirectory, "master.key.dpapi");
+
+    public static bool TryDecodeMasterKey(string? base64, out byte[] rawKey)
     {
-        if (string.IsNullOrWhiteSpace(masterKeyBase64))
-            throw new ArgumentException("Master key Base64 value is required.", nameof(masterKeyBase64));
-
-        byte[] rawKey;
+        rawKey = [];
+        if (string.IsNullOrWhiteSpace(base64)) return false;
         try
         {
-            rawKey = Convert.FromBase64String(masterKeyBase64.Trim());
+            byte[] decoded = Convert.FromBase64String(base64.Trim());
+            if (decoded.Length != 32)
+            {
+                CryptographicOperations.ZeroMemory(decoded);
+                return false;
+            }
+            rawKey = decoded;
+            return true;
         }
-        catch (FormatException ex)
+        catch (FormatException)
         {
-            throw new ArgumentException("HA cluster master key must be valid Base64.", nameof(masterKeyBase64), ex);
+            return false;
+        }
+    }
+
+    public static byte[]? TryUnprotectExistingKey(string dataDirectory)
+    {
+        string keyFile = GetKeyFilePath(dataDirectory);
+        if (!File.Exists(keyFile)) return null;
+        byte[] stored = File.ReadAllBytes(keyFile);
+        return ProtectedData.Unprotect(stored, DpapiEntropy, DataProtectionScope.LocalMachine);
+    }
+
+    /// <summary>
+    /// Backward-compatible strict seal that refuses to overwrite an existing differing key unless forceOverwrite=true.
+    /// </summary>
+    public static string SealToDataDirectory(string dataDirectory, string masterKeyBase64, bool forceOverwrite = false)
+    {
+        var res = SealOrVerify(dataDirectory, masterKeyBase64, forceOverwrite);
+        if (!res.Succeeded)
+            throw new InvalidOperationException(res.Message);
+        return res.KeyFilePath!;
+    }
+
+    /// <summary>
+    /// Seals masterKeyBase64 into data\master.key.dpapi if absent, returns MatchedExisting if identical to an existing
+    /// key (idempotent re-run), or refuses with Conflict if an existing master.key.dpapi or legacy Registry key holds a
+    /// different 32-byte key and forceOverwrite is false.
+    /// </summary>
+    public static MasterKeyOperationResult SealOrVerify(
+        string dataDirectory,
+        string masterKeyBase64,
+        bool forceOverwrite = false,
+        string? legacyRegistryKeyBase64 = null)
+    {
+        if (!TryDecodeMasterKey(masterKeyBase64, out byte[] suppliedKey))
+        {
+            return new MasterKeyOperationResult(false, MasterKeyActionStatus.InvalidKey,
+                "HA cluster master key must be valid Base64 decoding to exactly 32 bytes (256-bit).");
         }
 
+        byte[]? existingFileKey = null;
+        byte[]? legacyRegKey = null;
         try
         {
-            if (rawKey.Length != 32)
-                throw new ArgumentException("HA cluster master key must decode to exactly 32 bytes (256-bit).", nameof(masterKeyBase64));
+            string keyFile = GetKeyFilePath(dataDirectory);
 
-            Directory.CreateDirectory(dataDirectory);
-            byte[] protectedBytes = ProtectedData.Protect(rawKey, DpapiEntropy, DataProtectionScope.LocalMachine);
-            string keyFilePath = Path.Combine(dataDirectory, "master.key.dpapi");
-            File.WriteAllBytes(keyFilePath, protectedBytes);
-            return keyFilePath;
+            if (File.Exists(keyFile))
+            {
+                try
+                {
+                    existingFileKey = TryUnprotectExistingKey(dataDirectory);
+                }
+                catch (CryptographicException ex)
+                {
+                    if (!forceOverwrite)
+                    {
+                        return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                            $"Existing '{keyFile}' could not be decrypted via DPAPI ({ex.Message}). Refusing to overwrite without ForceOverwriteMasterKey to prevent losing existing TOTP/HMAC secrets.",
+                            keyFile);
+                    }
+                }
+
+                if (existingFileKey is not null && CryptographicOperations.FixedTimeEquals(existingFileKey, suppliedKey))
+                {
+                    return new MasterKeyOperationResult(true, MasterKeyActionStatus.MatchedExisting,
+                        $"Existing '{keyFile}' already holds the same HA cluster master key; preserved unchanged.", keyFile);
+                }
+
+                if (!forceOverwrite)
+                {
+                    return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                        $"Refusing to overwrite '{keyFile}': it already contains a DIFFERENT master key. Overwriting it would make all existing TOTP seeds and machine HMAC keys unreadable and lock out MFA sign-ins. Leave the HA master key field blank to keep the existing key, provide the matching key, or explicitly enable ForceOverwriteMasterKey if intentionally resetting this node.",
+                        keyFile);
+                }
+
+                WriteProtectedKeyAndVerify(dataDirectory, keyFile, suppliedKey);
+                return new MasterKeyOperationResult(true, MasterKeyActionStatus.Overwritten,
+                    $"Force-overwrote '{keyFile}' with the newly supplied HA cluster master key. Any previously encrypted TOTP seeds or machine HMAC keys must be re-enrolled.",
+                    keyFile);
+            }
+
+            // master.key.dpapi does not exist yet — guard against replacing an active legacy v1.3.0 Registry key with a different key!
+            if (!string.IsNullOrWhiteSpace(legacyRegistryKeyBase64) && TryDecodeMasterKey(legacyRegistryKeyBase64, out legacyRegKey))
+            {
+                if (!CryptographicOperations.FixedTimeEquals(legacyRegKey, suppliedKey) && !forceOverwrite)
+                {
+                    return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                        "Refusing to write a new HA master key: this node has an active legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 in the Windows Service registry with a DIFFERENT key. Leave the HA key blank to migrate the existing v1.3.0 key safely into data\\master.key.dpapi, supply the matching key, or explicitly enable ForceOverwriteMasterKey.",
+                        keyFile);
+                }
+            }
+
+            WriteProtectedKeyAndVerify(dataDirectory, keyFile, suppliedKey);
+            return new MasterKeyOperationResult(true, MasterKeyActionStatus.Created,
+                $"Sealed HA cluster master key with Windows DPAPI into '{keyFile}'. Back up the Base64 HA key offline for peer HA nodes.",
+                keyFile);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(rawKey);
+            CryptographicOperations.ZeroMemory(suppliedKey);
+            if (existingFileKey is not null) CryptographicOperations.ZeroMemory(existingFileKey);
+            if (legacyRegKey is not null) CryptographicOperations.ZeroMemory(legacyRegKey);
         }
+    }
+
+    /// <summary>
+    /// Safely migrates and removes a legacy v1.3.0 plaintext DOMAINGATE_MASTER_KEY_B64 from the service Registry:
+    /// - If data\master.key.dpapi does not exist yet: seals the legacy key into data\master.key.dpapi, verifies it reads back identically, and ONLY THEN deletes the Registry value.
+    /// - If data\master.key.dpapi already exists: deletes the Registry value ONLY when both keys match (constant-time), or when forceOverwrite=true; otherwise preserves the Registry value and fails before restarting the service.
+    /// </summary>
+    public static MasterKeyOperationResult MigrateAndScrubLegacyRegistryKey(
+        string dataDirectory,
+        string serviceName,
+        IServiceRegistryKeyStore registryKeyStore,
+        bool forceOverwrite = false)
+    {
+        string? legacyB64 = registryKeyStore.TryReadLegacyMasterKey(serviceName);
+        if (string.IsNullOrWhiteSpace(legacyB64))
+        {
+            return new MasterKeyOperationResult(true, MasterKeyActionStatus.None, "No legacy plaintext registry master key found.");
+        }
+
+        if (!TryDecodeMasterKey(legacyB64, out byte[] legacyKey))
+        {
+            if (!forceOverwrite)
+            {
+                return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                    "Found a malformed legacy DOMAINGATE_MASTER_KEY_B64 entry in the service Registry; refusing to delete it automatically without ForceOverwriteMasterKey.");
+            }
+
+            registryKeyStore.RemoveLegacyMasterKey(serviceName);
+            return new MasterKeyOperationResult(true, MasterKeyActionStatus.ForceScrubbed,
+                "Removed malformed legacy DOMAINGATE_MASTER_KEY_B64 from service Registry (ForceOverwriteMasterKey).");
+        }
+
+        byte[]? existingFileKey = null;
+        try
+        {
+            string keyFile = GetKeyFilePath(dataDirectory);
+            if (!File.Exists(keyFile))
+            {
+                // Migrate legacy v1.3.0 plaintext registry key into DPAPI-sealed data\master.key.dpapi BEFORE deleting registry entry
+                WriteProtectedKeyAndVerify(dataDirectory, keyFile, legacyKey);
+                registryKeyStore.RemoveLegacyMasterKey(serviceName);
+                return new MasterKeyOperationResult(true, MasterKeyActionStatus.MigratedAndScrubbed,
+                    $"Migrated legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 into DPAPI-sealed '{keyFile}', verified roundtrip, and scrubbed plaintext value from service Registry.",
+                    keyFile);
+            }
+
+            try
+            {
+                existingFileKey = TryUnprotectExistingKey(dataDirectory);
+            }
+            catch (CryptographicException ex)
+            {
+                if (!forceOverwrite)
+                {
+                    return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                        $"Could not decrypt existing '{keyFile}' ({ex.Message}) to verify against legacy Registry DOMAINGATE_MASTER_KEY_B64. Preserved Registry entry and aborted to prevent MFA lockout.",
+                        keyFile);
+                }
+            }
+
+            if (existingFileKey is not null && CryptographicOperations.FixedTimeEquals(existingFileKey, legacyKey))
+            {
+                registryKeyStore.RemoveLegacyMasterKey(serviceName);
+                return new MasterKeyOperationResult(true, MasterKeyActionStatus.VerifiedMatchAndScrubbed,
+                    $"Verified '{keyFile}' matches legacy Registry DOMAINGATE_MASTER_KEY_B64 and scrubbed plaintext Registry entry.",
+                    keyFile);
+            }
+
+            if (!forceOverwrite)
+            {
+                return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                    $"Key mismatch: '{keyFile}' and legacy service Registry DOMAINGATE_MASTER_KEY_B64 contain DIFFERENT master keys. Preserved both and aborted before service restart to prevent domain-wide MFA lockout.",
+                    keyFile);
+            }
+
+            registryKeyStore.RemoveLegacyMasterKey(serviceName);
+            return new MasterKeyOperationResult(true, MasterKeyActionStatus.ForceScrubbed,
+                $"Removed legacy Registry DOMAINGATE_MASTER_KEY_B64 after explicit ForceOverwriteMasterKey replacement in '{keyFile}'.",
+                keyFile);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(legacyKey);
+            if (existingFileKey is not null) CryptographicOperations.ZeroMemory(existingFileKey);
+        }
+    }
+
+    private static void WriteProtectedKeyAndVerify(string dataDirectory, string keyFile, byte[] rawKey)
+    {
+        if (!Directory.Exists(dataDirectory))
+            Directory.CreateDirectory(dataDirectory);
+
+        byte[] protectedBytes = ProtectedData.Protect(rawKey, DpapiEntropy, DataProtectionScope.LocalMachine);
+        string tempFile = keyFile + ".tmp";
+        File.WriteAllBytes(tempFile, protectedBytes);
+
+        // Verify the sealed file decrypts cleanly back to the exact 32-byte key before atomic replace
+        byte[] verifyBytes = ProtectedData.Unprotect(File.ReadAllBytes(tempFile), DpapiEntropy, DataProtectionScope.LocalMachine);
+        try
+        {
+            if (!CryptographicOperations.FixedTimeEquals(verifyBytes, rawKey))
+                throw new CryptographicException("DPAPI verification check failed after sealing master key.");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(verifyBytes);
+        }
+
+        File.Move(tempFile, keyFile, overwrite: true);
     }
 }

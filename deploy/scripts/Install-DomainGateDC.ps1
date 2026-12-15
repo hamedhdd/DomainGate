@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.1 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.2 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -25,6 +25,7 @@ param(
     [ValidateSet('Sqlite', 'SqlServer', 'Postgres')][string]$DatabaseProvider = 'Sqlite',
     [string]$DatabaseConnectionString = '',
     [string]$HaMasterKeyBase64 = '',
+    [switch]$ForceOverwriteMasterKey,
     [string]$AdMode = 'Ldaps',
     [string]$DomainControllerFqdn = '',
     [int]$LdapsPort = 636,
@@ -264,6 +265,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.2'),
         (Join-Path $repoRoot 'out\publish\server-1.3.1'),
         (Join-Path $repoRoot 'out\publish\server-1.3.0'),
         (Join-Path $repoRoot 'out\publish\server'),
@@ -388,11 +390,57 @@ $configObj = @{
     }
 }
 
+function Test-FixedTimeBytesEqual([byte[]]$A, [byte[]]$B) {
+    if ($null -eq $A -or $null -eq $B -or $A.Length -ne $B.Length) { return $false }
+    [int]$diff = 0
+    for ($i = 0; $i -lt $A.Length; $i++) { $diff = $diff -bor ($A[$i] -bxor $B[$i]) }
+    return ($diff -eq 0)
+}
+
+function Write-DpapiMasterKeyVerified([string]$KeyFilePath, [byte[]]$RawKey) {
+    $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
+    $sealed  = [System.Security.Cryptography.ProtectedData]::Protect($RawKey, $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+    $tmpPath = "$KeyFilePath.tmp"
+    [System.IO.File]::WriteAllBytes($tmpPath, $sealed)
+    $verify  = [System.Security.Cryptography.ProtectedData]::Unprotect([System.IO.File]::ReadAllBytes($tmpPath), $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+    try {
+        if (-not (Test-FixedTimeBytesEqual $verify $RawKey)) {
+            throw "DPAPI roundtrip verification failed for '$KeyFilePath'."
+        }
+    } finally {
+        [Array]::Clear($verify, 0, $verify.Length)
+    }
+    Move-Item -Path $tmpPath -Destination $KeyFilePath -Force
+}
+
+function Get-LegacyServiceRegistryMasterKey {
+    $svcRegPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer'
+    if (-not (Test-Path $svcRegPath)) { return $null }
+    $envVals = (Get-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue).Environment
+    if (-not $envVals) { return $null }
+    foreach ($line in @($envVals)) {
+        if ($line -match '^DOMAINGATE_MASTER_KEY_B64=(.+)$') { return $Matches[1].Trim() }
+    }
+    return $null
+}
+
+function Remove-LegacyServiceRegistryMasterKey {
+    $svcRegPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer'
+    if (-not (Test-Path $svcRegPath)) { return }
+    $envVals = (Get-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue).Environment
+    if (-not $envVals) { return }
+    $filtered = @($envVals | Where-Object { $_ -notmatch '^DOMAINGATE_MASTER_KEY_B64=' })
+    if ($filtered.Count -ne @($envVals).Count) {
+        if ($filtered.Count -eq 0) { Remove-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue }
+        else { Set-ItemProperty -Path $svcRegPath -Name 'Environment' -Value $filtered }
+    }
+}
+
 if ($DryRun) {
     Write-Host "[Dry-Run] Would harden '$InstallDir' NTFS ACL (SYSTEM/Admins Full, '$ServiceAccount' ReadAndExecute; stripping inherited Users/Authenticated Users)."
     Write-Host "[Dry-Run] Would copy server binaries from '$ServerSourceDir' -> '$InstallDir'."
     Write-Host "[Dry-Run] Would harden '$InstallDir\data' NTFS ACL (SYSTEM/Admins Full, '$ServiceAccount' Modify)."
-    if ($HaMasterKeyBase64) { Write-Host "[Dry-Run] Would seal 32-byte HA master key with DPAPI into '$InstallDir\data\master.key.dpapi'." }
+    if ($HaMasterKeyBase64) { Write-Host "[Dry-Run] Would seal/verify 32-byte HA master key with DPAPI into '$InstallDir\data\master.key.dpapi' (refusing on mismatch unless -ForceOverwriteMasterKey)." }
     Write-Host "[Dry-Run] Would grant TLS private-key Read ACL on '$TlsCertThumbprint' to '$ServiceAccount'."
     Write-Host "[Dry-Run] Would write thumbprint-pinned '$InstallDir\appsettings.Production.json' for https://$ListenFqdn`:$Port (Cert=$TlsCertThumbprint, AD=$AdMode, DB=$DatabaseProvider)."
 } else {
@@ -408,14 +456,38 @@ if ($DryRun) {
 
     if ($HaMasterKeyBase64) {
         $rawKey = [Convert]::FromBase64String($HaMasterKeyBase64.Trim())
+        $existingKey = $null
+        $legacyKeyBytes = $null
         try {
             if ($rawKey.Length -ne 32) { throw 'HaMasterKeyBase64 must decode to exactly 32 bytes.' }
             $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
-            $sealed = [System.Security.Cryptography.ProtectedData]::Protect($rawKey, $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
-            [System.IO.File]::WriteAllBytes((Join-Path $dataDir 'master.key.dpapi'), $sealed)
-            Write-Host "Sealed HA cluster master key with Windows DPAPI into '$dataDir\master.key.dpapi'." -ForegroundColor Green
+            $keyFile = Join-Path $dataDir 'master.key.dpapi'
+
+            if (Test-Path $keyFile) {
+                $existingKey = [System.Security.Cryptography.ProtectedData]::Unprotect([System.IO.File]::ReadAllBytes($keyFile), $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+                if (Test-FixedTimeBytesEqual $existingKey $rawKey) {
+                    Write-Host "Existing '$keyFile' already holds the matching HA cluster master key; preserved unchanged." -ForegroundColor Green
+                } elseif (-not $ForceOverwriteMasterKey) {
+                    throw "Refusing to overwrite '$keyFile': it already contains a DIFFERENT master key. Overwriting it would make all existing TOTP seeds and machine HMAC keys unreadable. Omit -HaMasterKeyBase64 to keep the existing key, provide the matching key, or pass -ForceOverwriteMasterKey if intentionally resetting this node."
+                } else {
+                    Write-DpapiMasterKeyVerified -KeyFilePath $keyFile -RawKey $rawKey
+                    Write-Warning "Force-overwrote '$keyFile' (-ForceOverwriteMasterKey). Existing encrypted TOTP seeds and machine HMAC keys must be re-enrolled."
+                }
+            } else {
+                $legacyRegB64 = Get-LegacyServiceRegistryMasterKey
+                if ($legacyRegB64) {
+                    $legacyKeyBytes = [Convert]::FromBase64String($legacyRegB64)
+                    if (($legacyKeyBytes.Length -eq 32) -and (-not (Test-FixedTimeBytesEqual $legacyKeyBytes $rawKey)) -and (-not $ForceOverwriteMasterKey)) {
+                        throw "Refusing to write a new HA master key: this node has an active legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 in the service Registry with a DIFFERENT key. Omit -HaMasterKeyBase64 to migrate the v1.3.0 key safely into data\master.key.dpapi, provide the matching key, or pass -ForceOverwriteMasterKey."
+                    }
+                }
+                Write-DpapiMasterKeyVerified -KeyFilePath $keyFile -RawKey $rawKey
+                Write-Host "Sealed HA cluster master key with Windows DPAPI into '$keyFile'." -ForegroundColor Green
+            }
         } finally {
             [Array]::Clear($rawKey, 0, $rawKey.Length)
+            if ($existingKey) { [Array]::Clear($existingKey, 0, $existingKey.Length) }
+            if ($legacyKeyBytes) { [Array]::Clear($legacyKeyBytes, 0, $legacyKeyBytes.Length) }
         }
     }
 
@@ -453,17 +525,42 @@ if ($DryRun) {
     & sc.exe sidtype DomainGateAuthServer unrestricted | Out-Null
     & sc.exe failure DomainGateAuthServer reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
 
-    # Scrub any legacy plaintext DOMAINGATE_MASTER_KEY_B64 from service Registry Environment (HKLM\...\Services\DomainGateAuthServer is readable by BUILTIN\Users)
-    $svcRegPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer'
-    if (Test-Path $svcRegPath) {
-        $envVals = (Get-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue).Environment
-        if ($envVals) {
-            $filtered = @($envVals | Where-Object { $_ -notmatch '^DOMAINGATE_MASTER_KEY_B64=' })
-            if ($filtered.Count -ne @($envVals).Count) {
-                if ($filtered.Count -eq 0) { Remove-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue }
-                else { Set-ItemProperty -Path $svcRegPath -Name 'Environment' -Value $filtered }
-                Write-Warning 'Scrubbed legacy plaintext DOMAINGATE_MASTER_KEY_B64 from service Registry Environment.'
+    # Safe legacy v1.3.0 migration: migrate DOMAINGATE_MASTER_KEY_B64 -> data\master.key.dpapi (or verify exact match) BEFORE removing Registry entry!
+    $legacyRegB64 = Get-LegacyServiceRegistryMasterKey
+    if ($legacyRegB64) {
+        $legacyBytes = $null
+        $fileBytes   = $null
+        try {
+            $legacyBytes = [Convert]::FromBase64String($legacyRegB64)
+            if ($legacyBytes.Length -ne 32) {
+                if (-not $ForceOverwriteMasterKey) {
+                    throw 'Found malformed legacy DOMAINGATE_MASTER_KEY_B64 in service Registry; refusing to delete without -ForceOverwriteMasterKey.'
+                }
+                Remove-LegacyServiceRegistryMasterKey
+                Write-Warning 'Removed malformed legacy DOMAINGATE_MASTER_KEY_B64 (-ForceOverwriteMasterKey).'
+            } else {
+                $keyFile = Join-Path $InstallDir 'data\master.key.dpapi'
+                $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
+                if (-not (Test-Path $keyFile)) {
+                    Write-DpapiMasterKeyVerified -KeyFilePath $keyFile -RawKey $legacyBytes
+                    Remove-LegacyServiceRegistryMasterKey
+                    Write-Warning "Migrated legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 into DPAPI-sealed '$keyFile', verified roundtrip, and scrubbed plaintext Registry entry."
+                } else {
+                    $fileBytes = [System.Security.Cryptography.ProtectedData]::Unprotect([System.IO.File]::ReadAllBytes($keyFile), $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+                    if (Test-FixedTimeBytesEqual $fileBytes $legacyBytes) {
+                        Remove-LegacyServiceRegistryMasterKey
+                        Write-Warning "Verified '$keyFile' matches legacy Registry DOMAINGATE_MASTER_KEY_B64 and scrubbed plaintext Registry entry."
+                    } elseif ($ForceOverwriteMasterKey) {
+                        Remove-LegacyServiceRegistryMasterKey
+                        Write-Warning "Removed legacy Registry DOMAINGATE_MASTER_KEY_B64 after explicit -ForceOverwriteMasterKey replacement."
+                    } else {
+                        throw "Key mismatch: '$keyFile' and legacy Registry DOMAINGATE_MASTER_KEY_B64 hold DIFFERENT master keys. Preserved both and aborted before starting service to prevent MFA lockout."
+                    }
+                }
             }
+        } finally {
+            if ($legacyBytes) { [Array]::Clear($legacyBytes, 0, $legacyBytes.Length) }
+            if ($fileBytes)   { [Array]::Clear($fileBytes, 0, $fileBytes.Length) }
         }
     }
 

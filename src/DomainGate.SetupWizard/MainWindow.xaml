@@ -24,7 +24,7 @@
             </Border>
             <StackPanel>
               <TextBlock Text="DomainGate" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
-              <TextBlock Text="AD setup wizard v1.3.1" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+              <TextBlock Text="AD setup wizard v1.3.2" FontSize="11" Foreground="{StaticResource TextMuted}"/>
             </StackPanel>
           </StackPanel>
         </StackPanel>
@@ -294,6 +294,7 @@
                   <Button Grid.Column="4" x:Name="CopyHaKeyBtn" Content="Copy" Style="{StaticResource BtnSecondary}" VerticalAlignment="Bottom" Click="CopyHaKeyBtn_Click"/>
                 </Grid>
                 <CheckBox x:Name="RevealHaKeyCheck" Content="Temporarily reveal HA master key (masked by default; back up offline for peer HA nodes)" FontSize="12" Margin="0,6,0,0" Checked="RevealHaKeyCheck_Changed" Unchecked="RevealHaKeyCheck_Changed"/>
+                <CheckBox x:Name="ForceOverwriteMasterKeyCheck" Content="Force overwrite existing data\master.key.dpapi if keys differ (WARNING: makes existing TOTP seeds and machine HMAC keys unreadable)" FontSize="11.5" Foreground="{StaticResource WarnText}" Margin="0,4,0,0"/>
               </StackPanel>
             </Border>
           </StackPanel>

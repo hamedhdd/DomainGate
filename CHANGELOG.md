@@ -2,6 +2,15 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.2] - 2026-12-15
+
+### Fixed
+- **Safe `v1.3.0` Legacy Registry Master Key Migration (`WindowsSecurityHelpers.cs`, `SetupSteps.cs`, `Install-DomainGateDC.ps1`):** Before removing a legacy plaintext `DOMAINGATE_MASTER_KEY_B64` entry from `HKLM\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer\Environment`, both installers now check `data\master.key.dpapi`: if absent, they seal the legacy key into `data\master.key.dpapi` and verify DPAPI roundtrip before deleting the Registry entry; if present, they delete the Registry entry **only** when both 32-byte keys match in constant time (`CryptographicOperations.FixedTimeEquals`), otherwise preserving both and aborting before restarting the service to prevent domain-wide MFA lockout.
+- **Prevented Accidental `data\master.key.dpapi` Overwrite (`DpapiMasterKeySealer`, `MainWindow.xaml`, `Install-DomainGateDC.ps1`):** Re-running the WPF wizard or PowerShell CLI with an HA key now compares against any existing `data\master.key.dpapi` (or active legacy `v1.3.0` Registry key) in constant time—treating identical keys as an idempotent no-op and refusing differing keys unless the operator explicitly enables `ForceOverwriteMasterKey` (`-ForceOverwriteMasterKey`) with a data-loss warning.
+
+### Added
+- 4 regression tests in `SetupEngineTests.cs` (`31/31` `.NET` tests passing) covering `v1.3.0` registry-only upgrade migration roundtripping through `MasterKeyProvider`, registry-vs-file key mismatch aborting before `sc.exe start`, idempotent matching re-runs, differing-key overwrite refusal, and explicit `ForceOverwriteMasterKey` replacement.
+
 ## [1.3.1] - 2026-12-15
 
 ### Security

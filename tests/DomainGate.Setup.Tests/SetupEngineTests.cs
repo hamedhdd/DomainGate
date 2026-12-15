@@ -60,6 +60,22 @@ public sealed class SetupEngineTests : IDisposable
         }
     }
 
+    private sealed class FakeRegistryKeyStore(string? initialLegacyKey = null) : IServiceRegistryKeyStore
+    {
+        public string? CurrentLegacyKey { get; set; } = initialLegacyKey;
+        public int RemoveCalls { get; private set; }
+
+        public string? TryReadLegacyMasterKey(string serviceName) => CurrentLegacyKey;
+
+        public bool RemoveLegacyMasterKey(string serviceName)
+        {
+            RemoveCalls++;
+            if (CurrentLegacyKey is null) return false;
+            CurrentLegacyKey = null;
+            return true;
+        }
+    }
+
     private sealed class RecordingCertificateInspector : ICertificateInspector
     {
         private readonly CertificateInspector _inner = new();
@@ -422,5 +438,139 @@ public sealed class SetupEngineTests : IDisposable
             InstallWindowsServiceStep.BuildServiceAccountArguments(@"NT SERVICE\DomainGateAuthServer", warnings));
         Assert.Equal(["obj=", "LocalSystem"],
             InstallWindowsServiceStep.BuildServiceAccountArguments("LocalSystem", warnings));
+    }
+
+    [Fact]
+    public async Task LegacyV130_RegistryKey_Upgrade_Migrates_To_Dpapi_And_Preserves_Derived_Keys_Before_Scrub()
+    {
+        string exePath = Path.Combine(_tempDir, "DomainGate.Server.exe");
+        await File.WriteAllTextAsync(exePath, "stub");
+        string dataDir = Path.Combine(_tempDir, "data");
+        Directory.CreateDirectory(dataDir);
+
+        string originalHaKey = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        var regStore = new FakeRegistryKeyStore(originalHaKey);
+        var runner = new FakeProcessRunner();
+        var step = new InstallWindowsServiceStep(runner, regStore);
+
+        // Simulate v1.3.0 -> v1.3.2 upgrade with blank HaMasterKeyBase64 (no master.key.dpapi yet!)
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = _tempDir,
+            ServiceName = "DomainGateUpgrade_" + Guid.NewGuid().ToString("N")[..6],
+            ServiceAccount = @"NT SERVICE\DomainGateAuthServer",
+            InstallWindowsService = true,
+            HaMasterKeyBase64 = string.Empty,
+            ForceOverwriteMasterKey = false
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.True(res.Succeeded, res.Message);
+        Assert.Null(regStore.CurrentLegacyKey);     // Plaintext key scrubbed ONLY after migration
+        Assert.Equal(1, regStore.RemoveCalls);
+        Assert.True(File.Exists(Path.Combine(dataDir, "master.key.dpapi")));
+
+        // Verify restarted DomainGate.Server derives the EXACT same VaultKey & TokenSigningKey without any env var!
+        string peerDir = Path.Combine(_tempDir, "peer-node");
+        var migratedKeys = MasterKeyProvider.LoadOrProvisionKeys(dataDir, envMasterKeyB64: null);
+        var originalKeys = MasterKeyProvider.LoadOrProvisionKeys(peerDir, envMasterKeyB64: originalHaKey);
+        Assert.Equal(originalKeys.VaultKey, migratedKeys.VaultKey);
+        Assert.Equal(originalKeys.TokenSigningKey, migratedKeys.TokenSigningKey);
+    }
+
+    [Fact]
+    public async Task LegacyRegistryKey_Mismatch_With_Existing_Dpapi_Preserves_Both_And_Aborts_Before_Start()
+    {
+        string exePath = Path.Combine(_tempDir, "DomainGate.Server.exe");
+        await File.WriteAllTextAsync(exePath, "stub");
+        string dataDir = Path.Combine(_tempDir, "data");
+
+        string fileKey = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        string differentRegKey = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        DpapiMasterKeySealer.SealToDataDirectory(dataDir, fileKey);
+
+        var regStore = new FakeRegistryKeyStore(differentRegKey);
+        var runner = new FakeProcessRunner();
+        var step = new InstallWindowsServiceStep(runner, regStore);
+
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = _tempDir,
+            ServiceName = "DomainGateConflict_" + Guid.NewGuid().ToString("N")[..6],
+            ServiceAccount = @"NT SERVICE\DomainGateAuthServer",
+            InstallWindowsService = true,
+            ForceOverwriteMasterKey = false
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.False(res.Succeeded);
+        Assert.Contains("mismatch", res.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Neither key may be destroyed, and service MUST NOT be started!
+        Assert.Equal(differentRegKey, regStore.CurrentLegacyKey);
+        Assert.Equal(0, regStore.RemoveCalls);
+        Assert.DoesNotContain(runner.Invocations, i => i.FileName == "sc.exe" && i.Args.FirstOrDefault() == "start");
+
+        byte[]? stillInFile = DpapiMasterKeySealer.TryUnprotectExistingKey(dataDir);
+        Assert.Equal(Convert.FromBase64String(fileKey), stillInFile);
+    }
+
+    [Fact]
+    public void SealOrVerify_Is_Idempotent_On_Same_Key_Refuses_Different_Key_And_Allows_Explicit_ForceOverwrite()
+    {
+        string dataDir = Path.Combine(_tempDir, "ha-guard", "data");
+        string key1 = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        string key2 = SetupOrchestrator.GenerateHaMasterKeyBase64();
+
+        // 1. Fresh seal succeeds
+        var first = DpapiMasterKeySealer.SealOrVerify(dataDir, key1, forceOverwrite: false);
+        Assert.True(first.Succeeded);
+        Assert.Equal(MasterKeyActionStatus.Created, first.Status);
+
+        // 2. Re-running with SAME key is idempotent
+        var same = DpapiMasterKeySealer.SealOrVerify(dataDir, key1, forceOverwrite: false);
+        Assert.True(same.Succeeded);
+        Assert.Equal(MasterKeyActionStatus.MatchedExisting, same.Status);
+
+        // 3. Re-running with DIFFERENT key refuses and preserves key1
+        var conflict = DpapiMasterKeySealer.SealOrVerify(dataDir, key2, forceOverwrite: false);
+        Assert.False(conflict.Succeeded);
+        Assert.Equal(MasterKeyActionStatus.Conflict, conflict.Status);
+        Assert.Equal(Convert.FromBase64String(key1), DpapiMasterKeySealer.TryUnprotectExistingKey(dataDir));
+
+        // 4. Explicit ForceOverwriteMasterKey=true replaces with key2
+        var forced = DpapiMasterKeySealer.SealOrVerify(dataDir, key2, forceOverwrite: true);
+        Assert.True(forced.Succeeded);
+        Assert.Equal(MasterKeyActionStatus.Overwritten, forced.Status);
+        Assert.Equal(Convert.FromBase64String(key2), DpapiMasterKeySealer.TryUnprotectExistingKey(dataDir));
+    }
+
+    [Fact]
+    public async Task CopyServerStep_Refuses_New_HaKey_When_Active_V130_Legacy_Registry_Key_Differs()
+    {
+        string srcServer = Path.Combine(_tempDir, "src-v130");
+        string dstServer = Path.Combine(_tempDir, "dst-v130");
+        Directory.CreateDirectory(srcServer);
+        await File.WriteAllTextAsync(Path.Combine(srcServer, "DomainGate.Server.dll"), "stub");
+
+        string legacyKey = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        string accidentalNewKey = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        var regStore = new FakeRegistryKeyStore(legacyKey);
+
+        var opts = new WizardInstallOptions
+        {
+            ServerSourceDirectory = srcServer,
+            InstallDirectory = dstServer,
+            ServiceName = "DomainGateV130",
+            ServiceAccount = @"NT SERVICE\DomainGateAuthServer",
+            HaMasterKeyBase64 = accidentalNewKey,
+            ForceOverwriteMasterKey = false
+        };
+
+        var res = await new CopyServerBinariesAndHardenAclStep(regStore).ExecuteAsync(opts);
+        Assert.False(res.Succeeded);
+        Assert.Contains("legacy v1.3.0", res.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(Path.Combine(dstServer, "data", "master.key.dpapi")));
+        Assert.Equal(legacyKey, regStore.CurrentLegacyKey);
     }
 }

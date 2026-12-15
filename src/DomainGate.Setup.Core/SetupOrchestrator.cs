@@ -18,16 +18,20 @@ public sealed class SetupOrchestrator
         _steps = steps;
     }
 
-    public static SetupOrchestrator CreateDefault(ICertificateInspector? certInspector = null, IProcessRunner? runner = null)
+    public static SetupOrchestrator CreateDefault(
+        ICertificateInspector? certInspector = null,
+        IProcessRunner? runner = null,
+        IServiceRegistryKeyStore? registryKeyStore = null)
     {
         var ci = certInspector ?? new CertificateInspector();
         var pr = runner ?? new SafeProcessRunner();
+        var rks = registryKeyStore ?? new WindowsServiceRegistryKeyStore();
 
         return new SetupOrchestrator([
             new ProvisionGmsaStep(pr),
-            new CopyServerBinariesAndHardenAclStep(),
+            new CopyServerBinariesAndHardenAclStep(rks),
             new WriteServerConfigStep(ci),
-            new InstallWindowsServiceStep(pr),
+            new InstallWindowsServiceStep(pr, rks),
             new ConfigureFirewallStep(pr),
             new DeploySysvolAdmxStep(),
             new CreateDomainGpoStep(pr),
@@ -86,8 +90,8 @@ public sealed class SetupOrchestrator
             if (!res.Succeeded)
             {
                 allOk = false;
-                // Stop dependent service/health steps if gMSA/copy/config failed
-                if (step.StepId is "provision-gmsa" or "copy-server" or "write-config")
+                // Stop dependent steps if gMSA/copy/config/service failed (e.g. master key conflict)
+                if (step.StepId is "provision-gmsa" or "copy-server" or "write-config" or "windows-service")
                     break;
             }
         }

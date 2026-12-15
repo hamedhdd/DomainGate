@@ -65,8 +65,8 @@ DomainGate/
 │   │   └── build-native.ps1                        # Hardened MSVC x64 build script (/W4 /WX /GS /guard:cf /sdl)
 │   ├── DomainGate.Setup.Core/
 │   │   ├── Models/WizardModels.cs                  # Discovery, TLS cert audit (EKU + SAN), LDAPS pre-flight, options & step execution DTOs
-│   │   ├── Interfaces/ISetupServices.cs            # SOLID abstractions (IEnvironmentDetector, ICertificateInspector, ILdapsPreflightTester, IProcessRunner, ISetupStep)
-│   │   ├── Services/WindowsSecurityHelpers.cs      # Deterministic NT SERVICE SID resolver, install+data NTFS ACL hardener & DPAPI HA master key sealer
+│   │   ├── Interfaces/ISetupServices.cs            # SOLID abstractions (IEnvironmentDetector, ICertificateInspector, ILdapsPreflightTester, IProcessRunner, IServiceRegistryKeyStore, ISetupStep)
+│   │   ├── Services/WindowsSecurityHelpers.cs      # Deterministic NT SERVICE SID resolver, install+data NTFS ACL hardener, safe DPAPI HA key sealer & legacy v1.3.0 Registry migrator
 │   │   ├── Services/CertificateInspector.cs        # LocalMachine\My TLS cert auditor (EKU+SAN), lab ECDSA P-256 + Root trust & CNG/CSP private-key ACL grant
 │   │   ├── Services/EnvironmentAndPreflightServices.cs # AD/DC Tier-0 detector, strict LDAPS 636 pre-flight tester, safe ArgumentList process runner
 │   │   ├── Steps/SetupSteps.cs                     # 10 SRP steps (gMSA, copy+install/data ACL+DPAPI HA key, thumbprint config+key ACL, sc.exe service+sidtype, Domain firewall, SYSVOL ADMX, unlinked GPO, AD groups, MSI staging, HTTPS health)
@@ -80,7 +80,7 @@ DomainGate/
 │   ├── DomainGate.Core.Tests/SecurityCryptoTests.cs # RFC 6238, Argon2id, AES-GCM, ECDSA, HMAC, LDAP escape, log sanitizer tests
 │   ├── DomainGate.Server.Tests/EndToEndAuthApiTests.cs # Full WebApplicationFactory API, CSRF, anti-replay & Push tests
 │   ├── DomainGate.Server.Tests/KestrelTlsThumbprintTests.cs # Live Kestrel TLS 1.2/1.3 exact thumbprint & strict AllowInvalid=false tests
-│   ├── DomainGate.Setup.Tests/SetupEngineTests.cs  # Real NTFS ACL, DPAPI<->MasterKeyProvider roundtrip, EKU/SAN, SYSVOL, Dry-Run, firewall & sc.exe tests
+│   ├── DomainGate.Setup.Tests/SetupEngineTests.cs  # Real NTFS ACL, DPAPI<->MasterKeyProvider roundtrip, safe v1.3.0 key migration/conflict, EKU/SAN, SYSVOL, Dry-Run, firewall & sc.exe tests
 │   └── DomainGate.CpTestHarness/main.cpp           # User-mode C++ COM test harness for DomainGateCP.dll
 └── deploy/
     ├── gpo/DomainGate.admx & en-US/DomainGate.adml # Active Directory Group Policy Administrative Templates

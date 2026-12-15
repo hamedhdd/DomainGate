@@ -30,6 +30,12 @@ public interface IProcessRunner
     Task<ProcessRunResult> RunAsync(string fileName, IReadOnlyList<string> arguments, CancellationToken ct = default);
 }
 
+public interface IServiceRegistryKeyStore
+{
+    string? TryReadLegacyMasterKey(string serviceName);
+    bool RemoveLegacyMasterKey(string serviceName);
+}
+
 public interface ISetupStep
 {
     string StepId { get; }

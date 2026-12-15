@@ -240,6 +240,7 @@ public partial class MainWindow : Window
             DatabaseProvider = (DbProviderCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Sqlite",
             DatabaseConnectionString = DbConnStrBox.Text.Trim(),
             HaMasterKeyBase64 = haKey,
+            ForceOverwriteMasterKey = ForceOverwriteMasterKeyCheck.IsChecked == true,
             AdMode = (AdModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Ldaps",
             DomainControllerFqdn = DcFqdnBox.Text.Trim(),
             LdapsPort = int.TryParse(LdapsPortBox.Text.Trim(), out int lp) ? lp : 636,

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.2 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.3 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -265,6 +265,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.3'),
         (Join-Path $repoRoot 'out\publish\server-1.3.2'),
         (Join-Path $repoRoot 'out\publish\server-1.3.1'),
         (Join-Path $repoRoot 'out\publish\server-1.3.0'),
@@ -367,8 +368,6 @@ if (-not $TlsCertThumbprint) {
     throw "No valid TLS certificate matching '$ListenFqdn' with Server Auth EKU was found in LocalMachine\My. Enroll an AD CS Web Server cert, pass -TlsCertThumbprint, or pass -CreateLabCert for lab testing."
 }
 
-# Step 3: Harden Install Root & data\ ACLs, Copy Binaries, Seal HA Key & Write Thumbprint-Pinned Config
-Write-Section 'Step 3/5 — Install Server Binaries, NTFS ACL Hardening & Thumbprint-Pinned Config'
 $configObj = @{
     Logging = @{ LogLevel = @{ Default = 'Information'; 'Microsoft.AspNetCore' = 'Warning'; 'Microsoft.EntityFrameworkCore' = 'Warning' } }
     AllowedHosts = '*'
@@ -436,141 +435,246 @@ function Remove-LegacyServiceRegistryMasterKey {
     }
 }
 
+function Test-MasterKeyPreflightReadOnly([string]$DataDir, [string]$SuppliedHaKeyB64, [bool]$ForceOverwrite) {
+    $suppliedBytes = $null
+    $fileBytes     = $null
+    $legacyBytes   = $null
+    try {
+        if ($SuppliedHaKeyB64) {
+            try { $suppliedBytes = [Convert]::FromBase64String($SuppliedHaKeyB64.Trim()) } catch { throw 'HaMasterKeyBase64 must be valid Base64.' }
+            if ($suppliedBytes.Length -ne 32) { throw 'HaMasterKeyBase64 must decode to exactly 32 bytes.' }
+        }
+
+        $legacyRegB64 = Get-LegacyServiceRegistryMasterKey
+        if ($legacyRegB64) {
+            try { $legacyBytes = [Convert]::FromBase64String($legacyRegB64) } catch { $legacyBytes = $null }
+            if ((-not $legacyBytes -or $legacyBytes.Length -ne 32) -and (-not $ForceOverwrite)) {
+                throw 'Found malformed legacy DOMAINGATE_MASTER_KEY_B64 in service Registry; refusing to proceed without -ForceOverwriteMasterKey.'
+            }
+            if ($legacyBytes -and $legacyBytes.Length -ne 32) { $legacyBytes = $null }
+        }
+
+        $keyFile = Join-Path $DataDir 'master.key.dpapi'
+        $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
+        if (Test-Path $keyFile) {
+            try {
+                $fileBytes = [System.Security.Cryptography.ProtectedData]::Unprotect([System.IO.File]::ReadAllBytes($keyFile), $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+            } catch {
+                if (-not $ForceOverwrite -and ($suppliedBytes -or $legacyBytes)) {
+                    throw "Existing '$keyFile' could not be decrypted via DPAPI ($($_.Exception.Message)). Refusing to proceed without -ForceOverwriteMasterKey."
+                }
+            }
+        }
+
+        if ($fileBytes -and $suppliedBytes -and (-not (Test-FixedTimeBytesEqual $fileBytes $suppliedBytes)) -and (-not $ForceOverwrite)) {
+            throw "Refusing to overwrite '$keyFile': it already contains a DIFFERENT master key. Overwriting it would make all existing TOTP seeds and machine HMAC keys unreadable. Omit -HaMasterKeyBase64 to keep the existing key, provide the matching key, or pass -ForceOverwriteMasterKey."
+        }
+        if ((-not $fileBytes) -and $legacyBytes -and $suppliedBytes -and (-not (Test-FixedTimeBytesEqual $legacyBytes $suppliedBytes)) -and (-not $ForceOverwrite)) {
+            throw "Refusing to write a new HA master key: this node has an active legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 in the service Registry with a DIFFERENT key. Omit -HaMasterKeyBase64 to migrate it safely into data\master.key.dpapi, provide the matching key, or pass -ForceOverwriteMasterKey."
+        }
+        if ($fileBytes -and $legacyBytes -and (-not (Test-FixedTimeBytesEqual $fileBytes $legacyBytes)) -and (-not $ForceOverwrite)) {
+            throw "Key mismatch: '$keyFile' and legacy service Registry DOMAINGATE_MASTER_KEY_B64 contain DIFFERENT master keys. Aborted BEFORE stopping the service to prevent domain-wide MFA lockout."
+        }
+    } finally {
+        if ($suppliedBytes) { [Array]::Clear($suppliedBytes, 0, $suppliedBytes.Length) }
+        if ($fileBytes)     { [Array]::Clear($fileBytes, 0, $fileBytes.Length) }
+        if ($legacyBytes)   { [Array]::Clear($legacyBytes, 0, $legacyBytes.Length) }
+    }
+}
+
+function Stop-DomainGateServiceAndWait([int]$TimeoutSeconds = 15) {
+    $svc = Get-Service -Name DomainGateAuthServer -ErrorAction SilentlyContinue
+    if (-not $svc) { return $false }
+    if ($svc.Status -eq 'Stopped') { return $false }
+
+    Write-Host "Stopping running service 'DomainGateAuthServer' before binary upgrade..."
+    & sc.exe stop DomainGateAuthServer | Out-Null
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 300
+        $svc.Refresh()
+        if ($svc.Status -eq 'Stopped') {
+            Start-Sleep -Milliseconds 350
+            return $true
+        }
+    }
+    throw "Timed out waiting $TimeoutSeconds seconds for running service 'DomainGateAuthServer' to stop; aborted before modifying any files."
+}
+
+function Copy-NonDataItems([string]$SourceDir, [string]$DestDir) {
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    Get-ChildItem -Path $SourceDir -Force | Where-Object {
+        $_.Name -ine 'data' -and $_.Name -ine 'appsettings.Production.json' -and $_.Name -ine '.backup-appsettings.Production.json'
+    } | ForEach-Object {
+        Copy-Item -Path $_.FullName -Destination $DestDir -Recurse -Force
+    }
+}
+
+# Step 3 & 4: Read-only Preflight -> Stop Service -> Backup -> Copy/ACL/Config -> Migrate Key & Start (with Automatic Rollback)
+Write-Section 'Step 3/5 — Read-Only Preflight, Service Stop, Binary Upgrade & Thumbprint Config'
+$ruleName = "DomainGate Auth Server (HTTPS $Port)"
+$dataDir  = Join-Path $InstallDir 'data'
+
+# Always run ALL read-only key conflict checks BEFORE stopping any running service!
+Test-MasterKeyPreflightReadOnly -DataDir $dataDir -SuppliedHaKeyB64 $HaMasterKeyBase64 -ForceOverwrite ([bool]$ForceOverwriteMasterKey)
+
 if ($DryRun) {
-    Write-Host "[Dry-Run] Would harden '$InstallDir' NTFS ACL (SYSTEM/Admins Full, '$ServiceAccount' ReadAndExecute; stripping inherited Users/Authenticated Users)."
-    Write-Host "[Dry-Run] Would copy server binaries from '$ServerSourceDir' -> '$InstallDir'."
-    Write-Host "[Dry-Run] Would harden '$InstallDir\data' NTFS ACL (SYSTEM/Admins Full, '$ServiceAccount' Modify)."
-    if ($HaMasterKeyBase64) { Write-Host "[Dry-Run] Would seal/verify 32-byte HA master key with DPAPI into '$InstallDir\data\master.key.dpapi' (refusing on mismatch unless -ForceOverwriteMasterKey)." }
-    Write-Host "[Dry-Run] Would grant TLS private-key Read ACL on '$TlsCertThumbprint' to '$ServiceAccount'."
-    Write-Host "[Dry-Run] Would write thumbprint-pinned '$InstallDir\appsettings.Production.json' for https://$ListenFqdn`:$Port (Cert=$TlsCertThumbprint, AD=$AdMode, DB=$DatabaseProvider)."
+    Write-Host "[Dry-Run] Read-only preflight and master key conflict checks passed."
+    Write-Host "[Dry-Run] Would stop running 'DomainGateAuthServer' service (if running) and wait for exit before copying binaries."
+    Write-Host "[Dry-Run] Would snapshot existing binaries for rollback, harden '$InstallDir' (ReadAndExecute for '$ServiceAccount'), copy server binaries from '$ServerSourceDir', and harden '$dataDir' (Modify)."
+    if ($HaMasterKeyBase64) { Write-Host "[Dry-Run] Would seal/verify 32-byte HA master key with DPAPI into '$dataDir\master.key.dpapi'." }
+    Write-Host "[Dry-Run] Would grant TLS private-key Read ACL on '$TlsCertThumbprint' to '$ServiceAccount' and write thumbprint-pinned '$InstallDir\appsettings.Production.json'."
+    Write-Host "[Dry-Run] Would configure/start Windows Service 'DomainGateAuthServer' under '$ServiceAccount' (unrestricted SID + safe legacy key migration + auto-recovery)."
+    if (-not $SkipFirewall) { Write-Host "[Dry-Run] Would add Windows Firewall inbound TCP $Port rule scoped to profile=domain." }
 } else {
     if (-not $isElevated) { throw 'Live installation requires Administrator privileges. Re-run elevated or pass -DryRun.' }
     if (-not $ServerSourceDir -or -not (Test-Path $ServerSourceDir)) { throw "Server source binaries not found at '$ServerSourceDir'." }
 
-    # Harden install root BEFORE copying files so inherited C:\ Authenticated Users / Users ACEs are stripped immediately
-    Set-ProtectedDirectoryAcl -Path $InstallDir -Account $ServiceAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
-    Copy-Item -Path (Join-Path $ServerSourceDir '*') -Destination $InstallDir -Recurse -Force -Exclude 'appsettings.Production.json','data'
+    # 1. Stop running service FIRST so Windows releases .exe/.dll handles before copying binaries
+    $wasRunning = Stop-DomainGateServiceAndWait -TimeoutSeconds 15
+    $backupDir  = Join-Path ([System.IO.Path]::GetTempPath()) ("DomainGateUpgradeBackup_" + [Guid]::NewGuid().ToString('N').Substring(0, 10))
+    $binariesModified = $false
+    $configModified   = $false
+    $serviceRestarted = $false
 
-    $dataDir = Join-Path $InstallDir 'data'
-    Set-ProtectedDirectoryAcl -Path $dataDir -Account $ServiceAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::Modify)
+    try {
+        # 2. Snapshot existing binaries and config for atomic rollback on failure
+        if (Test-Path $InstallDir) {
+            Copy-NonDataItems -SourceDir $InstallDir -DestDir $backupDir
+            $existingCfg = Join-Path $InstallDir 'appsettings.Production.json'
+            if (Test-Path $existingCfg) {
+                New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+                Copy-Item -Path $existingCfg -Destination (Join-Path $backupDir '.backup-appsettings.Production.json') -Force
+            }
+        }
 
-    if ($HaMasterKeyBase64) {
-        $rawKey = [Convert]::FromBase64String($HaMasterKeyBase64.Trim())
-        $existingKey = $null
-        $legacyKeyBytes = $null
-        try {
-            if ($rawKey.Length -ne 32) { throw 'HaMasterKeyBase64 must decode to exactly 32 bytes.' }
-            $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
-            $keyFile = Join-Path $dataDir 'master.key.dpapi'
+        # 3. Harden install root BEFORE copying files so inherited C:\ Authenticated Users / Users ACEs are stripped immediately
+        Set-ProtectedDirectoryAcl -Path $InstallDir -Account $ServiceAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
+        $binariesModified = $true
+        Copy-NonDataItems -SourceDir $ServerSourceDir -DestDir $InstallDir
 
-            if (Test-Path $keyFile) {
-                $existingKey = [System.Security.Cryptography.ProtectedData]::Unprotect([System.IO.File]::ReadAllBytes($keyFile), $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
-                if (Test-FixedTimeBytesEqual $existingKey $rawKey) {
-                    Write-Host "Existing '$keyFile' already holds the matching HA cluster master key; preserved unchanged." -ForegroundColor Green
-                } elseif (-not $ForceOverwriteMasterKey) {
-                    throw "Refusing to overwrite '$keyFile': it already contains a DIFFERENT master key. Overwriting it would make all existing TOTP seeds and machine HMAC keys unreadable. Omit -HaMasterKeyBase64 to keep the existing key, provide the matching key, or pass -ForceOverwriteMasterKey if intentionally resetting this node."
+        Set-ProtectedDirectoryAcl -Path $dataDir -Account $ServiceAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::Modify)
+
+        if ($HaMasterKeyBase64) {
+            $rawKey = [Convert]::FromBase64String($HaMasterKeyBase64.Trim())
+            $existingKey = $null
+            try {
+                $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
+                $keyFile = Join-Path $dataDir 'master.key.dpapi'
+                if (Test-Path $keyFile) {
+                    $existingKey = [System.Security.Cryptography.ProtectedData]::Unprotect([System.IO.File]::ReadAllBytes($keyFile), $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+                    if (Test-FixedTimeBytesEqual $existingKey $rawKey) {
+                        Write-Host "Existing '$keyFile' already holds the matching HA cluster master key; preserved unchanged." -ForegroundColor Green
+                    } elseif ($ForceOverwriteMasterKey) {
+                        Write-DpapiMasterKeyVerified -KeyFilePath $keyFile -RawKey $rawKey
+                        Write-Warning "Force-overwrote '$keyFile' (-ForceOverwriteMasterKey). Existing encrypted TOTP seeds and machine HMAC keys must be re-enrolled."
+                    } else {
+                        throw "Key mismatch on '$keyFile'."
+                    }
                 } else {
                     Write-DpapiMasterKeyVerified -KeyFilePath $keyFile -RawKey $rawKey
-                    Write-Warning "Force-overwrote '$keyFile' (-ForceOverwriteMasterKey). Existing encrypted TOTP seeds and machine HMAC keys must be re-enrolled."
+                    Write-Host "Sealed HA cluster master key with Windows DPAPI into '$keyFile'." -ForegroundColor Green
                 }
-            } else {
-                $legacyRegB64 = Get-LegacyServiceRegistryMasterKey
-                if ($legacyRegB64) {
-                    $legacyKeyBytes = [Convert]::FromBase64String($legacyRegB64)
-                    if (($legacyKeyBytes.Length -eq 32) -and (-not (Test-FixedTimeBytesEqual $legacyKeyBytes $rawKey)) -and (-not $ForceOverwriteMasterKey)) {
-                        throw "Refusing to write a new HA master key: this node has an active legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 in the service Registry with a DIFFERENT key. Omit -HaMasterKeyBase64 to migrate the v1.3.0 key safely into data\master.key.dpapi, provide the matching key, or pass -ForceOverwriteMasterKey."
-                    }
-                }
-                Write-DpapiMasterKeyVerified -KeyFilePath $keyFile -RawKey $rawKey
-                Write-Host "Sealed HA cluster master key with Windows DPAPI into '$keyFile'." -ForegroundColor Green
+            } finally {
+                [Array]::Clear($rawKey, 0, $rawKey.Length)
+                if ($existingKey) { [Array]::Clear($existingKey, 0, $existingKey.Length) }
             }
-        } finally {
-            [Array]::Clear($rawKey, 0, $rawKey.Length)
-            if ($existingKey) { [Array]::Clear($existingKey, 0, $existingKey.Length) }
-            if ($legacyKeyBytes) { [Array]::Clear($legacyKeyBytes, 0, $legacyKeyBytes.Length) }
         }
-    }
 
-    Grant-CertPrivateKeyReadAcl -Thumbprint $TlsCertThumbprint -Account $ServiceAccount
-    $configObj | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $InstallDir 'appsettings.Production.json') -Encoding UTF8
-    Write-Host "Server binaries installed, install root + data ACLs hardened, and thumbprint-pinned appsettings.Production.json written." -ForegroundColor Green
-}
+        Grant-CertPrivateKeyReadAcl -Thumbprint $TlsCertThumbprint -Account $ServiceAccount
+        $configModified = $true
+        $configObj | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $InstallDir 'appsettings.Production.json') -Encoding UTF8
+        Write-Host "Server binaries installed, install root + data ACLs hardened, and thumbprint-pinned appsettings.Production.json written." -ForegroundColor Green
 
-# Step 4: Windows Service & Domain-Profile Firewall
-Write-Section 'Step 4/5 — Windows Service & Domain-Profile Firewall'
-$ruleName = "DomainGate Auth Server (HTTPS $Port)"
-if ($DryRun) {
-    Write-Host "[Dry-Run] Would install/update Windows Service 'DomainGateAuthServer' -> '$InstallDir\DomainGate.Server.exe' under '$ServiceAccount' (unrestricted SID + auto-recovery)."
-    if (-not $SkipFirewall) { Write-Host "[Dry-Run] Would add Windows Firewall inbound TCP $Port rule scoped to profile=domain." }
-} else {
-    $exePath = Join-Path $InstallDir 'DomainGate.Server.exe'
-    $acctArgs = if ($ServiceAccount -ieq 'LocalSystem' -or $ServiceAccount -ieq 'NT AUTHORITY\SYSTEM') {
-        @('obj=', 'LocalSystem')
-    } elseif ($ServiceAccount.StartsWith('NT SERVICE\', [StringComparison]::OrdinalIgnoreCase) -or $ServiceAccount.EndsWith('$') -or $ServiceAccount -match 'NetworkService|LocalService') {
-        @('obj=', $ServiceAccount, 'password=', '')
-    } else {
-        Write-Warning "Service account '$ServiceAccount' is not a gMSA or virtual account; set its password manually in services.msc."
-        @('obj=', $ServiceAccount)
-    }
+        # 4. Configure Windows Service, migrate legacy v1.3.0 key, and start service
+        Write-Section 'Step 4/5 — Windows Service, Key Migration & Domain-Profile Firewall'
+        $exePath = Join-Path $InstallDir 'DomainGate.Server.exe'
+        $acctArgs = if ($ServiceAccount -ieq 'LocalSystem' -or $ServiceAccount -ieq 'NT AUTHORITY\SYSTEM') {
+            @('obj=', 'LocalSystem')
+        } elseif ($ServiceAccount.StartsWith('NT SERVICE\', [StringComparison]::OrdinalIgnoreCase) -or $ServiceAccount.EndsWith('$') -or $ServiceAccount -match 'NetworkService|LocalService') {
+            @('obj=', $ServiceAccount, 'password=', '')
+        } else {
+            Write-Warning "Service account '$ServiceAccount' is not a gMSA or virtual account; set its password manually in services.msc."
+            @('obj=', $ServiceAccount)
+        }
 
-    if (Get-Service -Name DomainGateAuthServer -ErrorAction SilentlyContinue) {
-        & sc.exe stop DomainGateAuthServer | Out-Null
-        Start-Sleep -Seconds 2
-        $scArgs = @('config', 'DomainGateAuthServer', 'binPath=', $exePath, 'start=', 'auto', 'DisplayName=', 'DomainGate MFA Authentication Server') + $acctArgs
-        & sc.exe @scArgs | Out-Null
-    } else {
-        $scArgs = @('create', 'DomainGateAuthServer', 'binPath=', $exePath, 'start=', 'auto', 'DisplayName=', 'DomainGate MFA Authentication Server') + $acctArgs
-        & sc.exe @scArgs | Out-Null
-    }
-    & sc.exe sidtype DomainGateAuthServer unrestricted | Out-Null
-    & sc.exe failure DomainGateAuthServer reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
+        if (Get-Service -Name DomainGateAuthServer -ErrorAction SilentlyContinue) {
+            $scArgs = @('config', 'DomainGateAuthServer', 'binPath=', $exePath, 'start=', 'auto', 'DisplayName=', 'DomainGate MFA Authentication Server') + $acctArgs
+            & sc.exe @scArgs | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE." }
+        } else {
+            $scArgs = @('create', 'DomainGateAuthServer', 'binPath=', $exePath, 'start=', 'auto', 'DisplayName=', 'DomainGate MFA Authentication Server') + $acctArgs
+            & sc.exe @scArgs | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE." }
+        }
+        & sc.exe sidtype DomainGateAuthServer unrestricted | Out-Null
+        & sc.exe failure DomainGateAuthServer reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
 
-    # Safe legacy v1.3.0 migration: migrate DOMAINGATE_MASTER_KEY_B64 -> data\master.key.dpapi (or verify exact match) BEFORE removing Registry entry!
-    $legacyRegB64 = Get-LegacyServiceRegistryMasterKey
-    if ($legacyRegB64) {
-        $legacyBytes = $null
-        $fileBytes   = $null
-        try {
-            $legacyBytes = [Convert]::FromBase64String($legacyRegB64)
-            if ($legacyBytes.Length -ne 32) {
-                if (-not $ForceOverwriteMasterKey) {
-                    throw 'Found malformed legacy DOMAINGATE_MASTER_KEY_B64 in service Registry; refusing to delete without -ForceOverwriteMasterKey.'
-                }
-                Remove-LegacyServiceRegistryMasterKey
-                Write-Warning 'Removed malformed legacy DOMAINGATE_MASTER_KEY_B64 (-ForceOverwriteMasterKey).'
-            } else {
-                $keyFile = Join-Path $InstallDir 'data\master.key.dpapi'
-                $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
-                if (-not (Test-Path $keyFile)) {
-                    Write-DpapiMasterKeyVerified -KeyFilePath $keyFile -RawKey $legacyBytes
+        # Safe legacy v1.3.0 migration (already preflight-checked before service stop)
+        $legacyRegB64 = Get-LegacyServiceRegistryMasterKey
+        if ($legacyRegB64) {
+            $legacyBytes = $null
+            $fileBytes   = $null
+            try {
+                $legacyBytes = [Convert]::FromBase64String($legacyRegB64)
+                if ($legacyBytes.Length -ne 32) {
+                    if (-not $ForceOverwriteMasterKey) { throw 'Malformed legacy DOMAINGATE_MASTER_KEY_B64 in service Registry.' }
                     Remove-LegacyServiceRegistryMasterKey
-                    Write-Warning "Migrated legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 into DPAPI-sealed '$keyFile', verified roundtrip, and scrubbed plaintext Registry entry."
                 } else {
-                    $fileBytes = [System.Security.Cryptography.ProtectedData]::Unprotect([System.IO.File]::ReadAllBytes($keyFile), $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
-                    if (Test-FixedTimeBytesEqual $fileBytes $legacyBytes) {
+                    $keyFile = Join-Path $dataDir 'master.key.dpapi'
+                    $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
+                    if (-not (Test-Path $keyFile)) {
+                        Write-DpapiMasterKeyVerified -KeyFilePath $keyFile -RawKey $legacyBytes
                         Remove-LegacyServiceRegistryMasterKey
-                        Write-Warning "Verified '$keyFile' matches legacy Registry DOMAINGATE_MASTER_KEY_B64 and scrubbed plaintext Registry entry."
-                    } elseif ($ForceOverwriteMasterKey) {
-                        Remove-LegacyServiceRegistryMasterKey
-                        Write-Warning "Removed legacy Registry DOMAINGATE_MASTER_KEY_B64 after explicit -ForceOverwriteMasterKey replacement."
+                        Write-Warning "Migrated legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 into DPAPI-sealed '$keyFile', verified roundtrip, and scrubbed plaintext Registry entry."
                     } else {
-                        throw "Key mismatch: '$keyFile' and legacy Registry DOMAINGATE_MASTER_KEY_B64 hold DIFFERENT master keys. Preserved both and aborted before starting service to prevent MFA lockout."
+                        $fileBytes = [System.Security.Cryptography.ProtectedData]::Unprotect([System.IO.File]::ReadAllBytes($keyFile), $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+                        if (Test-FixedTimeBytesEqual $fileBytes $legacyBytes) {
+                            Remove-LegacyServiceRegistryMasterKey
+                            Write-Warning "Verified '$keyFile' matches legacy Registry DOMAINGATE_MASTER_KEY_B64 and scrubbed plaintext Registry entry."
+                        } elseif ($ForceOverwriteMasterKey) {
+                            Remove-LegacyServiceRegistryMasterKey
+                            Write-Warning 'Removed legacy Registry DOMAINGATE_MASTER_KEY_B64 after explicit -ForceOverwriteMasterKey replacement.'
+                        } else {
+                            throw "Key mismatch between '$keyFile' and legacy Registry DOMAINGATE_MASTER_KEY_B64."
+                        }
                     }
                 }
+            } finally {
+                if ($legacyBytes) { [Array]::Clear($legacyBytes, 0, $legacyBytes.Length) }
+                if ($fileBytes)   { [Array]::Clear($fileBytes, 0, $fileBytes.Length) }
             }
-        } finally {
-            if ($legacyBytes) { [Array]::Clear($legacyBytes, 0, $legacyBytes.Length) }
-            if ($fileBytes)   { [Array]::Clear($fileBytes, 0, $fileBytes.Length) }
         }
-    }
 
-    & sc.exe start DomainGateAuthServer | Out-Null
+        & sc.exe start DomainGateAuthServer | Out-Null
+        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1056) { throw "sc.exe start failed with exit code $LASTEXITCODE." }
+        $serviceRestarted = $true
 
-    if (-not $SkipFirewall) {
-        & netsh.exe advfirewall firewall delete rule "name=$ruleName" | Out-Null
-        & netsh.exe advfirewall firewall add rule "name=$ruleName" dir=in action=allow protocol=TCP "localport=$Port" profile=domain | Out-Null
+        if (-not $SkipFirewall) {
+            & netsh.exe advfirewall firewall delete rule "name=$ruleName" | Out-Null
+            & netsh.exe advfirewall firewall add rule "name=$ruleName" dir=in action=allow protocol=TCP "localport=$Port" profile=domain | Out-Null
+        }
+        Write-Host "DomainGateAuthServer service running under '$ServiceAccount' and Domain firewall configured." -ForegroundColor Green
+    } catch {
+        # Rollback: restore previous binaries/config (preventing mixed assemblies) and restart the previous service!
+        Write-Warning "Upgrade failed after stopping service: $($_.Exception.Message). Rolling back to previous state..."
+        if ($binariesModified -and (Test-Path $backupDir)) {
+            Get-ChildItem -Path $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object {
+                $_.Name -ine 'data' -and $_.Name -ine 'appsettings.Production.json'
+            } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            Copy-NonDataItems -SourceDir $backupDir -DestDir $InstallDir
+        }
+        if ($configModified -and (Test-Path (Join-Path $backupDir '.backup-appsettings.Production.json'))) {
+            Copy-Item -Path (Join-Path $backupDir '.backup-appsettings.Production.json') -Destination (Join-Path $InstallDir 'appsettings.Production.json') -Force
+        }
+        if ($wasRunning -and (-not $serviceRestarted)) {
+            Write-Warning "Restarting previous 'DomainGateAuthServer' service to prevent MFA outage..."
+            & sc.exe start DomainGateAuthServer | Out-Null
+        }
+        throw
+    } finally {
+        if (Test-Path $backupDir) { Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    Write-Host "DomainGateAuthServer service running under '$ServiceAccount' and Domain firewall configured." -ForegroundColor Green
 }
 
 # Step 5: SYSVOL ADMX, Unlinked GPO, AD Security Groups & MSI Staging

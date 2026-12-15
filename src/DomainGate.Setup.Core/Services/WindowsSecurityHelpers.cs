@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 
+using System.ServiceProcess;
 using DomainGate.Setup.Core.Interfaces;
 using Microsoft.Win32;
 
@@ -194,6 +195,68 @@ public sealed class WindowsServiceRegistryKeyStore : IServiceRegistryKeyStore
     }
 }
 
+/// <summary>
+/// Inspects and stops Windows Services via ServiceController, waiting until the process fully stops
+/// and releases executable/DLL file handles before upgrade binaries are copied.
+/// </summary>
+public sealed class WindowsServiceLifecycle(IProcessRunner runner) : IWindowsServiceLifecycle
+{
+    public bool ServiceExists(string serviceName) =>
+        ServiceController.GetServices().Any(s => s.ServiceName.Equals(serviceName, StringComparison.OrdinalIgnoreCase));
+
+    public bool IsServiceRunning(string serviceName)
+    {
+        try
+        {
+            using var sc = new ServiceController(serviceName);
+            return sc.Status is ServiceControllerStatus.Running
+                or ServiceControllerStatus.StartPending
+                or ServiceControllerStatus.ContinuePending
+                or ServiceControllerStatus.Paused
+                or ServiceControllerStatus.PausePending;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> StopAndWaitAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default)
+    {
+        if (!ServiceExists(serviceName))
+            return true;
+
+        if (!IsServiceRunning(serviceName))
+            return true;
+
+        await runner.RunAsync("sc.exe", ["stop", serviceName], ct);
+
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var sc = new ServiceController(serviceName);
+                sc.Refresh();
+                if (sc.Status == ServiceControllerStatus.Stopped)
+                {
+                    // Brief grace window for kernel image section handles on .exe/.dll to release
+                    await Task.Delay(350, ct);
+                    return true;
+                }
+            }
+            catch
+            {
+                return true;
+            }
+            await Task.Delay(250, ct);
+        }
+
+        return false;
+    }
+}
+
 public enum MasterKeyActionStatus
 {
     None,
@@ -253,6 +316,93 @@ public static class DpapiMasterKeySealer
         if (!File.Exists(keyFile)) return null;
         byte[] stored = File.ReadAllBytes(keyFile);
         return ProtectedData.Unprotect(stored, DpapiEntropy, DataProtectionScope.LocalMachine);
+    }
+
+    /// <summary>
+    /// Runs ALL read-only master key checks (supplied HA key vs existing master.key.dpapi vs legacy v1.3.0 Registry key)
+    /// BEFORE stopping a running DomainGateAuthServer service so any conflict aborts with zero downtime.
+    /// </summary>
+    public static MasterKeyOperationResult ValidateReadOnly(
+        string dataDirectory,
+        string serviceName,
+        string? suppliedHaMasterKeyBase64,
+        IServiceRegistryKeyStore registryKeyStore,
+        bool forceOverwrite = false)
+    {
+        byte[]? suppliedKey = null;
+        byte[]? fileKey = null;
+        byte[]? legacyKey = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(suppliedHaMasterKeyBase64))
+            {
+                if (!TryDecodeMasterKey(suppliedHaMasterKeyBase64, out suppliedKey))
+                {
+                    return new MasterKeyOperationResult(false, MasterKeyActionStatus.InvalidKey,
+                        "HA cluster master key must be valid Base64 decoding to exactly 32 bytes (256-bit).");
+                }
+            }
+
+            string? legacyB64 = registryKeyStore.TryReadLegacyMasterKey(serviceName);
+            if (!string.IsNullOrWhiteSpace(legacyB64))
+            {
+                if (!TryDecodeMasterKey(legacyB64, out legacyKey))
+                {
+                    if (!forceOverwrite)
+                    {
+                        return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                            "Found a malformed legacy DOMAINGATE_MASTER_KEY_B64 entry in the service Registry; refusing to proceed without ForceOverwriteMasterKey.");
+                    }
+                }
+            }
+
+            string keyFile = GetKeyFilePath(dataDirectory);
+            if (File.Exists(keyFile))
+            {
+                try
+                {
+                    fileKey = TryUnprotectExistingKey(dataDirectory);
+                }
+                catch (CryptographicException ex)
+                {
+                    if (!forceOverwrite && (suppliedKey is not null || legacyKey is not null))
+                    {
+                        return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                            $"Existing '{keyFile}' could not be decrypted via DPAPI ({ex.Message}). Refusing to overwrite or remove legacy Registry key without ForceOverwriteMasterKey.",
+                            keyFile);
+                    }
+                }
+            }
+
+            if (fileKey is not null && suppliedKey is not null && !CryptographicOperations.FixedTimeEquals(fileKey, suppliedKey) && !forceOverwrite)
+            {
+                return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                    $"Refusing to overwrite '{keyFile}': it already contains a DIFFERENT master key. Overwriting it would make all existing TOTP seeds and machine HMAC keys unreadable. Leave the HA key blank to keep the existing key, provide the matching key, or explicitly enable ForceOverwriteMasterKey.",
+                    keyFile);
+            }
+
+            if (fileKey is null && legacyKey is not null && suppliedKey is not null && !CryptographicOperations.FixedTimeEquals(legacyKey, suppliedKey) && !forceOverwrite)
+            {
+                return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                    "Refusing to write a new HA master key: this node has an active legacy v1.3.0 DOMAINGATE_MASTER_KEY_B64 in the service Registry with a DIFFERENT key. Leave the HA key blank to migrate it safely into data\\master.key.dpapi, provide the matching key, or explicitly enable ForceOverwriteMasterKey.",
+                    keyFile);
+            }
+
+            if (fileKey is not null && legacyKey is not null && !CryptographicOperations.FixedTimeEquals(fileKey, legacyKey) && !forceOverwrite)
+            {
+                return new MasterKeyOperationResult(false, MasterKeyActionStatus.Conflict,
+                    $"Key mismatch: '{keyFile}' and legacy service Registry DOMAINGATE_MASTER_KEY_B64 contain DIFFERENT master keys. Aborted before stopping the service to prevent domain-wide MFA lockout.",
+                    keyFile);
+            }
+
+            return new MasterKeyOperationResult(true, MasterKeyActionStatus.None, "Read-only master key preflight passed.", keyFile);
+        }
+        finally
+        {
+            if (suppliedKey is not null) CryptographicOperations.ZeroMemory(suppliedKey);
+            if (fileKey is not null) CryptographicOperations.ZeroMemory(fileKey);
+            if (legacyKey is not null) CryptographicOperations.ZeroMemory(legacyKey);
+        }
     }
 
     /// <summary>

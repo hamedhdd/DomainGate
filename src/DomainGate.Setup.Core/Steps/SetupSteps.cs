@@ -28,7 +28,142 @@ internal static class SetupInputValidation
 }
 
 /// <summary>
-/// Step 0 (Optional): Idempotently provisions and installs a dedicated least-privilege Active Directory gMSA
+/// Shared per-run transactional state tracking stopped service status, pre-upgrade binary/config backups,
+/// and safe restoration on failure so a failed upgrade never leaves mixed assemblies or a stopped MFA service.
+/// </summary>
+public sealed class UpgradeRollbackContext : IDisposable
+{
+    public bool ServiceWasStoppedForUpgrade { get; set; }
+    public bool ServiceRestartedByUpgrade { get; set; }
+    public bool BinariesModified { get; set; }
+    public bool ConfigModified { get; set; }
+    public string? BinaryBackupDirectory { get; set; }
+    public string? ConfigBackupPath { get; set; }
+    public bool DeferredNonElevatedAclHardening { get; set; }
+    public string? InstallDirectory { get; set; }
+    public string? ServiceAccount { get; set; }
+
+    public void SnapshotExistingBinaries(string installDir)
+    {
+        if (!Directory.Exists(installDir)) return;
+        bool hasAny = Directory.EnumerateFiles(installDir)
+            .Any(f => !Path.GetFileName(f).Equals("appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
+            || Directory.EnumerateDirectories(installDir)
+                .Any(d => !Path.GetFileName(d).Equals("data", StringComparison.OrdinalIgnoreCase));
+        if (!hasAny) return;
+
+        string backupRoot = Path.Combine(Path.GetTempPath(), "DomainGateUpgradeBackup_" + Guid.NewGuid().ToString("N")[..10]);
+        Directory.CreateDirectory(backupRoot);
+        CopyServerBinariesAndHardenAclStep.CopyDirectoryRecursive(installDir, backupRoot);
+        BinaryBackupDirectory = backupRoot;
+    }
+
+    public void SnapshotExistingConfig(string configPath)
+    {
+        if (!File.Exists(configPath)) return;
+        string backupRoot = BinaryBackupDirectory ?? Path.Combine(Path.GetTempPath(), "DomainGateUpgradeBackup_" + Guid.NewGuid().ToString("N")[..10]);
+        Directory.CreateDirectory(backupRoot);
+        BinaryBackupDirectory = backupRoot;
+        string backupCfg = Path.Combine(backupRoot, ".backup-appsettings.Production.json");
+        File.Copy(configPath, backupCfg, overwrite: true);
+        ConfigBackupPath = backupCfg;
+    }
+
+    public void RestoreBinariesAndConfig(string installDir)
+    {
+        if (BinariesModified && !string.IsNullOrWhiteSpace(BinaryBackupDirectory) && Directory.Exists(BinaryBackupDirectory))
+        {
+            // Remove newly added/partially overwritten files outside data\ and appsettings.Production.json so no mixed assemblies remain
+            if (Directory.Exists(installDir))
+            {
+                foreach (string file in Directory.GetFiles(installDir))
+                {
+                    string name = Path.GetFileName(file);
+                    if (name.Equals("appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    File.Delete(file);
+                }
+                foreach (string sub in Directory.GetDirectories(installDir))
+                {
+                    string name = Path.GetFileName(sub);
+                    if (name.Equals("data", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    Directory.Delete(sub, recursive: true);
+                }
+            }
+
+            // Restore exact pre-upgrade binaries snapshot
+            CopyServerBinariesAndHardenAclStep.CopyDirectoryRecursive(BinaryBackupDirectory, installDir, excludeBackupMarker: true);
+        }
+
+        if (ConfigModified && !string.IsNullOrWhiteSpace(ConfigBackupPath) && File.Exists(ConfigBackupPath))
+        {
+            File.Copy(ConfigBackupPath, Path.Combine(installDir, "appsettings.Production.json"), overwrite: true);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (!string.IsNullOrWhiteSpace(BinaryBackupDirectory) && Directory.Exists(BinaryBackupDirectory))
+        {
+            try { Directory.Delete(BinaryBackupDirectory, recursive: true); } catch { }
+        }
+    }
+}
+
+/// <summary>
+/// Step 0a: Strictly read-only preflight checks (source directory, host/port/TLS parameters, and ALL master key checks:
+/// supplied key vs data\master.key.dpapi vs legacy v1.3.0 Registry key) executed BEFORE stopping any running service.
+/// </summary>
+public sealed class PreflightUpgradeValidationStep(IServiceRegistryKeyStore? registryKeyStore = null) : ISetupStep
+{
+    private readonly IServiceRegistryKeyStore _registryKeyStore = registryKeyStore ?? new WindowsServiceRegistryKeyStore();
+
+    public string StepId => "preflight-upgrade";
+    public string StepName => "Run read-only preflight and master key conflict checks";
+    public bool ShouldRun(WizardInstallOptions options) => !string.IsNullOrWhiteSpace(options.InstallDirectory);
+
+    public Task<InstallStepResult> ExecuteAsync(WizardInstallOptions options, CancellationToken ct = default)
+    {
+        var warnings = new List<string>();
+        if (!SetupInputValidation.IsSafeHost(options.ListenFqdn))
+            return Task.FromResult(new InstallStepResult(StepId, StepName, false, false, "Invalid Listen FQDN.", warnings));
+        if (options.Port is < 1 or > 65535)
+            return Task.FromResult(new InstallStepResult(StepId, StepName, false, false, "Port must be between 1 and 65535.", warnings));
+
+        if (!options.DryRun)
+        {
+            if (string.IsNullOrWhiteSpace(options.ServerSourceDirectory) || !Directory.Exists(options.ServerSourceDirectory))
+            {
+                return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
+                    $"Server source directory not found: '{options.ServerSourceDirectory}'.", warnings));
+            }
+
+            string thumb = options.TlsCertThumbprint.Trim().Replace(" ", "").Replace(":", "");
+            if (string.IsNullOrWhiteSpace(thumb) && !options.CreateLabSelfSignedCert)
+            {
+                return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
+                    "A valid TLS certificate thumbprint (or lab cert generation) is required for HTTPS.", warnings));
+            }
+        }
+
+        string dataDir = Path.Combine(options.InstallDirectory, "data");
+        var keyCheck = DpapiMasterKeySealer.ValidateReadOnly(
+            dataDir, options.ServiceName, options.HaMasterKeyBase64, _registryKeyStore, options.ForceOverwriteMasterKey);
+        if (!keyCheck.Succeeded)
+        {
+            return Task.FromResult(new InstallStepResult(StepId, StepName, false, false, keyCheck.Message, warnings));
+        }
+
+        string msg = options.DryRun
+            ? "[Dry-Run] Read-only preflight and master key conflict checks passed."
+            : "Read-only preflight and master key conflict checks passed (existing service untouched).";
+        return Task.FromResult(new InstallStepResult(StepId, StepName, true, false, msg, warnings));
+    }
+}
+
+/// <summary>
+/// Step 0b (Optional): Idempotently provisions and installs a dedicated least-privilege Active Directory gMSA
 /// (e.g. CORP\gmsa-domaingate$) before NTFS ACLs and Windows Service registration run.
 /// </summary>
 public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
@@ -81,11 +216,61 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
 }
 
 /// <summary>
-/// Step 1: Hardens NTFS ACLs on both InstallDirectory (ReadAndExecute for service account; zero Users/Authenticated Users access)
-/// and data\ (Modify for service account), copies DomainGate.Server binaries, and seals any supplied HA cluster master key
+/// Step 0c: Stops an existing running DomainGateAuthServer Windows Service and waits until it fully exits
+/// (releasing .exe/.dll file handles) BEFORE any upgrade binaries are copied.
+/// </summary>
+public sealed class StopExistingServiceStep(
+    IWindowsServiceLifecycle serviceLifecycle,
+    UpgradeRollbackContext? rollbackContext = null) : ISetupStep
+{
+    public string StepId => "stop-service";
+    public string StepName => "Stop running DomainGate service before binary upgrade";
+    public bool ShouldRun(WizardInstallOptions options) => options.InstallWindowsService;
+
+    public async Task<InstallStepResult> ExecuteAsync(WizardInstallOptions options, CancellationToken ct = default)
+    {
+        if (options.DryRun)
+        {
+            bool running = serviceLifecycle.IsServiceRunning(options.ServiceName);
+            string msg = running
+                ? $"[Dry-Run] Would stop running service '{options.ServiceName}' and wait for process exit before copying binaries."
+                : $"[Dry-Run] Service '{options.ServiceName}' is not currently running.";
+            return new InstallStepResult(StepId, StepName, true, false, msg, []);
+        }
+
+        if (!serviceLifecycle.ServiceExists(options.ServiceName) || !serviceLifecycle.IsServiceRunning(options.ServiceName))
+        {
+            return new InstallStepResult(StepId, StepName, true, false,
+                $"Service '{options.ServiceName}' is not running; ready for binary installation.", []);
+        }
+
+        bool stopped = await serviceLifecycle.StopAndWaitAsync(options.ServiceName, TimeSpan.FromSeconds(15), ct);
+        if (!stopped)
+        {
+            return new InstallStepResult(StepId, StepName, false, false,
+                $"Timed out waiting for running service '{options.ServiceName}' to stop; aborted before modifying any files.", []);
+        }
+
+        if (rollbackContext is not null)
+        {
+            rollbackContext.ServiceWasStoppedForUpgrade = true;
+            rollbackContext.InstallDirectory = options.InstallDirectory;
+            rollbackContext.ServiceAccount = options.ServiceAccount;
+        }
+
+        return new InstallStepResult(StepId, StepName, true, false,
+            $"Stopped running service '{options.ServiceName}' cleanly before copying binaries.", []);
+    }
+}
+
+/// <summary>
+/// Step 1: Backs up existing binaries, hardens NTFS ACLs on both InstallDirectory (ReadAndExecute for service account; zero Users/Authenticated Users access)
+/// and data\ (Modify for service account), copies DomainGate.Server binaries, and seals/verifies any supplied HA cluster master key
 /// via Windows DPAPI into data\master.key.dpapi (never plaintext Registry Environment).
 /// </summary>
-public sealed class CopyServerBinariesAndHardenAclStep(IServiceRegistryKeyStore? registryKeyStore = null) : ISetupStep
+public sealed class CopyServerBinariesAndHardenAclStep(
+    IServiceRegistryKeyStore? registryKeyStore = null,
+    UpgradeRollbackContext? rollbackContext = null) : ISetupStep
 {
     private readonly IServiceRegistryKeyStore _registryKeyStore = registryKeyStore ?? new WindowsServiceRegistryKeyStore();
 
@@ -120,26 +305,33 @@ public sealed class CopyServerBinariesAndHardenAclStep(IServiceRegistryKeyStore?
                 $"Server source directory not found: '{options.ServerSourceDirectory}'.", warnings));
         }
 
-        // Pre-validate supplied HA master key against any existing master.key.dpapi or legacy v1.3.0 Registry key BEFORE touching files
-        string? legacyRegKey = _registryKeyStore.TryReadLegacyMasterKey(options.ServiceName);
-        if (!string.IsNullOrWhiteSpace(options.HaMasterKeyBase64))
+        // Re-validate read-only key constraints (defense-in-depth if step is invoked standalone outside SetupOrchestrator)
+        var preCheck = DpapiMasterKeySealer.ValidateReadOnly(
+            dataDir, options.ServiceName, options.HaMasterKeyBase64, _registryKeyStore, options.ForceOverwriteMasterKey);
+        if (!preCheck.Succeeded)
         {
-            if (!DpapiMasterKeySealer.TryDecodeMasterKey(options.HaMasterKeyBase64, out byte[] tmpDecode))
-            {
-                return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
-                    "HA cluster master key must be valid Base64 decoding to exactly 32 bytes (256-bit).", warnings));
-            }
-            CryptographicOperations.ZeroMemory(tmpDecode);
+            return Task.FromResult(new InstallStepResult(StepId, StepName, false, false, preCheck.Message, warnings));
         }
 
+        string? legacyRegKey = _registryKeyStore.TryReadLegacyMasterKey(options.ServiceName);
         bool isElevated = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 
         Directory.CreateDirectory(options.InstallDirectory);
+        if (rollbackContext is not null)
+        {
+            rollbackContext.InstallDirectory = options.InstallDirectory;
+            rollbackContext.ServiceAccount = options.ServiceAccount;
+            rollbackContext.SnapshotExistingBinaries(options.InstallDirectory);
+        }
+
         if (isElevated)
         {
             // Harden BEFORE copying binaries/config so inherited C:\ Authenticated Users / Users ACEs are stripped with zero TOCTOU window
             NtfsAclHardener.HardenInstallDirectory(options.InstallDirectory, options.ServiceAccount, warnings);
         }
+
+        if (rollbackContext is not null)
+            rollbackContext.BinariesModified = true;
 
         CopyDirectoryRecursive(options.ServerSourceDirectory, options.InstallDirectory);
 
@@ -159,16 +351,24 @@ public sealed class CopyServerBinariesAndHardenAclStep(IServiceRegistryKeyStore?
 
         if (!isElevated)
         {
-            // Non-elevated test context: harden child data\ first, then parent install root (data\ is protected so inheritance won't overwrite it)
-            NtfsAclHardener.HardenDataDirectory(dataDir, options.ServiceAccount, warnings);
-            NtfsAclHardener.HardenInstallDirectory(options.InstallDirectory, options.ServiceAccount, warnings);
+            if (rollbackContext is not null)
+            {
+                // Defer non-elevated ACL strip until after WriteServerConfigStep / InstallWindowsServiceStep complete in orchestrator
+                rollbackContext.DeferredNonElevatedAclHardening = true;
+            }
+            else
+            {
+                // Standalone test invocation: apply identical protected ACLs immediately
+                NtfsAclHardener.HardenDataDirectory(dataDir, options.ServiceAccount, warnings);
+                NtfsAclHardener.HardenInstallDirectory(options.InstallDirectory, options.ServiceAccount, warnings);
+            }
         }
 
         return Task.FromResult(new InstallStepResult(StepId, StepName, true, false,
             $"Installed server binaries to '{options.InstallDirectory}' with protected NTFS ACLs on both install root (ReadAndExecute) and data\\ (Modify).", warnings));
     }
 
-    private static void CopyDirectoryRecursive(string sourceDir, string targetDir)
+    internal static void CopyDirectoryRecursive(string sourceDir, string targetDir, bool excludeBackupMarker = false)
     {
         Directory.CreateDirectory(targetDir);
         foreach (string file in Directory.GetFiles(sourceDir))
@@ -176,6 +376,8 @@ public sealed class CopyServerBinariesAndHardenAclStep(IServiceRegistryKeyStore?
             string name = Path.GetFileName(file);
             if (name.Equals("appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
                 continue; // Preserved/generated in config step
+            if (excludeBackupMarker && name.Equals(".backup-appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
+                continue;
             File.Copy(file, Path.Combine(targetDir, name), overwrite: true);
         }
         foreach (string sub in Directory.GetDirectories(sourceDir))
@@ -183,7 +385,7 @@ public sealed class CopyServerBinariesAndHardenAclStep(IServiceRegistryKeyStore?
             string name = Path.GetFileName(sub);
             if (name.Equals("data", StringComparison.OrdinalIgnoreCase))
                 continue;
-            CopyDirectoryRecursive(sub, Path.Combine(targetDir, name));
+            CopyDirectoryRecursive(sub, Path.Combine(targetDir, name), excludeBackupMarker);
         }
     }
 
@@ -198,7 +400,9 @@ public sealed class CopyServerBinariesAndHardenAclStep(IServiceRegistryKeyStore?
 /// Step 2: Validates or creates TLS certificate (trusting lab certs in LocalMachine\Root),
 /// grants private-key Read ACL to the service account, and writes thumbprint-pinned appsettings.Production.json.
 /// </summary>
-public sealed class WriteServerConfigStep(ICertificateInspector certInspector) : ISetupStep
+public sealed class WriteServerConfigStep(
+    ICertificateInspector certInspector,
+    UpgradeRollbackContext? rollbackContext = null) : ISetupStep
 {
     public string StepId => "write-config";
     public string StepName => "Configure Kestrel HTTPS TLS and Active Directory LDAPS";
@@ -288,6 +492,11 @@ public sealed class WriteServerConfigStep(ICertificateInspector certInspector) :
         }
 
         Directory.CreateDirectory(options.InstallDirectory);
+        if (rollbackContext is not null)
+        {
+            rollbackContext.SnapshotExistingConfig(configPath);
+            rollbackContext.ConfigModified = true;
+        }
         string json = JsonSerializer.Serialize(configObj, new JsonSerializerOptions { WriteIndented = true });
         await File.WriteAllTextAsync(configPath, json, Encoding.UTF8, ct);
 
@@ -300,12 +509,17 @@ public sealed class WriteServerConfigStep(ICertificateInspector certInspector) :
 /// Step 3: Registers/updates and starts DomainGateAuthServer Windows Service with explicit service identity,
 /// unrestricted service SID, auto-restart recovery, and legacy plaintext registry key cleanup.
 /// </summary>
-public sealed class InstallWindowsServiceStep(IProcessRunner runner, IServiceRegistryKeyStore? registryKeyStore = null) : ISetupStep
+public sealed class InstallWindowsServiceStep(
+    IProcessRunner runner,
+    IServiceRegistryKeyStore? registryKeyStore = null,
+    IWindowsServiceLifecycle? serviceLifecycle = null,
+    UpgradeRollbackContext? rollbackContext = null) : ISetupStep
 {
     private readonly IServiceRegistryKeyStore _registryKeyStore = registryKeyStore ?? new WindowsServiceRegistryKeyStore();
+    private readonly IWindowsServiceLifecycle _serviceLifecycle = serviceLifecycle ?? new WindowsServiceLifecycle(runner);
 
     public string StepId => "windows-service";
-    public string StepName => "Install and start DomainGate Windows Service";
+    public string StepName => "Configure service, migrate key, and start DomainGate";
     public bool ShouldRun(WizardInstallOptions options) => options.InstallWindowsService;
 
     public async Task<InstallStepResult> ExecuteAsync(WizardInstallOptions options, CancellationToken ct = default)
@@ -324,11 +538,16 @@ public sealed class InstallWindowsServiceStep(IProcessRunner runner, IServiceReg
 
         var accountArgs = BuildServiceAccountArguments(options.ServiceAccount, warnings);
 
-        bool exists = ServiceController.GetServices().Any(s => s.ServiceName.Equals(options.ServiceName, StringComparison.OrdinalIgnoreCase));
+        // Service was already stopped cleanly in StopExistingServiceStep when orchestrated; handle standalone stop cleanly too
+        bool exists = _serviceLifecycle.ServiceExists(options.ServiceName);
         if (exists)
         {
-            await runner.RunAsync("sc.exe", ["stop", options.ServiceName], ct);
-            await Task.Delay(1200, ct);
+            if (_serviceLifecycle.IsServiceRunning(options.ServiceName))
+            {
+                bool stopped = await _serviceLifecycle.StopAndWaitAsync(options.ServiceName, TimeSpan.FromSeconds(15), ct);
+                if (!stopped)
+                    return new InstallStepResult(StepId, StepName, false, false, $"Timed out stopping running service '{options.ServiceName}'.", warnings);
+            }
 
             var cfgArgs = new List<string>
             {
@@ -361,8 +580,7 @@ public sealed class InstallWindowsServiceStep(IProcessRunner runner, IServiceReg
         await runner.RunAsync("sc.exe", ["sidtype", options.ServiceName, "unrestricted"], ct);
         await runner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000"], ct);
 
-        // Safe legacy v1.3.0 migration: migrate DOMAINGATE_MASTER_KEY_B64 -> data\master.key.dpapi (or verify exact match) BEFORE deleting Registry entry;
-        // abort before starting the service if a key mismatch is detected so existing TOTP/HMAC secrets are never orphaned!
+        // Safe legacy v1.3.0 migration: migrate DOMAINGATE_MASTER_KEY_B64 -> data\master.key.dpapi (or verify exact match) BEFORE deleting Registry entry
         string dataDir = Path.Combine(options.InstallDirectory, "data");
         var migrateRes = DpapiMasterKeySealer.MigrateAndScrubLegacyRegistryKey(
             dataDir, options.ServiceName, _registryKeyStore, options.ForceOverwriteMasterKey);
@@ -374,6 +592,9 @@ public sealed class InstallWindowsServiceStep(IProcessRunner runner, IServiceReg
         var startRes = await runner.RunAsync("sc.exe", ["start", options.ServiceName], ct);
         if (startRes.ExitCode != 0 && !startRes.StandardOutput.Contains("1056")) // 1056 = already running
             return new InstallStepResult(StepId, StepName, false, false, $"Failed to start service: {startRes.StandardOutput} {startRes.StandardError}", warnings);
+
+        if (rollbackContext is not null)
+            rollbackContext.ServiceRestartedByUpgrade = true;
 
         return new InstallStepResult(StepId, StepName, true, false,
             $"Windows Service '{options.ServiceName}' configured under '{options.ServiceAccount}' with auto-recovery and started.", warnings);

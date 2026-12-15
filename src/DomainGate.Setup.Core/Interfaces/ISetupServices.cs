@@ -36,6 +36,13 @@ public interface IServiceRegistryKeyStore
     bool RemoveLegacyMasterKey(string serviceName);
 }
 
+public interface IWindowsServiceLifecycle
+{
+    bool ServiceExists(string serviceName);
+    bool IsServiceRunning(string serviceName);
+    Task<bool> StopAndWaitAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default);
+}
+
 public interface ISetupStep
 {
     string StepId { get; }

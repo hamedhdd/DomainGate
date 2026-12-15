@@ -76,6 +76,35 @@ public sealed class SetupEngineTests : IDisposable
         }
     }
 
+    private sealed class FakeServiceLifecycle(bool exists = false, bool running = false, Action? onStop = null) : IWindowsServiceLifecycle
+    {
+        public bool Exists { get; set; } = exists;
+        public bool Running { get; set; } = running;
+        public int StopCalls { get; private set; }
+
+        public bool ServiceExists(string serviceName) => Exists;
+        public bool IsServiceRunning(string serviceName) => Running;
+
+        public Task<bool> StopAndWaitAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default)
+        {
+            StopCalls++;
+            Running = false;
+            onStop?.Invoke();
+            return Task.FromResult(true);
+        }
+    }
+
+    private sealed class FailingCertInspector : ICertificateInspector
+    {
+        private readonly CertificateInspector _inner = new();
+        public TlsCertificateCandidate Inspect(X509Certificate2 cert, string? expectedFqdn = null) => _inner.Inspect(cert, expectedFqdn);
+        public IReadOnlyList<TlsCertificateCandidate> ListLocalMachineCertificates(string? expectedFqdn = null) => _inner.ListLocalMachineCertificates(expectedFqdn);
+        public TlsCertificateCandidate CreateLabSelfSignedCertificate(string dnsFqdn, StoreLocation storeLocation = StoreLocation.LocalMachine, bool installToTrustedRoot = true) =>
+            throw new InvalidOperationException("Simulated certificate store write failure after service stop");
+        public PrivateKeyAclResult GrantPrivateKeyReadAccess(string thumbprint, string serviceAccount, StoreLocation storeLocation = StoreLocation.LocalMachine) =>
+            throw new InvalidOperationException("Simulated private-key ACL failure after service stop");
+    }
+
     private sealed class RecordingCertificateInspector : ICertificateInspector
     {
         private readonly CertificateInspector _inner = new();
@@ -572,5 +601,190 @@ public sealed class SetupEngineTests : IDisposable
         Assert.Contains("legacy v1.3.0", res.Message, StringComparison.OrdinalIgnoreCase);
         Assert.False(File.Exists(Path.Combine(dstServer, "data", "master.key.dpapi")));
         Assert.Equal(legacyKey, regStore.CurrentLegacyKey);
+    }
+
+    [Fact]
+    public async Task LiveFileLockUpgrade_Stops_Service_Before_Copy_Migrates_V130_Key_And_Restarts_Cleanly()
+    {
+        string srcNew = Path.Combine(_tempDir, "new-v133-pkg");
+        string liveInstall = Path.Combine(_tempDir, "live-v130-node");
+        Directory.CreateDirectory(srcNew);
+        Directory.CreateDirectory(liveInstall);
+
+        await File.WriteAllTextAsync(Path.Combine(liveInstall, "DomainGate.Server.exe"), "OLD_V130_EXE");
+        await File.WriteAllTextAsync(Path.Combine(liveInstall, "DomainGate.Core.dll"), "OLD_V130_DLL");
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "DomainGate.Server.exe"), "NEW_V133_EXE");
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "DomainGate.Core.dll"), "NEW_V133_DLL");
+
+        string liveExePath = Path.Combine(liveInstall, "DomainGate.Server.exe");
+
+        // Hold a REAL Windows file lock (FileShare.Read denies write/overwrite just like a running .NET executable!)
+        FileStream? runningExeLock = new(liveExePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            // Prove the OS actually blocks overwriting while the lock is held
+            Assert.Throws<IOException>(() => File.Copy(Path.Combine(srcNew, "DomainGate.Server.exe"), liveExePath, overwrite: true));
+
+            string legacyV130Key = SetupOrchestrator.GenerateHaMasterKeyBase64();
+            var regStore = new FakeRegistryKeyStore(legacyV130Key);
+            var runner = new FakeProcessRunner();
+            var lifecycle = new FakeServiceLifecycle(exists: true, running: true, onStop: () =>
+            {
+                runningExeLock?.Dispose();
+                runningExeLock = null;
+            });
+
+            var orch = SetupOrchestrator.CreateDefault(new RecordingCertificateInspector(), runner, regStore, lifecycle);
+            var opts = new WizardInstallOptions
+            {
+                InstallDirectory = liveInstall,
+                ServerSourceDirectory = srcNew,
+                ListenFqdn = "dc01.corp.local",
+                Port = 8443,
+                TlsCertThumbprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+                ServiceName = "DomainGateLiveUpgrade_" + Guid.NewGuid().ToString("N")[..6],
+                ServiceAccount = @"NT SERVICE\DomainGateAuthServer",
+                InstallWindowsService = true,
+                ConfigureFirewall = false,
+                DeploySysvolAdmx = false,
+                CreateDomainGpo = false,
+                CreateAdSecurityGroups = false,
+                StageEndpointMsi = false,
+                RunPostInstallHealthCheck = false
+            };
+
+            var summary = await orch.ExecuteAsync(opts);
+            Assert.True(summary.AllSucceeded, string.Join(" | ", summary.StepResults.Where(s => !s.Succeeded).Select(s => $"{s.StepId}: {s.Message}")));
+
+            // Stop MUST have run strictly BEFORE copy
+            var executedIds = summary.StepResults.Where(s => !s.Skipped).Select(s => s.StepId).ToList();
+            Assert.True(executedIds.IndexOf("preflight-upgrade") < executedIds.IndexOf("stop-service"));
+            Assert.True(executedIds.IndexOf("stop-service") < executedIds.IndexOf("copy-server"));
+            Assert.True(executedIds.IndexOf("copy-server") < executedIds.IndexOf("windows-service"));
+            Assert.Equal(1, lifecycle.StopCalls);
+
+            // Restore owner access briefly (non-elevated test runner) so we can read back upgraded binaries + migrated key
+            RestoreOwnerAccessRecursive(liveInstall);
+            Assert.Equal("NEW_V133_EXE", await File.ReadAllTextAsync(liveExePath));
+            Assert.Equal("NEW_V133_DLL", await File.ReadAllTextAsync(Path.Combine(liveInstall, "DomainGate.Core.dll")));
+
+            // Legacy v1.3.0 Registry key was migrated cleanly into master.key.dpapi and scrubbed
+            Assert.Null(regStore.CurrentLegacyKey);
+            var migrated = MasterKeyProvider.LoadOrProvisionKeys(Path.Combine(liveInstall, "data"), envMasterKeyB64: null);
+            var expected = MasterKeyProvider.LoadOrProvisionKeys(Path.Combine(_tempDir, "peer"), envMasterKeyB64: legacyV130Key);
+            Assert.Equal(expected.VaultKey, migrated.VaultKey);
+            Assert.Equal(expected.TokenSigningKey, migrated.TokenSigningKey);
+
+            // sc.exe config and sc.exe start were executed
+            Assert.Contains(runner.Invocations, i => i.FileName == "sc.exe" && i.Args.FirstOrDefault() == "config");
+            Assert.Contains(runner.Invocations, i => i.FileName == "sc.exe" && i.Args.FirstOrDefault() == "start");
+        }
+        finally
+        {
+            runningExeLock?.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task Preflight_Aborts_On_MasterKey_Conflict_Without_Stopping_Running_Service()
+    {
+        string srcNew = Path.Combine(_tempDir, "src-conflict");
+        string liveInstall = Path.Combine(_tempDir, "live-conflict");
+        string dataDir = Path.Combine(liveInstall, "data");
+        Directory.CreateDirectory(srcNew);
+        Directory.CreateDirectory(liveInstall);
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "DomainGate.Server.exe"), "NEW_EXE");
+
+        string fileKey = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        string regKey = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        DpapiMasterKeySealer.SealToDataDirectory(dataDir, fileKey);
+
+        var regStore = new FakeRegistryKeyStore(regKey); // File != Registry mismatch!
+        var runner = new FakeProcessRunner();
+        var lifecycle = new FakeServiceLifecycle(exists: true, running: true);
+
+        var orch = SetupOrchestrator.CreateDefault(new RecordingCertificateInspector(), runner, regStore, lifecycle);
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = liveInstall,
+            ServerSourceDirectory = srcNew,
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            TlsCertThumbprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            ServiceName = "DomainGateNoOutage",
+            InstallWindowsService = true,
+            ConfigureFirewall = false,
+            DeploySysvolAdmx = false,
+            CreateDomainGpo = false,
+            CreateAdSecurityGroups = false,
+            StageEndpointMsi = false,
+            RunPostInstallHealthCheck = false
+        };
+
+        var summary = await orch.ExecuteAsync(opts);
+        Assert.False(summary.AllSucceeded);
+        Assert.Equal("preflight-upgrade", summary.StepResults.Single().StepId);
+
+        // CRITICAL: Running service was NEVER stopped — zero MFA outage!
+        Assert.Equal(0, lifecycle.StopCalls);
+        Assert.True(lifecycle.Running);
+        Assert.Empty(runner.Invocations);
+        Assert.Equal(regKey, regStore.CurrentLegacyKey);
+    }
+
+    [Fact]
+    public async Task Failure_After_Stop_Restores_Original_Binaries_Config_And_Restarts_Old_Service()
+    {
+        string srcNew = Path.Combine(_tempDir, "src-rollback");
+        string liveInstall = Path.Combine(_tempDir, "live-rollback");
+        Directory.CreateDirectory(srcNew);
+        Directory.CreateDirectory(liveInstall);
+
+        await File.WriteAllTextAsync(Path.Combine(liveInstall, "DomainGate.Server.exe"), "OLD_V131_EXE");
+        await File.WriteAllTextAsync(Path.Combine(liveInstall, "DomainGate.Core.dll"), "OLD_V131_DLL");
+        await File.WriteAllTextAsync(Path.Combine(liveInstall, "appsettings.Production.json"), "{\"old\":true}");
+
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "DomainGate.Server.exe"), "NEW_V133_EXE");
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "DomainGate.Core.dll"), "NEW_V133_DLL");
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "NewV133Only.dll"), "STRAY_NEW_DLL");
+
+        var runner = new FakeProcessRunner();
+        var lifecycle = new FakeServiceLifecycle(exists: true, running: true);
+
+        // FailingCertInspector fails inside WriteServerConfigStep AFTER StopExistingServiceStep and CopyServerBinariesAndHardenAclStep!
+        var orch = SetupOrchestrator.CreateDefault(new FailingCertInspector(), runner, new FakeRegistryKeyStore(), lifecycle);
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = liveInstall,
+            ServerSourceDirectory = srcNew,
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            TlsCertThumbprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            ServiceName = "DomainGateRollbackSvc",
+            ServiceAccount = @"NT SERVICE\DomainGateAuthServer",
+            InstallWindowsService = true,
+            ConfigureFirewall = false,
+            DeploySysvolAdmx = false,
+            CreateDomainGpo = false,
+            CreateAdSecurityGroups = false,
+            StageEndpointMsi = false,
+            RunPostInstallHealthCheck = false
+        };
+
+        var summary = await orch.ExecuteAsync(opts);
+        Assert.False(summary.AllSucceeded);
+        Assert.Equal(1, lifecycle.StopCalls);
+
+        // Rollback step MUST have executed and restarted the previously running service
+        var rollbackStep = Assert.Single(summary.StepResults, s => s.StepId == "upgrade-rollback");
+        Assert.True(rollbackStep.Succeeded);
+        Assert.Contains(runner.Invocations, i => i.FileName == "sc.exe" && i.Args.SequenceEqual(["start", "DomainGateRollbackSvc"]));
+
+        // Restore owner read access in non-elevated test runner and verify ZERO mixed assemblies remain!
+        RestoreOwnerAccessRecursive(liveInstall);
+        Assert.Equal("OLD_V131_EXE", await File.ReadAllTextAsync(Path.Combine(liveInstall, "DomainGate.Server.exe")));
+        Assert.Equal("OLD_V131_DLL", await File.ReadAllTextAsync(Path.Combine(liveInstall, "DomainGate.Core.dll")));
+        Assert.Equal("{\"old\":true}", await File.ReadAllTextAsync(Path.Combine(liveInstall, "appsettings.Production.json")));
+        Assert.False(File.Exists(Path.Combine(liveInstall, "NewV133Only.dll")));
     }
 }

@@ -2,6 +2,18 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.3] - 2026-12-15
+
+### Fixed
+- **Safe Transactional Live-Server Upgrade Order (`SetupOrchestrator.cs`, `SetupSteps.cs`, `WindowsSecurityHelpers.cs`, `Install-DomainGateDC.ps1`):** Reordered both the C# WPF wizard and Server Core PowerShell installer so upgrades follow a strict 4-phase transactional lifecycle:
+  1. **Read-Only Preflight First (`PreflightUpgradeValidationStep` / `Test-MasterKeyPreflightReadOnly`):** Runs all read-only master key checks (supplied HA key vs `data\master.key.dpapi`, supplied key vs legacy `v1.3.0` Registry key, and `data\master.key.dpapi` vs legacy Registry key) plus source/FQDN/port/TLS validation **before** stopping any running service—aborting conflicts with zero MFA downtime.
+  2. **Stop Service & Wait for Handle Release (`StopExistingServiceStep` / `Stop-DomainGateServiceAndWait`):** Stops `DomainGateAuthServer` and polls until `Stopped` (up to 15s) **before** copying files, eliminating Windows `IOException` file-in-use failures on locked `.exe`/`.dll` binaries.
+  3. **Snapshot, Copy, Config, Migrate & Start:** Snapshots existing binaries and `appsettings.Production.json` into a temporary rollback backup, copies new binaries, hardens ACLs, writes thumbprint-pinned config, migrates/scrubs any legacy `v1.3.0` Registry key, and starts the service.
+  4. **Automatic Rollback on Post-Stop Failure (`UpgradeRollbackContext` + `catch` block):** If any step fails after stopping the previous service, deletes partially copied new files, restores the exact pre-upgrade binaries and `appsettings.Production.json` (preventing mixed old/new assemblies), and restarts the previous service rather than leaving MFA down.
+
+### Added
+- 3 real upgrade regression tests in `SetupEngineTests.cs` (`34/34` `.NET` tests passing) covering a live OS-locked `.exe` upgrade + `v1.3.0` key migration, zero-downtime preflight abort on key mismatch (`StopCalls == 0`), and post-stop failure rollback restoring original binaries/config (deleting stray new DLLs) and restarting the old service.
+
 ## [1.3.2] - 2026-12-15
 
 ### Fixed

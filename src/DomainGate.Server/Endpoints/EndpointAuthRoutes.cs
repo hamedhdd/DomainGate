@@ -19,7 +19,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "1.3.11",
+            version = "1.3.12",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));

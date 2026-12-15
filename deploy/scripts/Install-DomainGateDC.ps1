@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.11 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.12 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -269,6 +269,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.12'),
         (Join-Path $repoRoot 'out\publish\server-1.3.11'),
         (Join-Path $repoRoot 'out\publish\server-1.3.10'),
         (Join-Path $repoRoot 'out\publish\server-1.3.7'),
@@ -367,6 +368,18 @@ if ($ProvisionGmsa -and $ServiceAccount.EndsWith('$')) {
         }
         Install-ADServiceAccount -Identity $gmsaName
         if (-not (Test-ADServiceAccount -Identity $gmsaName)) { throw "gMSA '$gmsaName' failed Test-ADServiceAccount on $hostComp." }
+        # Grant AD tokenGroups read access via built-in Windows Authorization Access Group (S-1-5-32-560) so SID & nested group rules work
+        try {
+            $gmsaObj = Get-ADServiceAccount -Identity $gmsaName
+            $waag = Get-ADGroup -Identity 'S-1-5-32-560' -ErrorAction Stop
+            $isWaagMember = @(Get-ADGroupMember -Identity $waag -ErrorAction SilentlyContinue | Where-Object { $_.DistinguishedName -eq $gmsaObj.DistinguishedName }).Count -gt 0
+            if (-not $isWaagMember) {
+                Add-ADGroupMember -Identity $waag -Members $gmsaObj -ErrorAction Stop
+                Write-Host "Added gMSA '$ServiceAccount' to Windows Authorization Access Group (S-1-5-32-560) for AD tokenGroups access." -ForegroundColor Green
+            }
+        } catch {
+            Write-Warning "Could not add gMSA '$ServiceAccount' to Windows Authorization Access Group (S-1-5-32-560): $($_.Exception.Message). SID-based policy rules require tokenGroups read access."
+        }
         Write-Host "Provisioned and verified AD gMSA '$ServiceAccount'." -ForegroundColor Green
     }
 }
@@ -697,7 +710,8 @@ if ($DryRun) {
             if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE." }
         }
         & sc.exe sidtype DomainGateAuthServer unrestricted | Out-Null
-        & sc.exe failure DomainGateAuthServer reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
+        # Disarm SCM crash-recovery restarts until the upgraded binary passes startup verification
+        & sc.exe failure DomainGateAuthServer reset= 0 actions= $emptyPwdArg | Out-Null
 
         # Safe legacy v1.3.0 migration (already preflight-checked before service stop)
         $legacyRegB64 = Get-LegacyServiceRegistryMasterKey
@@ -757,6 +771,9 @@ if ($DryRun) {
             throw "DomainGateAuthServer failed to stay running after startup (status=$($svcObj.Status)); triggering rollback."
         }
 
+        # Arm automatic crash recovery ONLY after the new binary stays running past boot
+        & sc.exe failure DomainGateAuthServer reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
+
         if (-not $SkipHealthCheck) {
             [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
             $healthUrl = "https://$ListenFqdn`:$Port/api/v1/health"
@@ -764,7 +781,18 @@ if ($DryRun) {
             $lastHealthErr = ''
             for ($hAttempt = 1; $hAttempt -le 6; $hAttempt++) {
                 try {
-                    $hr = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 5
+                    # Bypass system HTTP proxy so local/DC HTTPS health checks never route out via proxy
+                    if ($PSVersionTable.PSVersion.Major -ge 7) {
+                        $hr = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 5 -NoProxy
+                    } else {
+                        $prevProxy = [System.Net.WebRequest]::DefaultWebProxy
+                        try {
+                            [System.Net.WebRequest]::DefaultWebProxy = $null
+                            $hr = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 5
+                        } finally {
+                            [System.Net.WebRequest]::DefaultWebProxy = $prevProxy
+                        }
+                    }
                     if ($hr.status -eq 'healthy') { $healthOk = $true; break }
                 } catch {
                     $lastHealthErr = $_.Exception.Message
@@ -783,9 +811,16 @@ if ($DryRun) {
         }
         Write-Host "DomainGateAuthServer service running under '$ServiceAccount' and Domain firewall configured." -ForegroundColor Green
     } catch {
-        # Transactional Rollback: stop any unhealthy new version, independently restore binaries/config/ACLs/previous service account,
-        # and ALWAYS attempt to restart the previous working service even if partial file cleanup logs a warning.
+        # Transactional Rollback:
+        # 1. Disarm SCM crash recovery & disable service start BEFORE stopping/restoring so SCM cannot restart a crashed new binary mid-copy.
+        # 2. Independently restore binaries, config, ACLs, and previous SCM account.
+        # 3. Re-enable start=auto & SCM recovery, then ALWAYS attempt to restart the previous working service.
         Write-Warning "Upgrade failed after stopping service: $($_.Exception.Message). Rolling back to previous state..."
+        $rbEmptyArg = if ($PSVersionTable.PSVersion.Major -lt 7) { '""' } else { '' }
+        try {
+            & sc.exe failure DomainGateAuthServer reset= 0 actions= $rbEmptyArg | Out-Null
+            & sc.exe config DomainGateAuthServer start= disabled | Out-Null
+        } catch { Write-Warning "Rollback SCM disarm warning: $($_.Exception.Message)" }
         try { $null = Stop-DomainGateServiceAndWait -TimeoutSeconds 15 } catch { Write-Warning "Rollback stop warning: $($_.Exception.Message)" }
 
         if ($binariesModified -and (Test-Path $backupDir)) {
@@ -820,11 +855,10 @@ if ($DryRun) {
         }
         if ($serviceConfigModified -and $prevSvcAccount) {
             try {
-                $emptyPwd = if ($PSVersionTable.PSVersion.Major -lt 7) { '""' } else { '' }
                 $rbAcctArgs = if ($prevSvcAccount -ieq 'LocalSystem' -or $prevSvcAccount -ieq 'NT AUTHORITY\SYSTEM') {
                     @('obj=', 'LocalSystem')
                 } elseif ($prevSvcAccount.StartsWith('NT SERVICE\', [StringComparison]::OrdinalIgnoreCase) -or $prevSvcAccount.EndsWith('$') -or $prevSvcAccount -match 'NetworkService|LocalService') {
-                    @('obj=', $prevSvcAccount, 'password=', $emptyPwd)
+                    @('obj=', $prevSvcAccount, 'password=', $rbEmptyArg)
                 } else {
                     @('obj=', $prevSvcAccount)
                 }
@@ -840,6 +874,10 @@ if ($DryRun) {
                 Write-Warning "Rollback SCM account restore warning: $($_.Exception.Message)"
             }
         }
+        try {
+            & sc.exe config DomainGateAuthServer start= auto | Out-Null
+            & sc.exe failure DomainGateAuthServer reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
+        } catch { Write-Warning "Rollback SCM re-enable warning: $($_.Exception.Message)" }
         if ($wasRunning) {
             Write-Warning "Restarting previous 'DomainGateAuthServer' service to prevent MFA outage..."
             try { & sc.exe start DomainGateAuthServer | Out-Null } catch { Write-Warning "Rollback restart warning: $($_.Exception.Message)" }

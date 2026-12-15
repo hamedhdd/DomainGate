@@ -13,7 +13,8 @@ public sealed record AdUserInfo(
     string DisplayName,
     string? DistinguishedName,
     IReadOnlyList<string> MemberOfGroups,
-    bool IsEnabled);
+    bool IsEnabled,
+    bool TokenGroupsResolved = true);
 
 public sealed record PolicyEvaluationRequest(
     string Domain,

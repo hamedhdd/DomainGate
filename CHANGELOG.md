@@ -2,6 +2,17 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.12] - 2026-12-15
+
+### Fixed
+- **Prevented Windows SCM Recovery Restart Racing Rollback (`SetupOrchestrator.cs`, `SetupSteps.cs`, `Install-DomainGateDC.ps1`):** Disarmed SCM failure actions (`sc.exe failure <svc> reset= 0 actions= ""`) until after startup verification passes, AND at the start of rollback disarmed SCM failure actions and disabled service startup (`sc.exe config <svc> start= disabled`) BEFORE stopping and restoring binaries/config—then re-enabled `start= auto` and crash-recovery actions (`restart/5000/restart/15000/restart/30000`) immediately before restarting the restored service. Prevents Windows SCM from launching a crashed new binary mid-rollback and causing locked files or mixed assemblies.
+- **Bypassed System Proxy on Health Checks (`PostInstallHealthCheckStep`, `Install-DomainGateDC.ps1`, `DomainGate.psm1`):** Configured `HttpClientHandler { UseProxy = false }` in C# and bypassed `DefaultWebProxy` (`-NoProxy` on PS 7; save/null/restore `[System.Net.WebRequest]::DefaultWebProxy = $null` on PS 5.1) so local/DC HTTPS health checks never route out through corporate proxies and trigger false upgrade rollbacks.
+- **Fail-Closed `tokenGroups` Guard & Automatic gMSA `Windows Authorization Access Group` (`S-1-5-32-560`) Membership (`Contracts.cs`, `LdapActiveDirectoryService.cs`, `PolicyEngine.cs`, `SetupSteps.cs`, `Install-DomainGateDC.ps1`):** Tracked `AdUserInfo.TokenGroupsResolved` (catching both LDAP errors and silent AD ACL filtering returning 0 SIDs). If `tokenGroups` cannot be read while any enabled SID-targeted policy rule exists, `PolicyEngine` now fails closed (`RequireMfa` if enrolled, `Deny` if unenrolled; explicit break-glass preserved) instead of letting users fall through to weaker `*` exemption/grace rules. Both gMSA installers now idempotently add the gMSA to the built-in `Windows Authorization Access Group` (`S-1-5-32-560`).
+- **RFC 4514 Distinguished Name Normalization (`PolicyEngine.cs`, `AdminRoutes.cs`):** Added `PolicyEngine.NormalizeDistinguishedName` (trimming whitespace around unescaped commas and `=` while preserving escaped sequences such as `\,`) on policy save (`TargetAdGroup` and `TargetOuDn`) and during rule matching so DNs typed with spaces after commas match AD cleanly.
+
+### Added
+- 2 new Core tests + strengthened Setup rollback/gMSA assertions (`46/46` `.NET` tests passing) covering `tokenGroups` unavailable fail-closed behavior, RFC 4514 DN spacing/escape normalization, SCM recovery disarm/re-arm ordering during rollback, and `S-1-5-32-560` gMSA membership.
+
 ## [1.3.11] - 2026-12-15
 
 ### Security

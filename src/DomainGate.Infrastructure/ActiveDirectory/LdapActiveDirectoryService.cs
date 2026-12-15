@@ -158,12 +158,17 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
         }
 
         // 2. Collect transitive security group SIDs (including nested groups and primary group) via constructed tokenGroups.
+        // Note: Active Directory silently omits tokenGroups (returning 0 attributes, not an LDAP error) when the service account
+        // is not a member of the 'Windows Authorization Access Group' (S-1-5-32-560). Every AD user has >= 1 tokenGroup (primary group),
+        // so 0 SIDs means tokenGroups read was denied/unavailable and must be signaled to PolicyEngine for fail-closed handling.
+        bool tokenGroupsResolved = false;
         if (!string.IsNullOrWhiteSpace(dn))
         {
             try
             {
                 var tokenReq = new SearchRequest(dn, "(objectClass=*)", SearchScope.Base, "tokenGroups");
                 var tokenResp = (SearchResponse)connection.SendRequest(tokenReq);
+                int sidCount = 0;
                 if (tokenResp.Entries.Count > 0 && tokenResp.Entries[0].Attributes.Contains("tokenGroups"))
                 {
                     foreach (var raw in tokenResp.Entries[0].Attributes["tokenGroups"].GetValues(typeof(byte[])))
@@ -172,18 +177,28 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
                         {
                             string? sid = TryFormatBinarySid(sidBytes);
                             if (!string.IsNullOrEmpty(sid))
+                            {
                                 groups.Add(sid);
+                                sidCount++;
+                            }
                         }
                     }
+                }
+                tokenGroupsResolved = sidCount > 0;
+                if (!tokenGroupsResolved)
+                {
+                    _logger.LogWarning(
+                        "AD tokenGroups returned 0 SIDs for '{Dn}' (likely missing read permission). Add the DomainGate service account (gMSA) to the built-in 'Windows Authorization Access Group' (S-1-5-32-560) so SID-based and nested group rules work.",
+                        dn);
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Could not query constructed tokenGroups for '{Dn}'; falling back to direct full-DN memberOf entries.", dn);
+                _logger.LogWarning(ex, "Could not query constructed tokenGroups for '{Dn}'; SID-targeted policy rules will fail closed until the service account can read tokenGroups (Windows Authorization Access Group, S-1-5-32-560).", dn);
             }
         }
 
-        _logger.LogDebug("Resolved AD user {Domain}\\{User} with {GroupCount} group identifiers (DNs + tokenGroups SIDs).", LogSanitizer.NormalizeDomain(domain), LogSanitizer.NormalizeUsername(sam), groups.Count);
+        _logger.LogDebug("Resolved AD user {Domain}\\{User} with {GroupCount} group identifiers (tokenGroupsResolved={TokenGroupsResolved}).", LogSanitizer.NormalizeDomain(domain), LogSanitizer.NormalizeUsername(sam), groups.Count, tokenGroupsResolved);
         return new AdUserInfo(
             string.IsNullOrWhiteSpace(domain) ? _options.DefaultDomain : domain.ToUpperInvariant(),
             sam.ToLowerInvariant(),
@@ -191,7 +206,8 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             display,
             dn,
             groups.ToList(),
-            isEnabled);
+            isEnabled,
+            tokenGroupsResolved);
     }
 
     /// <summary>

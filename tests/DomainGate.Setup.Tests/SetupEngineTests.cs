@@ -873,6 +873,7 @@ public sealed class SetupEngineTests : IDisposable
         Assert.Contains("$null -ne $_ -and ($_.EffectiveTime -is [DateTime])", optInScript);
         Assert.Contains("EffectiveTime.ToUniversalTime() -le $readyCutoffUtc", optInScript);
         Assert.Contains("Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))", optInScript);
+        Assert.Contains("S-1-5-32-560", optInScript);
     }
 
     [Fact]
@@ -937,11 +938,20 @@ public sealed class SetupEngineTests : IDisposable
         Assert.Equal(2, lifecycle.StartCalls);
         Assert.True(lifecycle.Running);
 
-        // Rollback restored SCM obj= to the PREVIOUS service account NT SERVICE\DomainGateAuthServer
-        var scConfigCalls = runner.Invocations.Where(i => i.FileName == "sc.exe" && i.Args.FirstOrDefault() == "config").ToList();
-        Assert.Equal(2, scConfigCalls.Count);
-        Assert.Contains(@"CORP\gmsa-domaingate$", scConfigCalls[0].Args);
-        Assert.Contains(@"NT SERVICE\DomainGateAuthServer", scConfigCalls[1].Args);
+        // Rollback MUST disarm SCM crash-recovery & disable start BEFORE restoring, restore previous obj=,
+        // and re-enable start=auto + recovery BEFORE restarting
+        var scCalls = runner.Invocations.Where(i => i.FileName == "sc.exe").Select(i => string.Join(" ", i.Args)).ToList();
+        int idxDisableRecovery = scCalls.FindLastIndex(c => c.StartsWith("failure DomainGateCrashSvc reset= 0 actions=", StringComparison.Ordinal));
+        int idxDisableStart = scCalls.FindIndex(c => c == "config DomainGateCrashSvc start= disabled");
+        int idxRestorePrevAcct = scCalls.FindIndex(c => c.Contains(@"NT SERVICE\DomainGateAuthServer", StringComparison.Ordinal));
+        int idxReenableStart = scCalls.FindIndex(c => c == "config DomainGateCrashSvc start= auto");
+        int idxReenableRecovery = scCalls.FindLastIndex(c => c.StartsWith("failure DomainGateCrashSvc reset= 86400 actions= restart/5000", StringComparison.Ordinal));
+
+        Assert.True(idxDisableRecovery >= 0, "Expected rollback to disarm SCM failure actions");
+        Assert.True(idxDisableStart > idxDisableRecovery, "Expected rollback to set start= disabled after disarming failure actions");
+        Assert.True(idxRestorePrevAcct > idxDisableStart, "Expected previous service account restore after disabling start");
+        Assert.True(idxReenableStart > idxRestorePrevAcct, "Expected start= auto re-enabled after restoring previous service account");
+        Assert.True(idxReenableRecovery > idxReenableStart, "Expected SCM failure recovery re-armed after start= auto");
 
         // Original binary and config restored cleanly
         RestoreOwnerAccessRecursive(liveInstall);

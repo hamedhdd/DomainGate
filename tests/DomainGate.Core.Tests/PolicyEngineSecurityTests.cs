@@ -227,4 +227,111 @@ public sealed class PolicyEngineSecurityTests
         Assert.Equal("S-1-5-21-3623811015-3361044348-30300820-512", LdapActiveDirectoryService.TryFormatBinarySid(binarySid));
         Assert.Null(LdapActiveDirectoryService.TryFormatBinarySid([0x01, 0x02])); // truncated
     }
+
+    [Fact]
+    public async Task TokenGroupsUnavailable_FailsClosed_When_Any_Sid_Rule_Exists_Never_Falling_Through_To_Weaker_Wildcard()
+    {
+        var rules = new List<DomainPolicyRule>
+        {
+            new()
+            {
+                Name = "Domain Admins Strict Unlock",
+                Priority = 10,
+                TargetAdGroup = "S-1-5-21-100-200-300-512",
+                RequireForUnlock = true,
+                AllowUnenrolledGrace = false,
+                IsEnabled = true
+            },
+            new()
+            {
+                Name = "Broad Unlock Exemption",
+                Priority = 100,
+                TargetAdGroup = "*",
+                RequireForUnlock = false,
+                AllowUnenrolledGrace = true,
+                IsEnabled = true
+            }
+        };
+
+        var enrolledAdmin = new UserAccount
+        {
+            Domain = "CORP",
+            SamAccountName = "secadmin",
+            TotpEnrollments = [new TotpEnrollment { IsActive = true, IsConfirmed = true }]
+        };
+        var breakGlass = new UserAccount
+        {
+            Domain = "CORP",
+            SamAccountName = "bgadmin",
+            IsBreakGlass = true
+        };
+
+        var engine = new PolicyEngine(
+            new FakeUserRepo([enrolledAdmin, breakGlass]),
+            new FakePolicyRepo(rules),
+            new FakeAdService((d, u) => new AdUserInfo(
+                d, u, null, u, $"CN={u},CN=Users,DC=corp,DC=local",
+                ["CN=Domain Admins,CN=Users,DC=corp,DC=local"],
+                IsEnabled: true,
+                TokenGroupsResolved: false)),
+            new NullAuditLogger());
+
+        // Enrolled admin MUST get RequireMfa (NOT fall through to '*' Unlock exemption!)
+        var enrolledRes = await engine.EvaluateAsync(new PolicyEvaluationRequest("CORP", "secadmin", "WKSTN-01", "127.0.0.1", LogonScenario.WorkstationUnlock, "tg1"));
+        Assert.Equal(PolicyDecision.RequireMfa, enrolledRes.Decision);
+        Assert.Equal("TokenGroupsUnavailableFailClosed", enrolledRes.MatchedRuleName);
+
+        // Unenrolled user MUST get Deny (NOT fall through to '*' grace!)
+        var unenrolledRes = await engine.EvaluateAsync(new PolicyEvaluationRequest("CORP", "newadmin", "WKSTN-01", "127.0.0.1", LogonScenario.WorkstationUnlock, "tg2"));
+        Assert.Equal(PolicyDecision.Deny, unenrolledRes.Decision);
+        Assert.Equal("TokenGroupsUnavailableFailClosed", unenrolledRes.MatchedRuleName);
+
+        // Explicit break-glass STILL bypasses
+        var bgRes = await engine.EvaluateAsync(new PolicyEvaluationRequest("CORP", "bgadmin", "WKSTN-01", "127.0.0.1", LogonScenario.WorkstationUnlock, "tg3"));
+        Assert.Equal(PolicyDecision.Bypass, bgRes.Decision);
+    }
+
+    [Fact]
+    public async Task DistinguishedName_Normalization_Handles_Spaces_After_Commas_And_Preserves_Escaped_Commas()
+    {
+        Assert.Equal(
+            "CN=MFA Exempt,OU=IT Security,DC=corp,DC=local",
+            PolicyEngine.NormalizeDistinguishedName(" CN = MFA Exempt , OU = IT Security , DC = corp , DC = local "));
+        Assert.Equal(
+            @"CN=Doe\, Jane,OU=IT,DC=corp,DC=local",
+            PolicyEngine.NormalizeDistinguishedName(@"CN=Doe\, Jane, OU=IT , DC=corp , DC=local"));
+        Assert.True(PolicyEngine.IsValidGroupTarget("CN=MFA Exempt, OU=IT Security, DC=corp, DC=local"));
+
+        var rules = new List<DomainPolicyRule>
+        {
+            new()
+            {
+                Name = "Spaced DN Rule",
+                Priority = 10,
+                TargetAdGroup = "CN=MFA Exempt, OU=Security, DC=corp, DC=local",
+                TargetOuDn = "OU=Engineering , DC=corp , DC=local",
+                RequireForRdp = true,
+                IsEnabled = true
+            }
+        };
+        var user = new UserAccount
+        {
+            Domain = "CORP",
+            SamAccountName = "alice",
+            TotpEnrollments = [new TotpEnrollment { IsActive = true, IsConfirmed = true }]
+        };
+        var engine = new PolicyEngine(
+            new FakeUserRepo([user]),
+            new FakePolicyRepo(rules),
+            new FakeAdService((d, u) => new AdUserInfo(
+                d, u, null, u,
+                "CN=alice,OU=Engineering,DC=corp,DC=local",
+                ["CN=MFA Exempt,OU=Security,DC=corp,DC=local"],
+                IsEnabled: true)),
+            new NullAuditLogger());
+
+        var res = await engine.EvaluateAsync(new PolicyEvaluationRequest("CORP", "alice", "WKSTN-01", "127.0.0.1", LogonScenario.RemoteDesktop, "dn1"));
+        Assert.Equal(PolicyDecision.RequireMfa, res.Decision);
+        Assert.Equal("Spaced DN Rule", res.MatchedRuleName);
+    }
 }

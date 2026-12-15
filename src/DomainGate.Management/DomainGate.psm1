@@ -144,8 +144,16 @@ function Test-DomainGateConnection {
 
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
     $uri = ($ServerUrl.TrimEnd('/')) + '/api/v1/health'
-    $resp = Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 8
-    return $resp
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        return (Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 8 -NoProxy)
+    }
+    $prevProxy = [System.Net.WebRequest]::DefaultWebProxy
+    try {
+        [System.Net.WebRequest]::DefaultWebProxy = $null
+        return (Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 8)
+    } finally {
+        [System.Net.WebRequest]::DefaultWebProxy = $prevProxy
+    }
 }
 
 function Get-DomainGateStatus {

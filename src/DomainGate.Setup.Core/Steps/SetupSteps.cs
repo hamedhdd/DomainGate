@@ -379,7 +379,8 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
                 "} " +
             "}",
             "Install-ADServiceAccount -Identity $name",
-            "if (-not (Test-ADServiceAccount -Identity $name)) { throw \"gMSA '$name' failed Test-ADServiceAccount on $hostComp.\" }"
+            "if (-not (Test-ADServiceAccount -Identity $name)) { throw \"gMSA '$name' failed Test-ADServiceAccount on $hostComp.\" }",
+            "try { $gmsaObj = Get-ADServiceAccount -Identity $name; $waag = Get-ADGroup -Identity 'S-1-5-32-560' -ErrorAction Stop; $isWaagMember = @(Get-ADGroupMember -Identity $waag -ErrorAction SilentlyContinue | Where-Object { $_.DistinguishedName -eq $gmsaObj.DistinguishedName }).Count -gt 0; if (-not $isWaagMember) { Add-ADGroupMember -Identity $waag -Members $gmsaObj -ErrorAction Stop } } catch { Write-Warning \"Could not add gMSA '$name' to Windows Authorization Access Group (S-1-5-32-560): $($_.Exception.Message)\" }"
         ]);
 
         string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
@@ -771,9 +772,10 @@ public sealed class InstallWindowsServiceStep(
                 return new InstallStepResult(StepId, StepName, false, false, $"sc.exe create failed: {createRes.StandardOutput} {createRes.StandardError}", warnings);
         }
 
-        // Enable dedicated per-service SID (S-1-5-80-...) and automatic crash recovery
+        // Enable dedicated per-service SID (S-1-5-80-...), and disarm SCM crash-recovery restarts UNTIL boot is verified
+        // so a crashing new binary cannot race rollback with a scheduled 5-second SCM restart.
         await runner.RunAsync("sc.exe", ["sidtype", options.ServiceName, "unrestricted"], ct);
-        await runner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000"], ct);
+        await runner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "0", "actions=", string.Empty], ct);
 
         // Safe legacy v1.3.0 migration: migrate DOMAINGATE_MASTER_KEY_B64 -> data\master.key.dpapi (or verify exact match) BEFORE deleting Registry entry
         string dataDir = Path.Combine(options.InstallDirectory, "data");
@@ -787,6 +789,9 @@ public sealed class InstallWindowsServiceStep(
         bool startedAndHealthy = await _serviceLifecycle.StartAndVerifyRunningAsync(options.ServiceName, TimeSpan.FromSeconds(15), ct);
         if (!startedAndHealthy)
             return new InstallStepResult(StepId, StepName, false, false, $"Service '{options.ServiceName}' failed to start or crashed immediately on startup.", warnings);
+
+        // Arm automatic crash recovery ONLY after the upgraded binary has passed startup verification
+        await runner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000"], ct);
 
         if (rollbackContext is not null)
             rollbackContext.ServiceRestartedByUpgrade = true;
@@ -1040,7 +1045,9 @@ public sealed class PostInstallHealthCheckStep : ISetupStep
                 $"[Dry-Run] Would query '{healthUrl}' with strict TLS validation.", []);
         }
 
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        // Bypass system/corporate HTTP proxies so local/DC HTTPS health checks never route out via proxy and trigger false rollbacks.
+        using var handler = new HttpClientHandler { UseProxy = false };
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
         Exception? lastErr = null;
         for (int attempt = 0; attempt < 6; attempt++)
         {

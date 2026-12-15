@@ -160,7 +160,22 @@ public sealed class SetupOrchestrator
 
                 try
                 {
-                    // 1. Stop any newly started / crashing / unhealthy service first so binary restore cannot hit file locks
+                    // 1. Disarm SCM crash-recovery restarts & disable service startup BEFORE stopping/restoring files so
+                    // Windows SCM cannot restart a crashed new binary mid-copy (preventing file locks & mixed assemblies!).
+                    if (_rollbackRunner is not null)
+                    {
+                        try
+                        {
+                            await _rollbackRunner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "0", "actions=", string.Empty], rct);
+                            await _rollbackRunner.RunAsync("sc.exe", ["config", options.ServiceName, "start=", "disabled"], rct);
+                        }
+                        catch (Exception ex)
+                        {
+                            rollbackWarnings.Add($"Rollback SCM disarm warning: {ex.Message}");
+                        }
+                    }
+
+                    // 2. Stop any newly started / crashing / unhealthy service now that SCM cannot auto-restart it
                     if (_rollbackLifecycle is not null)
                     {
                         try
@@ -173,7 +188,7 @@ public sealed class SetupOrchestrator
                         }
                     }
 
-                    // 2. Restore original binaries and appsettings.Production.json (best-effort per file; never aborts restart)
+                    // 3. Restore original binaries and appsettings.Production.json (best-effort per file; never aborts restart)
                     if (!string.IsNullOrWhiteSpace(_rollbackContext.InstallDirectory))
                     {
                         try
@@ -187,7 +202,7 @@ public sealed class SetupOrchestrator
                         }
                     }
 
-                    // 3. If service account changed during upgrade, restore NTFS ACLs + TLS private-key Read ACL + SCM obj=/binPath=/sidtype
+                    // 4. If service account changed during upgrade, restore NTFS ACLs + TLS private-key Read ACL + SCM obj=/binPath=/sidtype
                     var prevSnap = _rollbackContext.PreviousServiceSnapshot;
                     string? prevAccount = prevSnap?.ServiceAccount;
                     if (_rollbackContext.AclsModified && !string.IsNullOrWhiteSpace(prevAccount) && !string.IsNullOrWhiteSpace(_rollbackContext.InstallDirectory))
@@ -258,7 +273,20 @@ public sealed class SetupOrchestrator
                 }
                 finally
                 {
-                    // 4. ALWAYS attempt to restart the previous working service using the fresh rollback token
+                    // 5. Re-enable service startup & SCM crash recovery, then ALWAYS attempt to restart the previous service
+                    if (_rollbackRunner is not null)
+                    {
+                        try
+                        {
+                            await _rollbackRunner.RunAsync("sc.exe", ["config", options.ServiceName, "start=", "auto"], rct);
+                            await _rollbackRunner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000"], rct);
+                        }
+                        catch (Exception ex)
+                        {
+                            rollbackWarnings.Add($"Rollback SCM re-enable warning: {ex.Message}");
+                        }
+                    }
+
                     try
                     {
                         if (_rollbackLifecycle is not null)

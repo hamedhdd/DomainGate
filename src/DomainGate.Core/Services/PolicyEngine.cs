@@ -83,6 +83,28 @@ public sealed class PolicyEngine : IPolicyEngine
             return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], null, "Account is not authorized for domain MFA bypass.");
         }
 
+        // SECURITY: If AD tokenGroups could not be read (e.g. gMSA not in Windows Authorization Access Group)
+        // and ANY enabled policy rule targets a group SID, fail closed so users can never fall through past a
+        // stricter SID-targeted rule to a weaker '*' exemption or grace rule.
+        if (!adUser.TokenGroupsResolved && rules.Any(r => IsSidGroupTarget(r.TargetAdGroup)))
+        {
+            if (localUser?.IsBreakGlass == true && rules.Any(r => r.BypassBreakGlass))
+            {
+                await WriteAuditAsync(request, "PolicyEvaluated", "BypassBreakGlass", "AD tokenGroups lookup incomplete, but account is explicit break-glass.", ct);
+                return new PolicyEvaluationResult(PolicyDecision.Bypass, AuthCompletionMode.PasswordValidated, [], "BreakGlass", "Break-glass account exempt from MFA.");
+            }
+
+            var failClosedFactors = GetAvailableFactors(localUser);
+            if (failClosedFactors.Count > 0)
+            {
+                await WriteAuditAsync(request, "PolicyEvaluated", "TokenGroupsUnavailableRequireMfa", "AD tokenGroups unavailable while SID-targeted rules exist; forcing MFA (fail-closed). Ensure service account is in Windows Authorization Access Group (S-1-5-32-560).", ct);
+                return new PolicyEvaluationResult(PolicyDecision.RequireMfa, localUser!.PreferredCompletionMode, failClosedFactors, "TokenGroupsUnavailableFailClosed", "Multi-factor authentication required.");
+            }
+
+            await WriteAuditAsync(request, "PolicyEvaluated", "TokenGroupsUnavailableDenied", "AD tokenGroups unavailable while SID-targeted rules exist and user has no enrolled factors (fail-closed). Ensure service account is in Windows Authorization Access Group (S-1-5-32-560).", ct);
+            return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], "TokenGroupsUnavailableFailClosed", "Authentication denied: directory security group lookup incomplete.");
+        }
+
         var matchedRule = FindMatchingRule(rules, adUser);
         if (matchedRule is null)
         {
@@ -129,6 +151,68 @@ public sealed class PolicyEngine : IPolicyEngine
         return new PolicyEvaluationResult(PolicyDecision.RequireMfa, completionMode, availableFactors, matchedRule.Name, "Multi-factor authentication required.");
     }
 
+    public static bool IsSidGroupTarget(string? targetAdGroup) =>
+        !string.IsNullOrWhiteSpace(targetAdGroup) && SidRegex.IsMatch(targetAdGroup.Trim());
+
+    /// <summary>
+    /// Normalizes RFC 4514 Distinguished Names by trimming whitespace around unescaped commas and '=' signs
+    /// while preserving escaped characters (e.g. "\," inside a CN).
+    /// </summary>
+    public static string NormalizeDistinguishedName(string? dn)
+    {
+        if (string.IsNullOrWhiteSpace(dn))
+            return string.Empty;
+
+        string trimmed = dn.Trim();
+        var segments = new List<string>();
+        var current = new System.Text.StringBuilder(trimmed.Length);
+        bool escaped = false;
+
+        foreach (char c in trimmed)
+        {
+            if (escaped)
+            {
+                current.Append(c);
+                escaped = false;
+                continue;
+            }
+            if (c == '\\')
+            {
+                current.Append(c);
+                escaped = true;
+                continue;
+            }
+            if (c == ',')
+            {
+                segments.Add(NormalizeRdn(current.ToString()));
+                current.Clear();
+                continue;
+            }
+            current.Append(c);
+        }
+        segments.Add(NormalizeRdn(current.ToString()));
+        return string.Join(",", segments);
+    }
+
+    private static string NormalizeRdn(string rdn)
+    {
+        string t = rdn.Trim();
+        int eqIdx = -1;
+        bool escaped = false;
+        for (int i = 0; i < t.Length; i++)
+        {
+            if (escaped) { escaped = false; continue; }
+            if (t[i] == '\\') { escaped = true; continue; }
+            if (t[i] == '=') { eqIdx = i; break; }
+        }
+        if (eqIdx <= 0)
+            return t;
+
+        string attr = t[..eqIdx].Trim();
+        string val = t[(eqIdx + 1)..].Trim();
+        return $"{attr}={val}";
+    }
+
     /// <summary>
     /// Validates that a policy group selector is unambiguous: wildcard ('*' or empty),
     /// an AD security group SID ('S-1-5-...'), or a full Distinguished Name ('CN=...,DC=...').
@@ -146,9 +230,10 @@ public sealed class PolicyEngine : IPolicyEngine
         if (SidRegex.IsMatch(trimmed))
             return true;
 
+        string normalizedDn = NormalizeDistinguishedName(trimmed);
         // Require full Distinguished Name anchored to a domain partition (CN=...,DC=...)
-        if (trimmed.StartsWith("CN=", StringComparison.OrdinalIgnoreCase) &&
-            trimmed.Contains(",DC=", StringComparison.OrdinalIgnoreCase))
+        if (normalizedDn.StartsWith("CN=", StringComparison.OrdinalIgnoreCase) &&
+            normalizedDn.Contains(",DC=", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -156,8 +241,25 @@ public sealed class PolicyEngine : IPolicyEngine
         return false;
     }
 
+    public static string NormalizeGroupTarget(string? targetAdGroup)
+    {
+        if (string.IsNullOrWhiteSpace(targetAdGroup))
+            return "*";
+
+        string trimmed = targetAdGroup.Trim();
+        if (trimmed == "*" || SidRegex.IsMatch(trimmed))
+            return trimmed.ToUpperInvariant();
+
+        return NormalizeDistinguishedName(trimmed);
+    }
+
     private static DomainPolicyRule? FindMatchingRule(IReadOnlyList<DomainPolicyRule> orderedRules, AdUserInfo adUser)
     {
+        string normalizedUserDn = NormalizeDistinguishedName(adUser.DistinguishedName);
+        var normalizedUserGroups = adUser.MemberOfGroups
+            .Select(g => SidRegex.IsMatch(g.Trim()) ? g.Trim() : NormalizeDistinguishedName(g))
+            .ToArray();
+
         foreach (var rule in orderedRules)
         {
             string targetGroup = rule.TargetAdGroup?.Trim() ?? string.Empty;
@@ -173,11 +275,21 @@ public sealed class PolicyEngine : IPolicyEngine
             }
             else
             {
-                groupMatch = adUser.MemberOfGroups.Any(g => g.Equals(targetGroup, StringComparison.OrdinalIgnoreCase));
+                string normTarget = SidRegex.IsMatch(targetGroup) ? targetGroup : NormalizeDistinguishedName(targetGroup);
+                groupMatch = normalizedUserGroups.Any(g => g.Equals(normTarget, StringComparison.OrdinalIgnoreCase));
             }
 
-            bool ouMatch = string.IsNullOrWhiteSpace(rule.TargetOuDn)
-                || (adUser.DistinguishedName?.EndsWith(rule.TargetOuDn.Trim(), StringComparison.OrdinalIgnoreCase) == true);
+            bool ouMatch;
+            if (string.IsNullOrWhiteSpace(rule.TargetOuDn))
+            {
+                ouMatch = true;
+            }
+            else
+            {
+                string normTargetOu = NormalizeDistinguishedName(rule.TargetOuDn);
+                ouMatch = !string.IsNullOrEmpty(normalizedUserDn)
+                    && normalizedUserDn.EndsWith(normTargetOu, StringComparison.OrdinalIgnoreCase);
+            }
 
             if (groupMatch && ouMatch)
                 return rule;

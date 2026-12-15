@@ -436,8 +436,8 @@ public static class AdminRoutes
         // SuperAdmin-only routes (domain policies, machine revocation, admin accounts)
         adminSuper.MapPost("/policies", async (PolicyUpsertRequest body, IPolicyRepository policies, CancellationToken ct) =>
         {
-            string targetGroup = LogSanitizer.Sanitize(body.TargetAdGroup, 256);
-            if (!PolicyEngine.IsValidGroupTarget(targetGroup))
+            string rawGroup = LogSanitizer.Sanitize(body.TargetAdGroup, 256);
+            if (!PolicyEngine.IsValidGroupTarget(rawGroup))
             {
                 return Results.BadRequest(new
                 {
@@ -445,12 +445,17 @@ public static class AdminRoutes
                 });
             }
 
+            string normalizedGroup = PolicyEngine.NormalizeGroupTarget(rawGroup);
+            string? normalizedOu = string.IsNullOrWhiteSpace(body.TargetOuDn)
+                ? null
+                : PolicyEngine.NormalizeDistinguishedName(LogSanitizer.Sanitize(body.TargetOuDn, 512));
+
             var rule = new DomainPolicyRule
             {
                 Name = LogSanitizer.Sanitize(body.Name, 128),
                 Priority = body.Priority,
-                TargetAdGroup = string.IsNullOrWhiteSpace(targetGroup) ? "*" : targetGroup,
-                TargetOuDn = string.IsNullOrWhiteSpace(body.TargetOuDn) ? null : LogSanitizer.Sanitize(body.TargetOuDn, 512),
+                TargetAdGroup = normalizedGroup,
+                TargetOuDn = normalizedOu,
                 RequireForLogon = body.RequireForLogon,
                 RequireForUnlock = body.RequireForUnlock,
                 RequireForRdp = body.RequireForRdp,
@@ -468,8 +473,8 @@ public static class AdminRoutes
 
         adminSuper.MapPut("/policies/{id:guid}", async (Guid id, PolicyUpsertRequest body, IPolicyRepository policies, CancellationToken ct) =>
         {
-            string targetGroup = LogSanitizer.Sanitize(body.TargetAdGroup, 256);
-            if (!PolicyEngine.IsValidGroupTarget(targetGroup))
+            string rawGroup = LogSanitizer.Sanitize(body.TargetAdGroup, 256);
+            if (!PolicyEngine.IsValidGroupTarget(rawGroup))
             {
                 return Results.BadRequest(new
                 {
@@ -482,8 +487,10 @@ public static class AdminRoutes
 
             rule.Name = LogSanitizer.Sanitize(body.Name, 128);
             rule.Priority = body.Priority;
-            rule.TargetAdGroup = string.IsNullOrWhiteSpace(targetGroup) ? "*" : targetGroup;
-            rule.TargetOuDn = string.IsNullOrWhiteSpace(body.TargetOuDn) ? null : LogSanitizer.Sanitize(body.TargetOuDn, 512);
+            rule.TargetAdGroup = PolicyEngine.NormalizeGroupTarget(rawGroup);
+            rule.TargetOuDn = string.IsNullOrWhiteSpace(body.TargetOuDn)
+                ? null
+                : PolicyEngine.NormalizeDistinguishedName(LogSanitizer.Sanitize(body.TargetOuDn, 512));
             rule.RequireForLogon = body.RequireForLogon;
             rule.RequireForUnlock = body.RequireForUnlock;
             rule.RequireForRdp = body.RequireForRdp;

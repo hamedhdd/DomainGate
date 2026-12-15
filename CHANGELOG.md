@@ -2,6 +2,12 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.5] - 2026-12-15
+
+### Fixed
+- **Timezone-Safe KDS Root Key Maturity Check, `-24h` Backdate & Auto-Retry (`ProvisionGmsaStep`, `Install-DomainGateDC.ps1`):** Fixed a subtle UTC vs. local-time comparison and 10h+5m KDS L0 interval boundary issue where `Get-KdsRootKey` could treat an immature key as active or `AddHours(-10)` could land inside the 10-hour + 5-minute clock-skew window. Both installers now explicitly import the `Kds` module, compare `EffectiveTime.ToUniversalTime() <= UtcNow.AddHours(-11)`, backdate single-DC lab keys by `-24h` (`AddHours(-24)`), wait 3 seconds for `kdssvc` to load the key, and retry `New-ADServiceAccount` up to 3 times on `Key does not exist` (`-2146893811`).
+- **Clean CLIXML Wrapped Footer Stripping (`PowerShellErrorFormatter`):** Stopped collecting error lines at the first `At line:` / `+ CategoryInfo` / `+ FullyQualifiedErrorId` footer line so wrapped continuation fragments (`tion`, `viceAccount`) never leak into wizard log messages.
+
 ## [1.3.4] - 2026-12-15
 
 ### Added

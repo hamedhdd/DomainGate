@@ -789,7 +789,7 @@ public sealed class SetupEngineTests : IDisposable
     }
 
     [Fact]
-    public void PowerShellErrorFormatter_Strips_CliXml_Progress_And_Extracts_Clean_Error()
+    public void PowerShellErrorFormatter_Strips_CliXml_Progress_And_Wrapped_Footer_Lines()
     {
         const string sampleCliXml =
             "#< CLIXML\r\n" +
@@ -798,18 +798,18 @@ public sealed class SetupEngineTests : IDisposable
             "<S S=\"Error\">New-ADServiceAccount : Key does not exist_x000D__x000A_</S>" +
             "<S S=\"Error\">At line:1 char:263_x000D__x000A_</S>" +
             "<S S=\"Error\">+ ... ot $acct) { New-ADServiceAccount ..._x000D__x000A_</S>" +
-            "<S S=\"Error\">    + FullyQualifiedErrorId : ActiveDirectoryServer:-2146893811,NewADServiceAccount_x000D__x000A_</S>" +
+            "<S S=\"Error\">    + CategoryInfo : NotSpecified, ADExcep_x000D__x000A_</S>" +
+            "<S S=\"Error\">   tion_x000D__x000A_</S>" +
+            "<S S=\"Error\">    + FullyQualifiedErrorId : ActiveDirectoryServer:-2146893811,NewADSer_x000D__x000A_</S>" +
+            "<S S=\"Error\">   viceAccount_x000D__x000A_</S>" +
             "</Objs>";
 
         string cleaned = PowerShellErrorFormatter.CleanStderr(sampleCliXml);
-        Assert.Contains("New-ADServiceAccount : Key does not exist", cleaned);
-        Assert.DoesNotContain("CLIXML", cleaned);
-        Assert.DoesNotContain("<Objs", cleaned);
-        Assert.DoesNotContain("Loading Active Directory module", cleaned);
+        Assert.Equal("New-ADServiceAccount : Key does not exist", cleaned);
     }
 
     [Fact]
-    public async Task ProvisionGmsaStep_AutoInits_KdsRootKey_On_SingleDc_And_Cleans_CliXml_Errors()
+    public async Task ProvisionGmsaStep_AutoInits_Backdated24h_KdsRootKey_With_UtcCheck_And_Retry()
     {
         var runner = new FakeProcessRunner();
         var step = new ProvisionGmsaStep(runner);
@@ -829,8 +829,10 @@ public sealed class SetupEngineTests : IDisposable
         Assert.True(encIdx >= 0);
         string decodedScript = Encoding.Unicode.GetString(Convert.FromBase64String(psCall.Args[encIdx + 1]));
         Assert.Contains("$ProgressPreference='SilentlyContinue'", decodedScript);
-        Assert.Contains("Get-KdsRootKey", decodedScript);
-        Assert.Contains("Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))", decodedScript);
+        Assert.Contains("Import-Module Kds", decodedScript);
+        Assert.Contains("EffectiveTime.ToUniversalTime() -le $readyCutoffUtc", decodedScript);
+        Assert.Contains("Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))", decodedScript);
+        Assert.Contains("Start-Sleep -Seconds 3", decodedScript);
         Assert.Contains("$dcCount -le 1", decodedScript);
     }
 }

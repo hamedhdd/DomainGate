@@ -60,12 +60,21 @@ public static class PowerShellErrorFormatter
             if (errorLines.Count > 0)
             {
                 string combined = string.Concat(errorLines).Trim();
-                // Return the concise headline + details without excessive PowerShell stack frames
-                var firstLines = combined
-                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                    .Where(l => !l.TrimStart().StartsWith('+') && !l.TrimStart().StartsWith("At line:", StringComparison.OrdinalIgnoreCase))
-                    .Take(3);
-                string summary = string.Join(" ", firstLines.Select(l => l.Trim()));
+                // Keep only the actual error message lines before PowerShell's "At line:" / "+ CategoryInfo" footer
+                var cleanLines = new List<string>();
+                foreach (string rawLine in combined.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string trimmed = rawLine.Trim();
+                    if (trimmed.StartsWith("At line:", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.StartsWith("+ CategoryInfo", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.StartsWith("+ FullyQualifiedErrorId", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.StartsWith('+'))
+                    {
+                        break;
+                    }
+                    cleanLines.Add(trimmed);
+                }
+                string summary = string.Join(" ", cleanLines.Take(3));
                 return string.IsNullOrWhiteSpace(summary) ? combined : summary;
             }
         }
@@ -251,18 +260,31 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
             "$ErrorActionPreference='Stop'",
             "$ProgressPreference='SilentlyContinue'",
             "Import-Module ActiveDirectory",
+            "Import-Module Kds -ErrorAction SilentlyContinue",
             $"$name = {SetupInputValidation.EscapePsSingleQuoted(gmsaName)}",
             $"$fqdn = {SetupInputValidation.EscapePsSingleQuoted(options.ListenFqdn.Trim())}",
             $"$hostComp = {SetupInputValidation.EscapePsSingleQuoted(hostComputer)}",
             "$acct = Get-ADServiceAccount -Filter \"Name -eq '$name'\" -ErrorAction SilentlyContinue",
             "if (-not $acct) { " +
-                "$activeKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $_.EffectiveTime -le (Get-Date) }); " +
-                "if ($activeKds.Count -eq 0) { " +
-                    "$dcCount = @(Get-ADDomainController -Filter *).Count; " +
-                    "if ($dcCount -le 1) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10)) | Out-Null } " +
-                    "else { throw 'No active AD KDS Root Key exists in this multi-DC forest. Run Add-KdsRootKey -EffectiveImmediately (10h replication) or Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10)) on a DC, or switch Service Account to NT SERVICE\\DomainGateAuthServer.' } " +
+                "$dcCount = @(Get-ADDomainController -Filter *).Count; " +
+                "$readyCutoffUtc = [DateTime]::UtcNow.AddHours(-11); " +
+                "$readyKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $_.EffectiveTime.ToUniversalTime() -le $readyCutoffUtc }); " +
+                "$addedKds = $false; " +
+                "if ($readyKds.Count -eq 0) { " +
+                    "if ($dcCount -le 1) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null; $addedKds = $true; Start-Sleep -Seconds 3 } " +
+                    "else { throw 'No mature AD KDS Root Key exists in this multi-DC forest. Run Add-KdsRootKey -EffectiveImmediately (10h replication) or Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) on a DC, or switch Service Account to NT SERVICE\\DomainGateAuthServer.' } " +
                 "}; " +
-                "New-ADServiceAccount -Name $name -DNSHostName $fqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null " +
+                "for ($attempt = 1; $attempt -le 3; $attempt++) { " +
+                    "try { New-ADServiceAccount -Name $name -DNSHostName $fqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null; break } " +
+                    "catch { " +
+                        "$isNoKey = ($_.Exception.Message -match 'Key does not exist') -or ($_.FullyQualifiedErrorId -match '-2146893811'); " +
+                        "if ($isNoKey -and $dcCount -le 1 -and $attempt -lt 3) { " +
+                            "if (-not $addedKds) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null; $addedKds = $true }; " +
+                            "Start-Sleep -Seconds 3; continue " +
+                        "}; " +
+                        "throw " +
+                    "} " +
+                "} " +
             "}",
             "Install-ADServiceAccount -Identity $name",
             "if (-not (Test-ADServiceAccount -Identity $name)) { throw \"gMSA '$name' failed Test-ADServiceAccount on $hostComp.\" }"
@@ -275,7 +297,7 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
             string cleanErr = PowerShellErrorFormatter.CleanStderr(res.StandardError);
             if (string.IsNullOrWhiteSpace(cleanErr)) cleanErr = res.StandardOutput.Trim();
             return new InstallStepResult(StepId, StepName, false, false,
-                $"gMSA provisioning failed: {cleanErr} (Tip: On a fresh forest run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))', or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'.)", []);
+                $"gMSA provisioning failed: {cleanErr} (Tip: On a fresh DC run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))', wait 5s, and retry; or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'.)", []);
         }
 
         return new InstallStepResult(StepId, StepName, true, false,

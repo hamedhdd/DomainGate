@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.4 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.5 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -265,6 +265,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.5'),
         (Join-Path $repoRoot 'out\publish\server-1.3.4'),
         (Join-Path $repoRoot 'out\publish\server-1.3.3'),
         (Join-Path $repoRoot 'out\publish\server-1.3.2'),
@@ -313,18 +314,36 @@ if ($ProvisionGmsa -and $ServiceAccount.EndsWith('$')) {
     } else {
         $ProgressPreference = 'SilentlyContinue'
         Import-Module ActiveDirectory
+        Import-Module Kds -ErrorAction SilentlyContinue
         if (-not (Get-ADServiceAccount -Filter "Name -eq '$gmsaName'" -ErrorAction SilentlyContinue)) {
-            $activeKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $_.EffectiveTime -le (Get-Date) })
-            if ($activeKds.Count -eq 0) {
-                $dcCount = @(Get-ADDomainController -Filter *).Count
+            $dcCount = @(Get-ADDomainController -Filter *).Count
+            $readyCutoffUtc = [DateTime]::UtcNow.AddHours(-11)
+            $readyKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $_.EffectiveTime.ToUniversalTime() -le $readyCutoffUtc })
+            $addedKds = $false
+            if ($readyKds.Count -eq 0) {
                 if ($dcCount -le 1) {
-                    Write-Host 'No active KDS Root Key found in this single-DC forest; initializing KDS Root Key for immediate gMSA use...' -ForegroundColor Yellow
-                    Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10)) | Out-Null
+                    Write-Host 'No mature KDS Root Key found in this single-DC forest; initializing backdated (-24h) KDS Root Key for immediate gMSA use...' -ForegroundColor Yellow
+                    Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null
+                    $addedKds = $true
+                    Start-Sleep -Seconds 3
                 } else {
-                    throw "No active AD KDS Root Key exists in this multi-DC forest. Run 'Add-KdsRootKey -EffectiveImmediately' (10h replication) or 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))' in a lab, or use -ServiceAccount 'NT SERVICE\DomainGateAuthServer'."
+                    throw "No mature AD KDS Root Key exists in this multi-DC forest. Run 'Add-KdsRootKey -EffectiveImmediately' (10h replication) or 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))' in a lab, or use -ServiceAccount 'NT SERVICE\DomainGateAuthServer'."
                 }
             }
-            New-ADServiceAccount -Name $gmsaName -DNSHostName $ListenFqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                    New-ADServiceAccount -Name $gmsaName -DNSHostName $ListenFqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null
+                    break
+                } catch {
+                    $isNoKey = ($_.Exception.Message -match 'Key does not exist') -or ($_.FullyQualifiedErrorId -match '-2146893811')
+                    if ($isNoKey -and $dcCount -le 1 -and $attempt -lt 3) {
+                        if (-not $addedKds) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null; $addedKds = $true }
+                        Start-Sleep -Seconds 3
+                        continue
+                    }
+                    throw
+                }
+            }
         }
         Install-ADServiceAccount -Identity $gmsaName
         if (-not (Test-ADServiceAccount -Identity $gmsaName)) { throw "gMSA '$gmsaName' failed Test-ADServiceAccount on $hostComp." }

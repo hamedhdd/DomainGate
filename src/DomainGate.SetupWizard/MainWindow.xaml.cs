@@ -141,6 +141,10 @@ public partial class MainWindow : Window
         DeploySysvolCheck.IsChecked = _discovery.SysvolReachable;
         CreateGpoCheck.IsChecked = _discovery.HasGroupPolicyModule;
         CreateAdGroupsCheck.IsChecked = _discovery.HasActiveDirectoryModule;
+        ServiceAccountBox.Text = _discovery.IsDomainController
+            ? $@"{_discovery.NetBiosDomain}\gmsa-domaingate$"
+            : @"NT SERVICE\DomainGateAuthServer";
+        ProvisionGmsaCheck.IsChecked = _discovery.IsDomainController && _discovery.HasActiveDirectoryModule;
         DryRunCheck.IsChecked = !_discovery.IsElevatedAdmin;
     }
 
@@ -219,7 +223,9 @@ public partial class MainWindow : Window
     private WizardInstallOptions BuildOptions()
     {
         var selectedCert = CertCombo.SelectedItem as TlsCertificateCandidate;
+        bool generateLabCert = CreateLabCertCheck.IsChecked == true;
         string admxDir = DiscoverSiblingFolder(AppContext.BaseDirectory, [@"deploy\gpo", "gpo"]);
+        string haKey = (RevealHaKeyCheck.IsChecked == true ? HaKeyPlainBox.Text : HaKeyPasswordBox.Password).Trim();
 
         return new WizardInstallOptions
         {
@@ -229,11 +235,11 @@ public partial class MainWindow : Window
             MsiSourcePath = DiscoverMsiSource(AppContext.BaseDirectory),
             ListenFqdn = ListenFqdnBox.Text.Trim(),
             Port = int.TryParse(HttpsPortBox.Text.Trim(), out int port) ? port : 8443,
-            TlsCertThumbprint = selectedCert?.Thumbprint ?? string.Empty,
-            CreateLabSelfSignedCert = CreateLabCertCheck.IsChecked == true,
+            TlsCertThumbprint = generateLabCert ? string.Empty : (selectedCert?.Thumbprint ?? string.Empty),
+            CreateLabSelfSignedCert = generateLabCert,
             DatabaseProvider = (DbProviderCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Sqlite",
             DatabaseConnectionString = DbConnStrBox.Text.Trim(),
-            HaMasterKeyBase64 = HaKeyBox.Text.Trim(),
+            HaMasterKeyBase64 = haKey,
             AdMode = (AdModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Ldaps",
             DomainControllerFqdn = DcFqdnBox.Text.Trim(),
             LdapsPort = int.TryParse(LdapsPortBox.Text.Trim(), out int lp) ? lp : 636,
@@ -243,6 +249,7 @@ public partial class MainWindow : Window
             BootstrapAdminUser = BootstrapAdminBox.Text.Trim(),
             InstallWindowsService = InstallServiceCheck.IsChecked == true,
             ServiceAccount = ServiceAccountBox.Text.Trim(),
+            ProvisionGmsa = ProvisionGmsaCheck.IsChecked == true,
             ConfigureFirewall = ConfigureFirewallCheck.IsChecked == true,
             DeploySysvolAdmx = DeploySysvolCheck.IsChecked == true,
             SysvolPolicyDefinitionsPath = SysvolTargetBox.Text.Trim(),
@@ -264,6 +271,7 @@ public partial class MainWindow : Window
         sb.AppendLine($"AD Integration    : {opt.AdMode} ({opt.DomainControllerFqdn}:{opt.LdapsPort}, {opt.NetBiosDomain} / {opt.BaseDn})");
         sb.AppendLine($"TLS Certificate   : {(string.IsNullOrWhiteSpace(opt.TlsCertThumbprint) ? (opt.CreateLabSelfSignedCert ? "Generate Lab ECDSA P-256" : "MISSING") : opt.TlsCertThumbprint)}");
         sb.AppendLine($"Database          : {opt.DatabaseProvider}");
+        sb.AppendLine($"HA Cluster Key    : {(string.IsNullOrWhiteSpace(opt.HaMasterKeyBase64) ? "Single-node auto-generated DPAPI (data\\master.key.dpapi)" : "Supplied 32-byte key -> DPAPI sealed in data\\master.key.dpapi")}");
         sb.AppendLine($"Windows Service   : {(opt.InstallWindowsService ? $"{opt.ServiceName} ({opt.ServiceAccount})" : "Skipped")}");
         sb.AppendLine($"Firewall (Domain) : {(opt.ConfigureFirewall ? $"Allow TCP {opt.Port} (Domain profile only)" : "Skipped")}");
         sb.AppendLine($"SYSVOL ADMX/ADML  : {(opt.DeploySysvolAdmx ? opt.SysvolPolicyDefinitionsPath : "Skipped")}");
@@ -323,7 +331,37 @@ public partial class MainWindow : Window
 
     private void GenHaKeyBtn_Click(object sender, RoutedEventArgs e)
     {
-        HaKeyBox.Text = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        string generated = SetupOrchestrator.GenerateHaMasterKeyBase64();
+        HaKeyPasswordBox.Password = generated;
+        HaKeyPlainBox.Text = generated;
+    }
+
+    private void CopyHaKeyBtn_Click(object sender, RoutedEventArgs e)
+    {
+        string key = (RevealHaKeyCheck.IsChecked == true ? HaKeyPlainBox.Text : HaKeyPasswordBox.Password).Trim();
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            Clipboard.SetText(key);
+        }
+    }
+
+    private void RevealHaKeyCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (HaKeyPasswordBox is null || HaKeyPlainBox is null) return;
+        bool reveal = RevealHaKeyCheck.IsChecked == true;
+        if (reveal)
+        {
+            HaKeyPlainBox.Text = HaKeyPasswordBox.Password;
+            HaKeyPasswordBox.Visibility = Visibility.Collapsed;
+            HaKeyPlainBox.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            HaKeyPasswordBox.Password = HaKeyPlainBox.Text;
+            HaKeyPlainBox.Clear();
+            HaKeyPlainBox.Visibility = Visibility.Collapsed;
+            HaKeyPasswordBox.Visibility = Visibility.Visible;
+        }
     }
 
     private async void RunInstallBtn_Click(object sender, RoutedEventArgs e)

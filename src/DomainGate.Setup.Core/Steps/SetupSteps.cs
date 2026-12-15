@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using DomainGate.Setup.Core.Interfaces;
 using DomainGate.Setup.Core.Models;
+using DomainGate.Setup.Core.Services;
 
 namespace DomainGate.Setup.Core.Steps;
 
@@ -27,8 +28,62 @@ internal static class SetupInputValidation
 }
 
 /// <summary>
-/// Step 1: Copies DomainGate.Server binaries to InstallDirectory and hardens NTFS ACLs on data\
-/// so only SYSTEM, Administrators, and the service account can access the SQLite DB / DPAPI master key.
+/// Step 0 (Optional): Idempotently provisions and installs a dedicated least-privilege Active Directory gMSA
+/// (e.g. CORP\gmsa-domaingate$) before NTFS ACLs and Windows Service registration run.
+/// </summary>
+public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
+{
+    public string StepId => "provision-gmsa";
+    public string StepName => "Provision dedicated AD Group Managed Service Account (gMSA)";
+    public bool ShouldRun(WizardInstallOptions options) =>
+        options.ProvisionGmsa
+        && !string.IsNullOrWhiteSpace(options.ServiceAccount)
+        && options.ServiceAccount.Trim().EndsWith('$');
+
+    public async Task<InstallStepResult> ExecuteAsync(WizardInstallOptions options, CancellationToken ct = default)
+    {
+        string rawAcct = options.ServiceAccount.Trim();
+        string sam = rawAcct.Contains('\\') ? rawAcct[(rawAcct.LastIndexOf('\\') + 1)..] : rawAcct;
+        string gmsaName = sam.TrimEnd('$');
+
+        if (!SetupInputValidation.IsSafeAdName(gmsaName) || gmsaName.Length > 15)
+            return new InstallStepResult(StepId, StepName, false, false, $"Invalid gMSA name '{gmsaName}' (must be <= 15 alphanumeric/hyphen characters).", []);
+        if (!SetupInputValidation.IsSafeHost(options.ListenFqdn))
+            return new InstallStepResult(StepId, StepName, false, false, "Invalid Listen FQDN for gMSA DNSHostName.", []);
+
+        string hostComputer = Environment.MachineName + "$";
+        if (options.DryRun)
+        {
+            return new InstallStepResult(StepId, StepName, true, false,
+                $"[Dry-Run] Would ensure AD gMSA '{gmsaName}' exists, authorize '{hostComputer}' to retrieve its managed password, and run Install-ADServiceAccount.", []);
+        }
+
+        string script = string.Join("; ", [
+            "$ErrorActionPreference='Stop'",
+            "Import-Module ActiveDirectory",
+            $"$name = {SetupInputValidation.EscapePsSingleQuoted(gmsaName)}",
+            $"$fqdn = {SetupInputValidation.EscapePsSingleQuoted(options.ListenFqdn.Trim())}",
+            $"$hostComp = {SetupInputValidation.EscapePsSingleQuoted(hostComputer)}",
+            "$acct = Get-ADServiceAccount -Filter \"Name -eq '$name'\" -ErrorAction SilentlyContinue",
+            "if (-not $acct) { New-ADServiceAccount -Name $name -DNSHostName $fqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null }",
+            "Install-ADServiceAccount -Identity $name",
+            "if (-not (Test-ADServiceAccount -Identity $name)) { throw \"gMSA '$name' failed Test-ADServiceAccount on $hostComp.\" }"
+        ]);
+
+        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        var res = await runner.RunAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], ct);
+        if (res.ExitCode != 0)
+            return new InstallStepResult(StepId, StepName, false, false, $"gMSA provisioning failed (ensure AD KDS Root Key exists via Add-KdsRootKey and RSAT ActiveDirectory module is installed): {res.StandardError}", []);
+
+        return new InstallStepResult(StepId, StepName, true, false,
+            $"Verified and installed AD gMSA '{rawAcct}' on '{hostComputer}'.", []);
+    }
+}
+
+/// <summary>
+/// Step 1: Hardens NTFS ACLs on both InstallDirectory (ReadAndExecute for service account; zero Users/Authenticated Users access)
+/// and data\ (Modify for service account), copies DomainGate.Server binaries, and seals any supplied HA cluster master key
+/// via Windows DPAPI into data\master.key.dpapi (never plaintext Registry Environment).
 /// </summary>
 public sealed class CopyServerBinariesAndHardenAclStep : ISetupStep
 {
@@ -39,10 +94,19 @@ public sealed class CopyServerBinariesAndHardenAclStep : ISetupStep
     public Task<InstallStepResult> ExecuteAsync(WizardInstallOptions options, CancellationToken ct = default)
     {
         var warnings = new List<string>();
+        if (ServiceAccountSidResolver.IsSharedNetworkService(options.ServiceAccount))
+        {
+            warnings.Add("NT AUTHORITY\\NetworkService is shared with other Windows services and acts as the host/DC computer account on the network. Use a dedicated AD gMSA (recommended on Domain Controllers) or NT SERVICE\\DomainGateAuthServer.");
+        }
+
+        string dataDir = Path.Combine(options.InstallDirectory, "data");
         if (options.DryRun)
         {
+            string haNote = string.IsNullOrWhiteSpace(options.HaMasterKeyBase64)
+                ? string.Empty
+                : " and seal the 32-byte HA cluster master key into DPAPI-encrypted data\\master.key.dpapi";
             return Task.FromResult(new InstallStepResult(StepId, StepName, true, false,
-                $"[Dry-Run] Would copy server files from '{options.ServerSourceDirectory}' to '{options.InstallDirectory}' and lock down '{Path.Combine(options.InstallDirectory, "data")}' ACLs to SYSTEM, Administrators, and '{options.ServiceAccount}'.",
+                $"[Dry-Run] Would harden '{options.InstallDirectory}' (SYSTEM/Admins Full, '{options.ServiceAccount}' ReadAndExecute), copy server files from '{options.ServerSourceDirectory}', lock down '{dataDir}' (Modify for '{options.ServiceAccount}'){haNote}.",
                 warnings));
         }
 
@@ -52,15 +116,45 @@ public sealed class CopyServerBinariesAndHardenAclStep : ISetupStep
                 $"Server source directory not found: '{options.ServerSourceDirectory}'.", warnings));
         }
 
+        bool isElevated = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+
         Directory.CreateDirectory(options.InstallDirectory);
+        if (isElevated)
+        {
+            // Harden BEFORE copying binaries/config so inherited C:\ Authenticated Users / Users ACEs are stripped with zero TOCTOU window
+            NtfsAclHardener.HardenInstallDirectory(options.InstallDirectory, options.ServiceAccount, warnings);
+        }
+
         CopyDirectoryRecursive(options.ServerSourceDirectory, options.InstallDirectory);
 
-        string dataDir = Path.Combine(options.InstallDirectory, "data");
         Directory.CreateDirectory(dataDir);
-        HardenDataDirectoryAcl(dataDir, options.ServiceAccount, warnings);
+        if (isElevated)
+        {
+            NtfsAclHardener.HardenDataDirectory(dataDir, options.ServiceAccount, warnings);
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.HaMasterKeyBase64))
+        {
+            try
+            {
+                string keyPath = DpapiMasterKeySealer.SealToDataDirectory(dataDir, options.HaMasterKeyBase64);
+                warnings.Add($"Sealed HA cluster master key with Windows DPAPI into '{keyPath}'. Back up the Base64 HA key offline for additional HA nodes.");
+            }
+            catch (ArgumentException ex)
+            {
+                return Task.FromResult(new InstallStepResult(StepId, StepName, false, false, ex.Message, warnings));
+            }
+        }
+
+        if (!isElevated)
+        {
+            // Non-elevated test context: harden child data\ first, then parent install root (data\ is protected so inheritance won't overwrite it)
+            NtfsAclHardener.HardenDataDirectory(dataDir, options.ServiceAccount, warnings);
+            NtfsAclHardener.HardenInstallDirectory(options.InstallDirectory, options.ServiceAccount, warnings);
+        }
 
         return Task.FromResult(new InstallStepResult(StepId, StepName, true, false,
-            $"Installed server binaries to '{options.InstallDirectory}' and restricted '{dataDir}' ACLs.", warnings));
+            $"Installed server binaries to '{options.InstallDirectory}' with protected NTFS ACLs on both install root (ReadAndExecute) and data\\ (Modify).", warnings));
     }
 
     private static void CopyDirectoryRecursive(string sourceDir, string targetDir)
@@ -82,40 +176,16 @@ public sealed class CopyServerBinariesAndHardenAclStep : ISetupStep
         }
     }
 
-    public static void HardenDataDirectoryAcl(string dataDir, string serviceAccount, List<string> warnings)
-    {
-        var dirInfo = new DirectoryInfo(dataDir);
-        var sec = dirInfo.GetAccessControl();
-        sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+    public static void HardenInstallDirectoryAcl(string installDir, string serviceAccount, List<string> warnings) =>
+        NtfsAclHardener.HardenInstallDirectory(installDir, serviceAccount, warnings);
 
-        foreach (FileSystemAccessRule rule in sec.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-            sec.RemoveAccessRule(rule);
-
-        var flags = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-        sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, flags, PropagationFlags.None, AccessControlType.Allow));
-        sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, flags, PropagationFlags.None, AccessControlType.Allow));
-
-        if (!string.IsNullOrWhiteSpace(serviceAccount) &&
-            !serviceAccount.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase) &&
-            !serviceAccount.Equals(@"NT AUTHORITY\SYSTEM", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                var ntAcct = new NTAccount(serviceAccount);
-                sec.AddAccessRule(new FileSystemAccessRule(ntAcct, FileSystemRights.Modify, flags, PropagationFlags.None, AccessControlType.Allow));
-            }
-            catch (IdentityNotMappedException)
-            {
-                warnings.Add($"Could not resolve service account '{serviceAccount}' to SID; grant Modify permission on '{dataDir}' manually if using a custom gMSA.");
-            }
-        }
-
-        dirInfo.SetAccessControl(sec);
-    }
+    public static void HardenDataDirectoryAcl(string dataDir, string serviceAccount, List<string> warnings) =>
+        NtfsAclHardener.HardenDataDirectory(dataDir, serviceAccount, warnings);
 }
 
 /// <summary>
-/// Step 2: Validates or creates TLS certificate and writes hardened appsettings.Production.json.
+/// Step 2: Validates or creates TLS certificate (trusting lab certs in LocalMachine\Root),
+/// grants private-key Read ACL to the service account, and writes thumbprint-pinned appsettings.Production.json.
 /// </summary>
 public sealed class WriteServerConfigStep(ICertificateInspector certInspector) : ISetupStep
 {
@@ -131,32 +201,31 @@ public sealed class WriteServerConfigStep(ICertificateInspector certInspector) :
         if (options.Port is < 1 or > 65535)
             return new InstallStepResult(StepId, StepName, false, false, "Port must be between 1 and 65535.", warnings);
 
-        string thumbprint = options.TlsCertThumbprint.Trim().Replace(" ", "").ToUpperInvariant();
+        string thumbprint = options.TlsCertThumbprint.Trim().Replace(" ", "").Replace(":", "").ToUpperInvariant();
         if (options.CreateLabSelfSignedCert && string.IsNullOrWhiteSpace(thumbprint))
         {
             if (options.DryRun)
             {
                 thumbprint = "<NEW-LAB-ECDSA-P256-CERT>";
-                warnings.Add("Lab self-signed certificate selected (dev/test only).");
+                warnings.Add("Lab self-signed certificate selected (will install public cert into LocalMachine\\Root so strict AllowInvalid=false passes in lab).");
             }
             else
             {
-                var created = certInspector.CreateLabSelfSignedCertificate(options.ListenFqdn);
+                var created = certInspector.CreateLabSelfSignedCertificate(options.ListenFqdn, System.Security.Cryptography.X509Certificates.StoreLocation.LocalMachine, installToTrustedRoot: true);
                 thumbprint = created.Thumbprint;
-                warnings.Add($"Generated lab-only self-signed ECDSA P-256 certificate ({thumbprint}). Replace with an AD CS CA certificate for production.");
+                warnings.Add($"Generated lab-only self-signed ECDSA P-256 certificate ({thumbprint}) and trusted its public cert in LocalMachine\\Root. Replace with an AD CS CA certificate in production.");
             }
         }
 
         if (string.IsNullOrWhiteSpace(thumbprint))
             return new InstallStepResult(StepId, StepName, false, false, "A valid TLS certificate thumbprint (or lab cert generation) is required for HTTPS.", warnings);
 
-        var certConfig = new Dictionary<string, object?>
+        if (!options.DryRun)
         {
-            ["Subject"] = options.ListenFqdn,
-            ["Store"] = "My",
-            ["Location"] = "LocalMachine",
-            ["AllowInvalid"] = false
-        };
+            var aclRes = certInspector.GrantPrivateKeyReadAccess(thumbprint, options.ServiceAccount);
+            if (!aclRes.Succeeded)
+                warnings.Add(aclRes.Message);
+        }
 
         var configObj = new Dictionary<string, object?>
         {
@@ -170,17 +239,7 @@ public sealed class WriteServerConfigStep(ICertificateInspector certInspector) :
                 }
             },
             ["AllowedHosts"] = "*",
-            ["Kestrel"] = new Dictionary<string, object?>
-            {
-                ["Endpoints"] = new Dictionary<string, object?>
-                {
-                    ["Https"] = new Dictionary<string, object?>
-                    {
-                        ["Url"] = $"https://0.0.0.0:{options.Port}",
-                        ["Certificate"] = certConfig
-                    }
-                }
-            },
+            ["Urls"] = "",
             ["Database"] = new Dictionary<string, object?>
             {
                 ["Provider"] = options.DatabaseProvider,
@@ -198,7 +257,15 @@ public sealed class WriteServerConfigStep(ICertificateInspector certInspector) :
             },
             ["DomainGate"] = new Dictionary<string, object?>
             {
-                ["BootstrapAdminUser"] = string.IsNullOrWhiteSpace(options.BootstrapAdminUser) ? "secadmin" : options.BootstrapAdminUser.Trim().ToLowerInvariant()
+                ["BootstrapAdminUser"] = string.IsNullOrWhiteSpace(options.BootstrapAdminUser) ? "secadmin" : options.BootstrapAdminUser.Trim().ToLowerInvariant(),
+                ["Tls"] = new Dictionary<string, object?>
+                {
+                    ["ListenPort"] = options.Port,
+                    ["CertificateThumbprint"] = thumbprint,
+                    ["StoreName"] = "My",
+                    ["StoreLocation"] = "LocalMachine",
+                    ["AllowInvalid"] = false
+                }
             }
         };
 
@@ -206,7 +273,7 @@ public sealed class WriteServerConfigStep(ICertificateInspector certInspector) :
         if (options.DryRun)
         {
             return new InstallStepResult(StepId, StepName, true, false,
-                $"[Dry-Run] Would write '{configPath}' for https://{options.ListenFqdn}:{options.Port} (Cert {thumbprint}, AD Mode={options.AdMode}, DB={options.DatabaseProvider}).", warnings);
+                $"[Dry-Run] Would grant TLS private-key Read ACL to '{options.ServiceAccount}' and write '{configPath}' pinned to exact thumbprint '{thumbprint}' for https://{options.ListenFqdn}:{options.Port} (AD Mode={options.AdMode}, DB={options.DatabaseProvider}).", warnings);
         }
 
         Directory.CreateDirectory(options.InstallDirectory);
@@ -214,12 +281,13 @@ public sealed class WriteServerConfigStep(ICertificateInspector certInspector) :
         await File.WriteAllTextAsync(configPath, json, Encoding.UTF8, ct);
 
         return new InstallStepResult(StepId, StepName, true, false,
-            $"Wrote hardened Kestrel TLS + LDAPS config to '{configPath}'.", warnings);
+            $"Wrote thumbprint-pinned HTTPS TLS ({thumbprint}) + LDAPS config to '{configPath}'.", warnings);
     }
 }
 
 /// <summary>
-/// Step 3: Registers/updates and starts DomainGateAuthServer Windows Service with auto-restart recovery.
+/// Step 3: Registers/updates and starts DomainGateAuthServer Windows Service with explicit service identity,
+/// unrestricted service SID, auto-restart recovery, and legacy plaintext registry key cleanup.
 /// </summary>
 public sealed class InstallWindowsServiceStep(IProcessRunner runner) : ISetupStep
 {
@@ -235,60 +303,117 @@ public sealed class InstallWindowsServiceStep(IProcessRunner runner) : ISetupSte
         if (options.DryRun)
         {
             return new InstallStepResult(StepId, StepName, true, false,
-                $"[Dry-Run] Would install/start Windows Service '{options.ServiceName}' pointing to '{exePath}' under '{options.ServiceAccount}'.", warnings);
+                $"[Dry-Run] Would install/update Windows Service '{options.ServiceName}' pointing to '{exePath}' under '{options.ServiceAccount}' with unrestricted service SID and auto-recovery.", warnings);
         }
 
         if (!File.Exists(exePath))
             return new InstallStepResult(StepId, StepName, false, false, $"Service executable not found: '{exePath}'.", warnings);
 
-        // Stop if already installed
+        var accountArgs = BuildServiceAccountArguments(options.ServiceAccount, warnings);
+
         bool exists = ServiceController.GetServices().Any(s => s.ServiceName.Equals(options.ServiceName, StringComparison.OrdinalIgnoreCase));
         if (exists)
         {
             await runner.RunAsync("sc.exe", ["stop", options.ServiceName], ct);
             await Task.Delay(1200, ct);
-            await runner.RunAsync("sc.exe", ["config", options.ServiceName, "binPath=", exePath, "start=", "auto"], ct);
+
+            var cfgArgs = new List<string>
+            {
+                "config", options.ServiceName,
+                "binPath=", exePath,
+                "start=", "auto",
+                "DisplayName=", "DomainGate MFA Authentication Server"
+            };
+            cfgArgs.AddRange(accountArgs);
+            var cfgRes = await runner.RunAsync("sc.exe", cfgArgs, ct);
+            if (cfgRes.ExitCode != 0)
+                return new InstallStepResult(StepId, StepName, false, false, $"sc.exe config failed: {cfgRes.StandardOutput} {cfgRes.StandardError}", warnings);
         }
         else
         {
-            var args = new List<string>
+            var createArgs = new List<string>
             {
                 "create", options.ServiceName,
                 "binPath=", exePath,
                 "start=", "auto",
                 "DisplayName=", "DomainGate MFA Authentication Server"
             };
-            if (!string.IsNullOrWhiteSpace(options.ServiceAccount) &&
-                !options.ServiceAccount.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase))
-            {
-                args.Add("obj=");
-                args.Add(options.ServiceAccount);
-            }
-            var createRes = await runner.RunAsync("sc.exe", args, ct);
+            createArgs.AddRange(accountArgs);
+            var createRes = await runner.RunAsync("sc.exe", createArgs, ct);
             if (createRes.ExitCode != 0)
                 return new InstallStepResult(StepId, StepName, false, false, $"sc.exe create failed: {createRes.StandardOutput} {createRes.StandardError}", warnings);
         }
 
-        // Configure automatic restart on failure
+        // Enable dedicated per-service SID (S-1-5-80-...) and automatic crash recovery
+        await runner.RunAsync("sc.exe", ["sidtype", options.ServiceName, "unrestricted"], ct);
         await runner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000"], ct);
 
-        // If multi-node HA master key supplied, store scoped to this service's Registry Environment (HKLM\SYSTEM\...\Services\<name>)
-        if (!string.IsNullOrWhiteSpace(options.HaMasterKeyBase64))
-        {
-            using var svcKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{options.ServiceName}", writable: true);
-            if (svcKey is not null)
-            {
-                svcKey.SetValue("Environment", new[] { $"DOMAINGATE_MASTER_KEY_B64={options.HaMasterKeyBase64.Trim()}" }, Microsoft.Win32.RegistryValueKind.MultiString);
-            }
-            warnings.Add("Persisted HA cluster master key in service-scoped Registry Environment; back up offline securely.");
-        }
+        // Security remediation: scrub any legacy plaintext DOMAINGATE_MASTER_KEY_B64 from service Registry Environment
+        // (HKLM\SYSTEM\CurrentControlSet\Services\<name> is readable by BUILTIN\Users; HA key now lives DPAPI-sealed in data\master.key.dpapi).
+        ScrubLegacyPlaintextMasterKeyFromServiceRegistry(options.ServiceName, warnings);
 
         var startRes = await runner.RunAsync("sc.exe", ["start", options.ServiceName], ct);
         if (startRes.ExitCode != 0 && !startRes.StandardOutput.Contains("1056")) // 1056 = already running
             return new InstallStepResult(StepId, StepName, false, false, $"Failed to start service: {startRes.StandardOutput} {startRes.StandardError}", warnings);
 
         return new InstallStepResult(StepId, StepName, true, false,
-            $"Windows Service '{options.ServiceName}' installed, configured for auto-recovery, and started.", warnings);
+            $"Windows Service '{options.ServiceName}' configured under '{options.ServiceAccount}' with auto-recovery and started.", warnings);
+    }
+
+    public static List<string> BuildServiceAccountArguments(string? serviceAccount, List<string> warnings)
+    {
+        var args = new List<string>();
+        if (ServiceAccountSidResolver.IsSystemAccount(serviceAccount))
+        {
+            args.Add("obj=");
+            args.Add("LocalSystem");
+            return args;
+        }
+
+        string acct = serviceAccount!.Trim();
+        args.Add("obj=");
+        args.Add(acct);
+
+        if (ServiceAccountSidResolver.IsPasswordlessServiceAccount(acct))
+        {
+            // Required by sc.exe for NT SERVICE\<name>, gMSA (DOMAIN\acct$), NetworkService, and LocalService
+            args.Add("password=");
+            args.Add(string.Empty);
+        }
+        else
+        {
+            warnings.Add($"Service account '{acct}' is not a gMSA or virtual account; configure its service password manually in services.msc or migrate to a gMSA.");
+        }
+
+        return args;
+    }
+
+    private static void ScrubLegacyPlaintextMasterKeyFromServiceRegistry(string serviceName, List<string> warnings)
+    {
+        try
+        {
+            using var svcKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}", writable: true);
+            if (svcKey?.GetValue("Environment") is string[] existing && existing.Length > 0)
+            {
+                var filtered = existing
+                    .Where(line => !line.StartsWith("DOMAINGATE_MASTER_KEY_B64=", StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+
+                if (filtered.Length != existing.Length)
+                {
+                    if (filtered.Length == 0)
+                        svcKey.DeleteValue("Environment", throwOnMissingValue: false);
+                    else
+                        svcKey.SetValue("Environment", filtered, Microsoft.Win32.RegistryValueKind.MultiString);
+
+                    warnings.Add("Removed legacy plaintext DOMAINGATE_MASTER_KEY_B64 from service Registry Environment (now stored DPAPI-protected in ACL-restricted data\\master.key.dpapi).");
+                }
+            }
+        }
+        catch
+        {
+            // Non-fatal if key does not exist (e.g. unit test fake runner)
+        }
     }
 }
 

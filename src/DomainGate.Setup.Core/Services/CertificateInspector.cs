@@ -1,4 +1,5 @@
 using System.Formats.Asn1;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using DomainGate.Setup.Core.Interfaces;
@@ -11,10 +12,13 @@ namespace DomainGate.Setup.Core.Services;
 /// - Rejects expired or not-yet-valid certificates
 /// - Requires RSA >= 2048-bit or ECDSA >= 256-bit (P-256+)
 /// - Rejects MD5 and SHA-1 signature algorithms
-/// - Detects self-signed certificates and validates DNS Subject Alternative Names (SANs)
+/// - Enforces Server Authentication EKU (1.3.6.1.5.5.7.3.1) when EKU extension is present
+/// - Validates DNS Subject Alternative Names (SANs) against the configured Listen FQDN
+/// - Detects self-signed certificates, optionally trusts lab certs in Root, and grants private-key read ACLs
 /// </summary>
 public sealed class CertificateInspector : ICertificateInspector
 {
+    private const string ServerAuthEkuOid = "1.3.6.1.5.5.7.3.1";
     private readonly TimeProvider _timeProvider;
 
     public CertificateInspector(TimeProvider? timeProvider = null)
@@ -34,13 +38,14 @@ public sealed class CertificateInspector : ICertificateInspector
         var (keyAlg, keySizeBits, weakKey) = InspectPublicKey(cert);
         string sigAlg = cert.SignatureAlgorithm.FriendlyName ?? cert.SignatureAlgorithm.Value ?? "Unknown";
         bool isSelfSigned = IsSelfSignedCertificate(cert);
+        bool hasServerAuthEku = CheckServerAuthEku(cert);
 
-        // Self-signed root/dev certs are still audited for weak algorithms; leaf/intermediate SHA-1/MD5 is always weak.
         bool weakSig = sigAlg.Contains("md5", StringComparison.OrdinalIgnoreCase)
                     || sigAlg.Contains("sha1", StringComparison.OrdinalIgnoreCase)
                     || sigAlg.Contains("sha-1", StringComparison.OrdinalIgnoreCase);
 
         var sans = ExtractDnsSans(cert);
+        bool matchesFqdn = true;
         var issues = new List<string>();
 
         if (!cert.HasPrivateKey)
@@ -53,15 +58,25 @@ public sealed class CertificateInspector : ICertificateInspector
             issues.Add($"Weak public key ({keyAlg} {keySizeBits}-bit). Minimum is RSA 2048-bit or ECDSA P-256.");
         if (weakSig)
             issues.Add($"Insecure signature algorithm '{sigAlg}'. Must use SHA-2 family (SHA-256+).");
+        if (!hasServerAuthEku)
+            issues.Add("Missing TLS Server Authentication EKU (1.3.6.1.5.5.7.3.1).");
+
+        if (!string.IsNullOrWhiteSpace(expectedFqdn))
+        {
+            if (sans.Count == 0)
+            {
+                matchesFqdn = false;
+                issues.Add($"Missing DNS Subject Alternative Name (SAN) extension for '{expectedFqdn}'.");
+            }
+            else if (!sans.Any(s => MatchesDnsName(s, expectedFqdn.Trim())))
+            {
+                matchesFqdn = false;
+                issues.Add($"SAN entries ({string.Join(", ", sans)}) do not match '{expectedFqdn}'.");
+            }
+        }
+
         if (isSelfSigned)
             issues.Add("Self-signed certificate (acceptable for lab/dev only; use AD CS Enterprise CA in production).");
-
-        if (!string.IsNullOrWhiteSpace(expectedFqdn) && sans.Count > 0)
-        {
-            bool sanMatch = sans.Any(s => MatchesDnsName(s, expectedFqdn.Trim()));
-            if (!sanMatch)
-                issues.Add($"SAN entries ({string.Join(", ", sans)}) do not match '{expectedFqdn}'.");
-        }
 
         return new TlsCertificateCandidate(
             cert.Thumbprint.ToUpperInvariant(),
@@ -79,7 +94,9 @@ public sealed class CertificateInspector : ICertificateInspector
             isNotYetValid,
             weakKey,
             weakSig,
-            issues);
+            issues,
+            hasServerAuthEku,
+            matchesFqdn);
     }
 
     public IReadOnlyList<TlsCertificateCandidate> ListLocalMachineCertificates(string? expectedFqdn = null)
@@ -109,8 +126,13 @@ public sealed class CertificateInspector : ICertificateInspector
 
     /// <summary>
     /// Creates an ECDSA P-256 / SHA-256 lab-only certificate with exact DNS SAN and Server Authentication EKU.
+    /// Installs private+public cert in StoreName.My, and optionally installs the public-only cert into StoreName.Root
+    /// so Kestrel (AllowInvalid=false) and strict TLS health checks validate the chain cleanly in lab setups.
     /// </summary>
-    public TlsCertificateCandidate CreateLabSelfSignedCertificate(string dnsFqdn, StoreLocation storeLocation = StoreLocation.LocalMachine)
+    public TlsCertificateCandidate CreateLabSelfSignedCertificate(
+        string dnsFqdn,
+        StoreLocation storeLocation = StoreLocation.LocalMachine,
+        bool installToTrustedRoot = true)
     {
         if (string.IsNullOrWhiteSpace(dnsFqdn))
             throw new ArgumentException("DNS FQDN is required.", nameof(dnsFqdn));
@@ -122,7 +144,7 @@ public sealed class CertificateInspector : ICertificateInspector
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
         req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
-            new OidCollection { new("1.3.6.1.5.5.7.3.1") }, // Server Authentication
+            new OidCollection { new(ServerAuthEkuOid) },
             critical: false));
 
         var sanBuilder = new SubjectAlternativeNameBuilder();
@@ -133,7 +155,6 @@ public sealed class CertificateInspector : ICertificateInspector
         var now = _timeProvider.GetUtcNow();
         using var ephemeral = req.CreateSelfSigned(now.AddMinutes(-5), now.AddDays(365));
 
-        // Re-import with PersistKeySet + MachineKeySet so Kestrel Windows Service can read the private key
         byte[] pfxBytes = ephemeral.Export(X509ContentType.Pfx);
         X509KeyStorageFlags flags = storeLocation == StoreLocation.LocalMachine
             ? X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.PersistKeySet
@@ -143,11 +164,136 @@ public sealed class CertificateInspector : ICertificateInspector
         CryptographicOperations.ZeroMemory(pfxBytes);
         persisted.FriendlyName = $"DomainGate Lab TLS ({cleanFqdn})";
 
-        using var store = new X509Store(StoreName.My, storeLocation);
-        store.Open(OpenFlags.ReadWrite);
-        store.Add(persisted);
+        using (var myStore = new X509Store(StoreName.My, storeLocation))
+        {
+            myStore.Open(OpenFlags.ReadWrite);
+            myStore.Add(persisted);
+        }
+
+        if (installToTrustedRoot)
+        {
+            // Public certificate ONLY (zero private key) added to Trusted Root so strict AllowInvalid=false passes in lab
+            using var publicOnly = X509CertificateLoader.LoadCertificate(persisted.RawData);
+            publicOnly.FriendlyName = $"DomainGate Lab TLS Root ({cleanFqdn})";
+            using var rootStore = new X509Store(StoreName.Root, storeLocation);
+            rootStore.Open(OpenFlags.ReadWrite);
+            var existing = rootStore.Certificates.Find(X509FindType.FindByThumbprint, publicOnly.Thumbprint, validOnly: false);
+            if (existing.Count == 0)
+            {
+                rootStore.Add(publicOnly);
+            }
+        }
 
         return Inspect(persisted, cleanFqdn);
+    }
+
+    /// <summary>
+    /// Grants NTFS Read access on the Windows CNG / CSP machine private key file for the selected certificate
+    /// to the configured Windows Service account (gMSA or NT SERVICE\DomainGateAuthServer), preventing
+    /// 'Keyset does not exist' errors during Kestrel TLS handshakes.
+    /// </summary>
+    public PrivateKeyAclResult GrantPrivateKeyReadAccess(
+        string thumbprint,
+        string serviceAccount,
+        StoreLocation storeLocation = StoreLocation.LocalMachine)
+    {
+        if (ServiceAccountSidResolver.IsSystemAccount(serviceAccount))
+            return new PrivateKeyAclResult(true, "Service runs as SYSTEM; private key read access already granted.");
+
+        string normalized = thumbprint.Trim().Replace(" ", "").Replace(":", "").ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(normalized))
+            return new PrivateKeyAclResult(false, "Certificate thumbprint is empty.");
+
+        var sid = ServiceAccountSidResolver.TryResolve(serviceAccount);
+        if (sid is null)
+            return new PrivateKeyAclResult(false, $"Could not resolve service account '{serviceAccount}' to a SID to grant TLS private-key read permission.");
+
+        using var store = new X509Store(StoreName.My, storeLocation);
+        store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+        var found = store.Certificates.Find(X509FindType.FindByThumbprint, normalized, validOnly: false);
+        if (found.Count == 0)
+            return new PrivateKeyAclResult(false, $"Certificate '{normalized}' not found in {storeLocation}\\My.");
+
+        using var cert = found[0];
+        string? keyFilePath = TryResolvePrivateKeyFilePath(cert, storeLocation);
+        if (string.IsNullOrWhiteSpace(keyFilePath) || !File.Exists(keyFilePath))
+        {
+            return new PrivateKeyAclResult(false,
+                $"Located certificate '{normalized}' but could not locate an on-disk CNG/CSP private key file (may be HSM/TPM KSP). Grant private-key Read permission to '{serviceAccount}' manually.");
+        }
+
+        var fileInfo = new FileInfo(keyFilePath);
+        var acl = fileInfo.GetAccessControl();
+        acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.Read, AccessControlType.Allow));
+        fileInfo.SetAccessControl(acl);
+
+        return new PrivateKeyAclResult(true,
+            $"Granted Read access on TLS private key '{Path.GetFileName(keyFilePath)}' to '{serviceAccount}' ({sid.Value}).",
+            keyFilePath);
+    }
+
+    public static string? TryResolvePrivateKeyFilePath(X509Certificate2 cert, StoreLocation storeLocation = StoreLocation.LocalMachine)
+    {
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        string[] cngDirs = storeLocation == StoreLocation.LocalMachine
+            ? [Path.Combine(programData, "Microsoft", "Crypto", "Keys"), Path.Combine(programData, "Microsoft", "Crypto", "SystemKeys")]
+            : [Path.Combine(appData, "Microsoft", "Crypto", "Keys")];
+
+        using (var rsa = cert.GetRSAPrivateKey())
+        {
+            if (rsa is RSACng rsaCng && !string.IsNullOrWhiteSpace(rsaCng.Key.UniqueName))
+            {
+                foreach (var dir in cngDirs)
+                {
+                    string candidate = Path.Combine(dir, rsaCng.Key.UniqueName);
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+            if (rsa is RSACryptoServiceProvider rsaCsp)
+            {
+                string unique = rsaCsp.CspKeyContainerInfo.UniqueKeyContainerName;
+                if (!string.IsNullOrWhiteSpace(unique))
+                {
+                    string cspDir = storeLocation == StoreLocation.LocalMachine
+                        ? Path.Combine(programData, "Microsoft", "Crypto", "RSA", "MachineKeys")
+                        : Path.Combine(appData, "Microsoft", "Crypto", "RSA");
+                    string candidate = Path.Combine(cspDir, unique);
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+        }
+
+        using (var ecdsa = cert.GetECDsaPrivateKey())
+        {
+            if (ecdsa is ECDsaCng ecCng && !string.IsNullOrWhiteSpace(ecCng.Key.UniqueName))
+            {
+                foreach (var dir in cngDirs)
+                {
+                    string candidate = Path.Combine(dir, ecCng.Key.UniqueName);
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool CheckServerAuthEku(X509Certificate2 cert)
+    {
+        foreach (var ext in cert.Extensions)
+        {
+            if (ext is X509EnhancedKeyUsageExtension eku && eku.EnhancedKeyUsages.Count > 0)
+            {
+                foreach (Oid oid in eku.EnhancedKeyUsages)
+                {
+                    if (string.Equals(oid.Value, ServerAuthEkuOid, StringComparison.Ordinal))
+                        return true;
+                }
+                return false; // EKU extension present, but does NOT authorize TLS Server Authentication
+            }
+        }
+        return true; // No EKU extension => unconstrained per RFC 5280
     }
 
     private static (string Alg, int Bits, bool Weak) InspectPublicKey(X509Certificate2 cert)
@@ -188,7 +334,7 @@ public sealed class CertificateInspector : ICertificateInspector
         var list = new List<string>();
         foreach (var ext in cert.Extensions)
         {
-            if (ext.Oid?.Value != "2.5.29.17") continue; // Subject Alternative Name
+            if (ext.Oid?.Value != "2.5.29.17") continue;
             try
             {
                 var reader = new AsnReader(ext.RawData, AsnEncodingRules.DER);

@@ -1,11 +1,15 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.0 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.1 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
-  Automates AD domain detection, LDAPS (636) pre-flight testing, audited TLS certificate selection,
-  DomainGateAuthServer Windows Service installation, NTFS ACL hardening, Domain-profile Firewall rule,
-  SYSVOL ADMX/ADML deployment, unlinked GPO creation, AD security group creation, and MSI staging.
+  Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
+  audited TLS certificate selection (including Server Auth EKU and DNS SAN validation),
+  exact thumbprint-pinned HTTPS configuration, private-key Read ACL grant for the service account,
+  NTFS ACL hardening on BOTH the install root (ReadAndExecute) and data\ (Modify),
+  DPAPI-sealed HA cluster master key storage in data\master.key.dpapi (never plaintext Registry),
+  DomainGateAuthServer Windows Service setup, Domain-profile Firewall rule, SYSVOL ADMX/ADML deployment,
+  unlinked Fail-Closed GPO creation, AD security group creation, and MSI staging.
 #>
 [CmdletBinding()]
 param(
@@ -20,6 +24,7 @@ param(
     [switch]$CreateLabCert,
     [ValidateSet('Sqlite', 'SqlServer', 'Postgres')][string]$DatabaseProvider = 'Sqlite',
     [string]$DatabaseConnectionString = '',
+    [string]$HaMasterKeyBase64 = '',
     [string]$AdMode = 'Ldaps',
     [string]$DomainControllerFqdn = '',
     [int]$LdapsPort = 636,
@@ -27,7 +32,8 @@ param(
     [string]$NetBiosDomain = '',
     [string]$DnsDomainName = '',
     [string]$BootstrapAdminUser = 'secadmin',
-    [string]$ServiceAccount = 'NT AUTHORITY\NetworkService',
+    [string]$ServiceAccount = '',
+    [switch]$ProvisionGmsa,
     [string]$GpoName = 'DomainGate MFA Policy',
     [string]$MsiStagingDir = '',
     [switch]$SkipSysvolAdmx,
@@ -38,6 +44,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Security
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot  = Resolve-Path (Join-Path $scriptDir '..\..')
@@ -53,7 +60,68 @@ function Write-Section([string]$Title) {
     Write-Host "=== $Title ===" -ForegroundColor Cyan
 }
 
-function Test-ValidTlsCert([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert) {
+function Resolve-ServiceAccountSid([string]$Account) {
+    if ([string]::IsNullOrWhiteSpace($Account) -or $Account -ieq 'LocalSystem' -or $Account -ieq 'NT AUTHORITY\SYSTEM') {
+        return New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    }
+    $trimmed = $Account.Trim()
+    if ($trimmed.StartsWith('NT SERVICE\', [StringComparison]::OrdinalIgnoreCase)) {
+        $svcName = $trimmed.Substring('NT SERVICE\'.Length).Trim().ToUpperInvariant()
+        $utf16 = [System.Text.Encoding]::Unicode.GetBytes($svcName)
+        $sha1 = [System.Security.Cryptography.SHA1]::Create()
+        try {
+            $hash = $sha1.ComputeHash($utf16)
+        } finally {
+            $sha1.Dispose()
+        }
+        $subs = for ($i = 0; $i -lt 5; $i++) { [BitConverter]::ToUInt32($hash, $i * 4) }
+        return New-Object System.Security.Principal.SecurityIdentifier("S-1-5-80-$($subs -join '-')")
+    }
+    try {
+        $nt = New-Object System.Security.Principal.NTAccount($trimmed)
+        return $nt.Translate([System.Security.Principal.SecurityIdentifier])
+    } catch {
+        return $null
+    }
+}
+
+function Set-ProtectedDirectoryAcl([string]$Path, [string]$Account, [System.Security.AccessControl.FileSystemRights]$ServiceRights) {
+    New-Item -ItemType Directory -Force -Path $Path | Out-Null
+    $acl = Get-Acl -Path $Path
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($existing in @($acl.Access)) { $null = $acl.RemoveAccessRule($existing) }
+
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    $prop    = [System.Security.AccessControl.PropagationFlags]::None
+    $allow   = [System.Security.AccessControl.AccessControlType]::Allow
+
+    $sysSid   = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
+
+    if ($Account -and $Account -ine 'LocalSystem' -and $Account -ine 'NT AUTHORITY\SYSTEM') {
+        $svcSid = Resolve-ServiceAccountSid $Account
+        if ($svcSid) {
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($svcSid, $ServiceRights, $inherit, $prop, $allow)))
+        } else {
+            Write-Warning "Could not resolve '$Account' to a SID; grant $ServiceRights on '$Path' manually after gMSA provisioning."
+        }
+    }
+    Set-Acl -Path $Path -AclObject $acl
+}
+
+function Test-DnsNameMatch([string]$San, [string]$Fqdn) {
+    if ($San -ieq $Fqdn) { return $true }
+    if ($San.StartsWith('*.') -and $Fqdn.Contains('.')) {
+        $suffix = $San.Substring(1)
+        $parent = $Fqdn.Substring($Fqdn.IndexOf('.'))
+        return ($parent -ieq $suffix)
+    }
+    return $false
+}
+
+function Test-ValidTlsCert([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert, [string]$ExpectedFqdn) {
     $issues = @()
     $now = [DateTimeOffset]::UtcNow
     if (-not $Cert.HasPrivateKey) { $issues += 'Missing private key' }
@@ -73,13 +141,87 @@ function Test-ValidTlsCert([System.Security.Cryptography.X509Certificates.X509Ce
         $issues += 'Unsupported public key algorithm'
     }
 
+    # Check Server Authentication EKU (1.3.6.1.5.5.7.3.1) when EKU extension is present
+    $ekuExt = $Cert.Extensions | Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] } | Select-Object -First 1
+    if ($ekuExt -and $ekuExt.EnhancedKeyUsages.Count -gt 0) {
+        $hasServerAuth = $false
+        foreach ($oid in $ekuExt.EnhancedKeyUsages) {
+            if ($oid.Value -eq '1.3.6.1.5.5.7.3.1') { $hasServerAuth = $true; break }
+        }
+        if (-not $hasServerAuth) { $issues += 'Missing TLS Server Authentication EKU (1.3.6.1.5.5.7.3.1)' }
+    }
+
+    # Validate DNS SAN against expected Listen FQDN
+    $dnsSans = @()
+    $sanExt = $Cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' } | Select-Object -First 1
+    if ($sanExt) {
+        $formatted = $sanExt.Format($true)
+        foreach ($line in ($formatted -split "`r?`n")) {
+            if ($line -match 'DNS Name=([^\s,]+)') { $dnsSans += $Matches[1].Trim() }
+        }
+    }
+    if ($ExpectedFqdn) {
+        if ($dnsSans.Count -eq 0) {
+            $issues += "Missing DNS SAN extension for '$ExpectedFqdn'"
+        } else {
+            $matched = $false
+            foreach ($s in $dnsSans) { if (Test-DnsNameMatch $s $ExpectedFqdn) { $matched = $true; break } }
+            if (-not $matched) { $issues += "SANs ($($dnsSans -join ', ')) do not match '$ExpectedFqdn'" }
+        }
+    }
+
     return [PSCustomObject]@{
         Thumbprint = $Cert.Thumbprint.ToUpperInvariant()
         Subject    = $Cert.Subject
         NotAfter   = $Cert.NotAfter.ToString('yyyy-MM-dd')
         SigAlg     = $sig
+        DnsSans    = ($dnsSans -join ', ')
         IsValid    = ($issues.Count -eq 0)
         Issues     = ($issues -join '; ')
+    }
+}
+
+function Grant-CertPrivateKeyReadAcl([string]$Thumbprint, [string]$Account) {
+    if (-not $Account -or $Account -ieq 'LocalSystem' -or $Account -ieq 'NT AUTHORITY\SYSTEM') { return }
+    $svcSid = Resolve-ServiceAccountSid $Account
+    if (-not $svcSid) {
+        Write-Warning "Could not resolve '$Account' to grant TLS private-key Read access; grant manually in certlm.msc."
+        return
+    }
+
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('My', 'LocalMachine')
+    try {
+        $store.Open('ReadOnly')
+        $found = $store.Certificates.Find([System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint, $Thumbprint, $false)
+        if ($found.Count -eq 0) { Write-Warning "Certificate '$Thumbprint' not found in LocalMachine\My for private-key ACL grant."; return }
+        $cert = $found[0]
+
+        $keyPath = $null
+        $cngDirs = @("$env:ProgramData\Microsoft\Crypto\Keys", "$env:ProgramData\Microsoft\Crypto\SystemKeys")
+        $rsaPriv = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+        if ($rsaPriv -is [System.Security.Cryptography.RSACng] -and $rsaPriv.Key.UniqueName) {
+            foreach ($d in $cngDirs) { $p = Join-Path $d $rsaPriv.Key.UniqueName; if (Test-Path $p) { $keyPath = $p; break } }
+        } elseif ($rsaPriv -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+            $p = Join-Path "$env:ProgramData\Microsoft\Crypto\RSA\MachineKeys" $rsaPriv.CspKeyContainerInfo.UniqueKeyContainerName
+            if (Test-Path $p) { $keyPath = $p }
+        }
+        if (-not $keyPath) {
+            $ecPriv = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($cert)
+            if ($ecPriv -is [System.Security.Cryptography.ECDsaCng] -and $ecPriv.Key.UniqueName) {
+                foreach ($d in $cngDirs) { $p = Join-Path $d $ecPriv.Key.UniqueName; if (Test-Path $p) { $keyPath = $p; break } }
+            }
+        }
+
+        if ($keyPath -and (Test-Path $keyPath)) {
+            $acl = Get-Acl -Path $keyPath
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($svcSid, [System.Security.AccessControl.FileSystemRights]::Read, [System.Security.AccessControl.AccessControlType]::Allow)))
+            Set-Acl -Path $keyPath -AclObject $acl
+            Write-Host "Granted TLS private-key Read ACL to '$Account' ($($svcSid.Value))." -ForegroundColor Green
+        } else {
+            Write-Warning "Could not locate on-disk CNG/CSP private key file for '$Thumbprint' (possibly HSM/TPM KSP); grant private-key Read access to '$Account' manually."
+        }
+    } finally {
+        $store.Close()
     }
 }
 
@@ -96,6 +238,7 @@ if ($Uninstall) {
     & sc.exe delete DomainGateAuthServer | Out-Null
     & netsh.exe advfirewall firewall delete rule "name=$ruleName" | Out-Null
     Write-Host "Service DomainGateAuthServer and firewall rule removed. Data directory '$InstallDir\data' was preserved." -ForegroundColor Green
+    Write-Host "If a lab-only self-signed certificate was installed, remove it from Cert:\LocalMachine\My and Cert:\LocalMachine\Root when decommissioning." -ForegroundColor Yellow
     return
 }
 
@@ -115,11 +258,14 @@ if (-not $DomainControllerFqdn) { $DomainControllerFqdn = $detectedFqdn }
 if (-not $DnsDomainName)        { $DnsDomainName = if ($detectedDnsDomain) { $detectedDnsDomain } else { 'corp.local' } }
 if (-not $NetBiosDomain)        { $NetBiosDomain = $detectedNetBios }
 if (-not $BaseDn)               { $BaseDn = $detectedBaseDn }
+if (-not $ServiceAccount) {
+    $ServiceAccount = if ($isDc) { "$NetBiosDomain\gmsa-domaingate$" } else { 'NT SERVICE\DomainGateAuthServer' }
+}
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.1'),
         (Join-Path $repoRoot 'out\publish\server-1.3.0'),
-        (Join-Path $repoRoot 'out\publish\server-1.2.2'),
         (Join-Path $repoRoot 'out\publish\server'),
         (Join-Path $repoRoot 'src\DomainGate.Server\bin\Release\net9.0')
     )
@@ -130,21 +276,44 @@ Write-Host "Host FQDN        : $detectedFqdn"
 Write-Host "Server Role      : $(if ($isDc) { 'Domain Controller (Tier-0)' } else { 'Server / Workstation' })"
 Write-Host "Admin Elevation  : $isElevated"
 Write-Host "Detected Domain  : $NetBiosDomain ($DnsDomainName) [$BaseDn]"
+Write-Host "Service Account  : $ServiceAccount"
 
 if ($isDc) {
-    Write-Warning 'Running directly on a Tier-0 Domain Controller. Supported for small/lab domains; larger forests should host DomainGateAuthServer on a dedicated member server.'
+    Write-Warning 'Running directly on a Tier-0 Domain Controller. Supported for small/lab domains; larger forests should host DomainGateAuthServer on a dedicated member server with a dedicated gMSA.'
+}
+if ($ServiceAccount -match 'NetworkService|NETWORK SERVICE') {
+    Write-Warning 'NT AUTHORITY\NetworkService is shared with other Windows services and acts as the host/DC computer account on the network. Prefer a dedicated gMSA (CORP\gmsa-domaingate$) or NT SERVICE\DomainGateAuthServer.'
 }
 
 if (-not $NonInteractive) {
     $inFqdn = Read-Host "Auth Server HTTPS FQDN [$ListenFqdn]"; if ($inFqdn) { $ListenFqdn = $inFqdn.Trim() }
     $inPort = Read-Host "HTTPS Port [$Port]"; if ($inPort -match '^\d+$') { $Port = [int]$inPort }
     $inDir  = Read-Host "Install Directory [$InstallDir]"; if ($inDir) { $InstallDir = $inDir.Trim() }
+    $inSvc  = Read-Host "Service Account (gMSA or NT SERVICE\DomainGateAuthServer) [$ServiceAccount]"; if ($inSvc) { $ServiceAccount = $inSvc.Trim() }
     $inDc   = Read-Host "Domain Controller FQDN for LDAPS [$DomainControllerFqdn]"; if ($inDc) { $DomainControllerFqdn = $inDc.Trim() }
     $inBase = Read-Host "LDAP Base DN [$BaseDn]"; if ($inBase) { $BaseDn = $inBase.Trim() }
     $inMode = Read-Host "AD Mode (Ldaps or Local) [$AdMode]"; if ($inMode) { $AdMode = $inMode.Trim() }
 }
 
-# Step 2: TLS Certificate Audit
+# Optional Step 1b: Provision dedicated AD gMSA
+if ($ProvisionGmsa -and $ServiceAccount.EndsWith('$')) {
+    $sam = if ($ServiceAccount.Contains('\')) { $ServiceAccount.Split('\')[-1] } else { $ServiceAccount }
+    $gmsaName = $sam.TrimEnd('$')
+    $hostComp = "$($env:COMPUTERNAME)$"
+    if ($DryRun) {
+        Write-Host "[Dry-Run] Would ensure AD gMSA '$gmsaName' exists, authorize '$hostComp', and run Install-ADServiceAccount."
+    } else {
+        Import-Module ActiveDirectory
+        if (-not (Get-ADServiceAccount -Filter "Name -eq '$gmsaName'" -ErrorAction SilentlyContinue)) {
+            New-ADServiceAccount -Name $gmsaName -DNSHostName $ListenFqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null
+        }
+        Install-ADServiceAccount -Identity $gmsaName
+        if (-not (Test-ADServiceAccount -Identity $gmsaName)) { throw "gMSA '$gmsaName' failed Test-ADServiceAccount on $hostComp." }
+        Write-Host "Provisioned and verified AD gMSA '$ServiceAccount'." -ForegroundColor Green
+    }
+}
+
+# Step 2: TLS Certificate Audit (including EKU + DNS SAN)
 Write-Section 'Step 2/5 — TLS Certificate Audit (LocalMachine\My)'
 $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('My', 'LocalMachine')
 $validCerts = @()
@@ -152,100 +321,159 @@ try {
     $store.Open('ReadOnly')
     foreach ($c in $store.Certificates) {
         if ($c.HasPrivateKey) {
-            $audit = Test-ValidTlsCert $c
+            $audit = Test-ValidTlsCert $c $ListenFqdn
             if ($audit.IsValid) { $validCerts += $audit }
         }
     }
 } catch {} finally { $store.Close() }
 
-if ($validCerts.Count -gt 0 -and -not $TlsCertThumbprint) {
-    $validCerts | Format-Table Thumbprint, Subject, NotAfter, SigAlg -AutoSize
+if ($validCerts.Count -gt 0 -and -not $TlsCertThumbprint -and -not $CreateLabCert) {
+    $validCerts | Format-Table Thumbprint, Subject, DnsSans, NotAfter, SigAlg -AutoSize
     $TlsCertThumbprint = $validCerts[0].Thumbprint
     Write-Host "Selected valid TLS certificate: $TlsCertThumbprint ($($validCerts[0].Subject))" -ForegroundColor Green
 } elseif (-not $TlsCertThumbprint -and $CreateLabCert) {
     if ($DryRun) {
         $TlsCertThumbprint = '<DRY-RUN-LAB-CERT>'
-        Write-Host "[Dry-Run] Would generate self-signed ECDSA P-256 lab TLS certificate for $ListenFqdn."
+        Write-Host "[Dry-Run] Would generate self-signed ECDSA P-256 lab TLS certificate for $ListenFqdn and trust its public cert in LocalMachine\Root."
     } else {
-        $newCert = New-SelfSignedCertificate -DnsName $ListenFqdn, 'localhost' -CertStoreLocation 'Cert:\LocalMachine\My' -KeyAlgorithm ECDSA_nistP256 -HashAlgorithm SHA256 -FriendlyName "DomainGate Lab TLS ($ListenFqdn)" -NotAfter (Get-Date).AddYears(1)
+        $newCert = New-SelfSignedCertificate -DnsName $ListenFqdn, 'localhost' `
+            -CertStoreLocation 'Cert:\LocalMachine\My' `
+            -KeyAlgorithm ECDSA_nistP256 `
+            -HashAlgorithm SHA256 `
+            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.1') `
+            -FriendlyName "DomainGate Lab TLS ($ListenFqdn)" `
+            -NotAfter (Get-Date).AddYears(1)
         $TlsCertThumbprint = $newCert.Thumbprint.ToUpperInvariant()
-        Write-Warning "Generated lab-only self-signed ECDSA P-256 certificate ($TlsCertThumbprint). Use AD CS Enterprise CA in production."
+
+        # Install public-only certificate into LocalMachine\Root so Kestrel AllowInvalid=false passes cleanly in lab
+        $pubOnly = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$newCert.RawData)
+        $rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+        try {
+            $rootStore.Open('ReadWrite')
+            if ($rootStore.Certificates.Find([System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint, $TlsCertThumbprint, $false).Count -eq 0) {
+                $rootStore.Add($pubOnly)
+            }
+        } finally {
+            $rootStore.Close()
+            $pubOnly.Dispose()
+        }
+        Write-Warning "Generated lab-only self-signed ECDSA P-256 certificate ($TlsCertThumbprint) and trusted public cert in LocalMachine\Root. Use AD CS Enterprise CA in production."
     }
 }
 
-# Step 3: Copy Binaries, Harden ACL & Write appsettings.Production.json
-Write-Section 'Step 3/5 — Install Server Binaries, NTFS ACL Hardening & Configuration'
+if (-not $TlsCertThumbprint) {
+    throw "No valid TLS certificate matching '$ListenFqdn' with Server Auth EKU was found in LocalMachine\My. Enroll an AD CS Web Server cert, pass -TlsCertThumbprint, or pass -CreateLabCert for lab testing."
+}
+
+# Step 3: Harden Install Root & data\ ACLs, Copy Binaries, Seal HA Key & Write Thumbprint-Pinned Config
+Write-Section 'Step 3/5 — Install Server Binaries, NTFS ACL Hardening & Thumbprint-Pinned Config'
 $configObj = @{
     Logging = @{ LogLevel = @{ Default = 'Information'; 'Microsoft.AspNetCore' = 'Warning'; 'Microsoft.EntityFrameworkCore' = 'Warning' } }
     AllowedHosts = '*'
-    Kestrel = @{
-        Endpoints = @{
-            Https = @{
-                Url = "https://0.0.0.0:$Port"
-                Certificate = @{ Subject = $ListenFqdn; Store = 'My'; Location = 'LocalMachine'; AllowInvalid = $false }
-            }
-        }
-    }
+    Urls = ''
     Database = @{ Provider = $DatabaseProvider; ConnectionString = $DatabaseConnectionString }
     ActiveDirectory = @{
         Mode = $AdMode; DomainController = $DomainControllerFqdn; Port = $LdapsPort; BaseDn = $BaseDn
         DefaultDomain = $NetBiosDomain.ToUpperInvariant(); DnsDomainName = $DnsDomainName.ToLowerInvariant(); UseKerberosServiceAccount = $true
     }
-    DomainGate = @{ BootstrapAdminUser = $BootstrapAdminUser.ToLowerInvariant() }
+    DomainGate = @{
+        BootstrapAdminUser = $BootstrapAdminUser.ToLowerInvariant()
+        Tls = @{
+            ListenPort = $Port
+            CertificateThumbprint = $TlsCertThumbprint.Trim().Replace(' ', '').Replace(':', '').ToUpperInvariant()
+            StoreName = 'My'
+            StoreLocation = 'LocalMachine'
+            AllowInvalid = $false
+        }
+    }
 }
 
 if ($DryRun) {
+    Write-Host "[Dry-Run] Would harden '$InstallDir' NTFS ACL (SYSTEM/Admins Full, '$ServiceAccount' ReadAndExecute; stripping inherited Users/Authenticated Users)."
     Write-Host "[Dry-Run] Would copy server binaries from '$ServerSourceDir' -> '$InstallDir'."
-    Write-Host "[Dry-Run] Would harden '$InstallDir\data' NTFS ACL to SYSTEM, Administrators, and '$ServiceAccount'."
-    Write-Host "[Dry-Run] Would write '$InstallDir\appsettings.Production.json' for https://$ListenFqdn`:$Port (AD=$AdMode, DB=$DatabaseProvider)."
+    Write-Host "[Dry-Run] Would harden '$InstallDir\data' NTFS ACL (SYSTEM/Admins Full, '$ServiceAccount' Modify)."
+    if ($HaMasterKeyBase64) { Write-Host "[Dry-Run] Would seal 32-byte HA master key with DPAPI into '$InstallDir\data\master.key.dpapi'." }
+    Write-Host "[Dry-Run] Would grant TLS private-key Read ACL on '$TlsCertThumbprint' to '$ServiceAccount'."
+    Write-Host "[Dry-Run] Would write thumbprint-pinned '$InstallDir\appsettings.Production.json' for https://$ListenFqdn`:$Port (Cert=$TlsCertThumbprint, AD=$AdMode, DB=$DatabaseProvider)."
 } else {
     if (-not $isElevated) { throw 'Live installation requires Administrator privileges. Re-run elevated or pass -DryRun.' }
     if (-not $ServerSourceDir -or -not (Test-Path $ServerSourceDir)) { throw "Server source binaries not found at '$ServerSourceDir'." }
 
-    New-Item -ItemType Directory -Force -Path $InstallDir, (Join-Path $InstallDir 'data') | Out-Null
+    # Harden install root BEFORE copying files so inherited C:\ Authenticated Users / Users ACEs are stripped immediately
+    Set-ProtectedDirectoryAcl -Path $InstallDir -Account $ServiceAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
     Copy-Item -Path (Join-Path $ServerSourceDir '*') -Destination $InstallDir -Recurse -Force -Exclude 'appsettings.Production.json','data'
 
     $dataDir = Join-Path $InstallDir 'data'
-    $acl = Get-Acl -Path $dataDir
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.ResetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('NT AUTHORITY\SYSTEM', 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('BUILTIN\Administrators', 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-    if ($ServiceAccount -and $ServiceAccount -ne 'LocalSystem') {
-        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($ServiceAccount, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-    }
-    Set-Acl -Path $dataDir -AclObject $acl
+    Set-ProtectedDirectoryAcl -Path $dataDir -Account $ServiceAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::Modify)
 
+    if ($HaMasterKeyBase64) {
+        $rawKey = [Convert]::FromBase64String($HaMasterKeyBase64.Trim())
+        try {
+            if ($rawKey.Length -ne 32) { throw 'HaMasterKeyBase64 must decode to exactly 32 bytes.' }
+            $entropy = [System.Text.Encoding]::UTF8.GetBytes('DomainGate.MasterKey.v1')
+            $sealed = [System.Security.Cryptography.ProtectedData]::Protect($rawKey, $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+            [System.IO.File]::WriteAllBytes((Join-Path $dataDir 'master.key.dpapi'), $sealed)
+            Write-Host "Sealed HA cluster master key with Windows DPAPI into '$dataDir\master.key.dpapi'." -ForegroundColor Green
+        } finally {
+            [Array]::Clear($rawKey, 0, $rawKey.Length)
+        }
+    }
+
+    Grant-CertPrivateKeyReadAcl -Thumbprint $TlsCertThumbprint -Account $ServiceAccount
     $configObj | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $InstallDir 'appsettings.Production.json') -Encoding UTF8
-    Write-Host "Server binaries installed, data ACL hardened, and appsettings.Production.json written." -ForegroundColor Green
+    Write-Host "Server binaries installed, install root + data ACLs hardened, and thumbprint-pinned appsettings.Production.json written." -ForegroundColor Green
 }
 
 # Step 4: Windows Service & Domain-Profile Firewall
 Write-Section 'Step 4/5 — Windows Service & Domain-Profile Firewall'
 $ruleName = "DomainGate Auth Server (HTTPS $Port)"
 if ($DryRun) {
-    Write-Host "[Dry-Run] Would install/start Windows Service 'DomainGateAuthServer' -> '$InstallDir\DomainGate.Server.exe'."
+    Write-Host "[Dry-Run] Would install/update Windows Service 'DomainGateAuthServer' -> '$InstallDir\DomainGate.Server.exe' under '$ServiceAccount' (unrestricted SID + auto-recovery)."
     if (-not $SkipFirewall) { Write-Host "[Dry-Run] Would add Windows Firewall inbound TCP $Port rule scoped to profile=domain." }
 } else {
     $exePath = Join-Path $InstallDir 'DomainGate.Server.exe'
+    $acctArgs = if ($ServiceAccount -ieq 'LocalSystem' -or $ServiceAccount -ieq 'NT AUTHORITY\SYSTEM') {
+        @('obj=', 'LocalSystem')
+    } elseif ($ServiceAccount.StartsWith('NT SERVICE\', [StringComparison]::OrdinalIgnoreCase) -or $ServiceAccount.EndsWith('$') -or $ServiceAccount -match 'NetworkService|LocalService') {
+        @('obj=', $ServiceAccount, 'password=', '')
+    } else {
+        Write-Warning "Service account '$ServiceAccount' is not a gMSA or virtual account; set its password manually in services.msc."
+        @('obj=', $ServiceAccount)
+    }
+
     if (Get-Service -Name DomainGateAuthServer -ErrorAction SilentlyContinue) {
         & sc.exe stop DomainGateAuthServer | Out-Null
         Start-Sleep -Seconds 2
-        & sc.exe config DomainGateAuthServer binPath= "$exePath" start= auto | Out-Null
+        $scArgs = @('config', 'DomainGateAuthServer', 'binPath=', $exePath, 'start=', 'auto', 'DisplayName=', 'DomainGate MFA Authentication Server') + $acctArgs
+        & sc.exe @scArgs | Out-Null
     } else {
-        $scArgs = @('create', 'DomainGateAuthServer', 'binPath=', $exePath, 'start=', 'auto', 'DisplayName=', 'DomainGate MFA Authentication Server')
-        if ($ServiceAccount -and $ServiceAccount -ne 'LocalSystem') {
-            $scArgs += @('obj=', $ServiceAccount)
-        }
+        $scArgs = @('create', 'DomainGateAuthServer', 'binPath=', $exePath, 'start=', 'auto', 'DisplayName=', 'DomainGate MFA Authentication Server') + $acctArgs
         & sc.exe @scArgs | Out-Null
     }
+    & sc.exe sidtype DomainGateAuthServer unrestricted | Out-Null
     & sc.exe failure DomainGateAuthServer reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
+
+    # Scrub any legacy plaintext DOMAINGATE_MASTER_KEY_B64 from service Registry Environment (HKLM\...\Services\DomainGateAuthServer is readable by BUILTIN\Users)
+    $svcRegPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer'
+    if (Test-Path $svcRegPath) {
+        $envVals = (Get-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue).Environment
+        if ($envVals) {
+            $filtered = @($envVals | Where-Object { $_ -notmatch '^DOMAINGATE_MASTER_KEY_B64=' })
+            if ($filtered.Count -ne @($envVals).Count) {
+                if ($filtered.Count -eq 0) { Remove-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue }
+                else { Set-ItemProperty -Path $svcRegPath -Name 'Environment' -Value $filtered }
+                Write-Warning 'Scrubbed legacy plaintext DOMAINGATE_MASTER_KEY_B64 from service Registry Environment.'
+            }
+        }
+    }
+
     & sc.exe start DomainGateAuthServer | Out-Null
 
     if (-not $SkipFirewall) {
         & netsh.exe advfirewall firewall delete rule "name=$ruleName" | Out-Null
         & netsh.exe advfirewall firewall add rule "name=$ruleName" dir=in action=allow protocol=TCP "localport=$Port" profile=domain | Out-Null
     }
-    Write-Host "DomainGateAuthServer service running and Domain firewall configured." -ForegroundColor Green
+    Write-Host "DomainGateAuthServer service running under '$ServiceAccount' and Domain firewall configured." -ForegroundColor Green
 }
 
 # Step 5: SYSVOL ADMX, Unlinked GPO, AD Security Groups & MSI Staging
@@ -319,5 +547,6 @@ if ($MsiStagingDir) {
 
 Write-Section 'Summary'
 Write-Host "Admin Console URL      : https://$ListenFqdn`:$Port/"
+Write-Host "Service Identity       : $ServiceAccount"
 Write-Host "Bootstrap Password File: $(Join-Path $InstallDir 'data\initial-admin-password.txt') (delete after enrolling Admin TOTP MFA)"
 if ($DryRun) { Write-Host "DRY-RUN COMPLETE — zero system changes were made." -ForegroundColor Yellow }

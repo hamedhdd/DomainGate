@@ -8,11 +8,14 @@ public interface IEnvironmentDetector
     EnvironmentDiscoveryResult Detect();
 }
 
+public sealed record PrivateKeyAclResult(bool Succeeded, string Message, string? KeyFilePath = null);
+
 public interface ICertificateInspector
 {
     TlsCertificateCandidate Inspect(X509Certificate2 cert, string? expectedFqdn = null);
     IReadOnlyList<TlsCertificateCandidate> ListLocalMachineCertificates(string? expectedFqdn = null);
-    TlsCertificateCandidate CreateLabSelfSignedCertificate(string dnsFqdn, StoreLocation storeLocation = StoreLocation.LocalMachine);
+    TlsCertificateCandidate CreateLabSelfSignedCertificate(string dnsFqdn, StoreLocation storeLocation = StoreLocation.LocalMachine, bool installToTrustedRoot = true);
+    PrivateKeyAclResult GrantPrivateKeyReadAccess(string thumbprint, string serviceAccount, StoreLocation storeLocation = StoreLocation.LocalMachine);
 }
 
 public interface ILdapsPreflightTester

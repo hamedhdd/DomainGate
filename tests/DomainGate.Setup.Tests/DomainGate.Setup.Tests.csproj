@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\DomainGate.Setup.Core\DomainGate.Setup.Core.csproj" />
+    <ProjectReference Include="..\..\src\DomainGate.Infrastructure\DomainGate.Infrastructure.csproj" />
   </ItemGroup>
 
 </Project>

@@ -16,13 +16,15 @@ public sealed record TlsCertificateCandidate(
     bool IsNotYetValid,
     bool HasWeakKey,
     bool HasWeakSignature,
-    IReadOnlyList<string> ValidationIssues)
+    IReadOnlyList<string> ValidationIssues,
+    bool HasServerAuthEku = true,
+    bool MatchesExpectedFqdn = true)
 {
     public bool IsProductionReady =>
-        HasPrivateKey && !IsExpired && !IsNotYetValid && !HasWeakKey && !HasWeakSignature && !IsSelfSigned;
+        HasPrivateKey && !IsExpired && !IsNotYetValid && !HasWeakKey && !HasWeakSignature && HasServerAuthEku && MatchesExpectedFqdn && !IsSelfSigned;
 
     public bool IsUsableForLab =>
-        HasPrivateKey && !IsExpired && !IsNotYetValid && !HasWeakKey && !HasWeakSignature;
+        HasPrivateKey && !IsExpired && !IsNotYetValid && !HasWeakKey && !HasWeakSignature && HasServerAuthEku && MatchesExpectedFqdn;
 
     public string DisplaySummary =>
         $"{Subject} [{KeyAlgorithm}-{KeySizeBits}, {SignatureAlgorithm}, exp {NotAfterUtc:yyyy-MM-dd}]" +
@@ -83,7 +85,8 @@ public sealed class WizardInstallOptions
     // Automation Toggles
     public bool InstallWindowsService { get; set; } = true;
     public string ServiceName { get; set; } = "DomainGateAuthServer";
-    public string ServiceAccount { get; set; } = @"NT AUTHORITY\NetworkService";
+    public string ServiceAccount { get; set; } = @"NT SERVICE\DomainGateAuthServer";
+    public bool ProvisionGmsa { get; set; }
     public bool ConfigureFirewall { get; set; } = true;
     public bool DeploySysvolAdmx { get; set; } = true;
     public string SysvolPolicyDefinitionsPath { get; set; } = string.Empty;

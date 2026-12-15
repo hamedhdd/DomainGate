@@ -24,6 +24,7 @@ public sealed class SetupOrchestrator
         var pr = runner ?? new SafeProcessRunner();
 
         return new SetupOrchestrator([
+            new ProvisionGmsaStep(pr),
             new CopyServerBinariesAndHardenAclStep(),
             new WriteServerConfigStep(ci),
             new InstallWindowsServiceStep(pr),
@@ -85,8 +86,8 @@ public sealed class SetupOrchestrator
             if (!res.Succeeded)
             {
                 allOk = false;
-                // Stop dependent service/health steps if copy/config failed
-                if (step.StepId is "copy-server" or "write-config")
+                // Stop dependent service/health steps if gMSA/copy/config failed
+                if (step.StepId is "provision-gmsa" or "copy-server" or "write-config")
                     break;
             }
         }

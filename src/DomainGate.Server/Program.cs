@@ -9,6 +9,13 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Host.UseWindowsService(opt => opt.ServiceName = "DomainGateAuthServer");
 
+var tlsOptions = TlsCertificateLoader.TryReadOptions(builder.Configuration);
+if (tlsOptions is not null)
+{
+    // Prevent appsettings.json's dev "Urls": "http://127.0.0.1:8443" from binding plaintext HTTP alongside HTTPS
+    builder.WebHost.UseUrls();
+}
+
 builder.WebHost.ConfigureKestrel(kestrel =>
 {
     kestrel.AddServerHeader = false;
@@ -18,6 +25,20 @@ builder.WebHost.ConfigureKestrel(kestrel =>
         https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
         https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
     });
+
+    if (tlsOptions is not null)
+    {
+        var cert = TlsCertificateLoader.LoadByThumbprint(tlsOptions);
+        kestrel.Listen(tlsOptions.ListenAddress, tlsOptions.ListenPort, listen =>
+        {
+            listen.UseHttps(https =>
+            {
+                https.ServerCertificate = cert;
+                https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
+            });
+        });
+    }
 });
 
 builder.Services.ConfigureHttpJsonOptions(opt =>

@@ -24,7 +24,7 @@
             </Border>
             <StackPanel>
               <TextBlock Text="DomainGate" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
-              <TextBlock Text="AD setup wizard v1.3.0" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+              <TextBlock Text="AD setup wizard v1.3.1" FontSize="11" Foreground="{StaticResource TextMuted}"/>
             </StackPanel>
           </StackPanel>
         </StackPanel>
@@ -280,15 +280,20 @@
                 <Grid Margin="0,12,0,0">
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="8"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="8"/>
                     <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0">
-                    <TextBlock Text="HA cluster master key Base64 (optional for multi-node HA; leave blank for single-node DPAPI)" Style="{StaticResource FieldLabel}"/>
-                    <TextBox x:Name="HaKeyBox" FontFamily="Cascadia Mono, Consolas"/>
+                    <TextBlock Text="HA cluster master key Base64 (sealed DPAPI in data\master.key.dpapi; blank for single-node)" Style="{StaticResource FieldLabel}"/>
+                    <PasswordBox x:Name="HaKeyPasswordBox" FontFamily="Cascadia Mono, Consolas"/>
+                    <TextBox x:Name="HaKeyPlainBox" FontFamily="Cascadia Mono, Consolas" Visibility="Collapsed"/>
                   </StackPanel>
                   <Button Grid.Column="2" Content="Generate 32-byte key" Style="{StaticResource BtnSecondary}" VerticalAlignment="Bottom" Click="GenHaKeyBtn_Click"/>
+                  <Button Grid.Column="4" x:Name="CopyHaKeyBtn" Content="Copy" Style="{StaticResource BtnSecondary}" VerticalAlignment="Bottom" Click="CopyHaKeyBtn_Click"/>
                 </Grid>
+                <CheckBox x:Name="RevealHaKeyCheck" Content="Temporarily reveal HA master key (masked by default; back up offline for peer HA nodes)" FontSize="12" Margin="0,6,0,0" Checked="RevealHaKeyCheck_Changed" Unchecked="RevealHaKeyCheck_Changed"/>
               </StackPanel>
             </Border>
           </StackPanel>
@@ -308,14 +313,16 @@
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0">
-                    <TextBlock Text="Service account (or gMSA)" Style="{StaticResource FieldLabel}"/>
-                    <TextBox x:Name="ServiceAccountBox" Text="NT AUTHORITY\NetworkService" FontFamily="Cascadia Mono, Consolas"/>
+                    <TextBlock Text="Service account (dedicated gMSA on DC, or NT SERVICE\DomainGateAuthServer)" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="ServiceAccountBox" Text="NT SERVICE\DomainGateAuthServer" FontFamily="Cascadia Mono, Consolas"/>
                   </StackPanel>
                   <StackPanel Grid.Column="2">
                     <TextBlock Text="Initial Admin Console username" Style="{StaticResource FieldLabel}"/>
                     <TextBox x:Name="BootstrapAdminBox" Text="secadmin" FontFamily="Cascadia Mono, Consolas"/>
                   </StackPanel>
                 </Grid>
+                <CheckBox x:Name="ProvisionGmsaCheck" Content="Auto-provision AD Group Managed Service Account (gMSA) before ACL and service setup" Margin="22,0,0,6"/>
+                <TextBlock Text="Avoid NT AUTHORITY\NetworkService on Domain Controllers: it shares ACLs with other services and uses the DC computer identity over the network." FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="22,0,0,10"/>
 
                 <CheckBox x:Name="ConfigureFirewallCheck" Content="Add Windows Firewall inbound TCP rule scoped strictly to Domain profile" IsChecked="True"/>
               </StackPanel>

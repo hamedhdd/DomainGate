@@ -2,6 +2,24 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.1] - 2026-12-15
+
+### Security
+- **Eliminated Plaintext HA Master Key in Service Registry (`SetupSteps.cs`, `WindowsSecurityHelpers.cs`, `Install-DomainGateDC.ps1`):** Removed writing `DOMAINGATE_MASTER_KEY_B64` to `HKLM\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer\Environment` (which `BUILTIN\Users` can read on Windows). Supplied 32-byte HA cluster master keys are now sealed with Windows DPAPI (`LocalMachine`, entropy `DomainGate.MasterKey.v1`) directly into ACL-restricted `data\master.key.dpapi` (matching `MasterKeyProvider`), and upgrades automatically scrub any legacy plaintext `DOMAINGATE_MASTER_KEY_B64` value from the service Registry key.
+- **Hardened Install Root NTFS ACL (`NtfsAclHardener`, `Install-DomainGateDC.ps1`):** Stripped inherited `C:\` permissions (`Authenticated Users` Modify / `BUILTIN\Users` CreateFiles) from the entire install folder (`C:\Services\DomainGateServer`), restricting it to `SYSTEM: FullControl`, `Administrators: FullControl`, and the service account `ReadAndExecute` only (preventing DLL hijacking and `appsettings.Production.json` tampering), while scoping `data\` separately to `Modify` for the service account.
+- **Isolated Least-Privilege Service Identity Default (`MainWindow.xaml.cs`, `SetupSteps.cs`, `Install-DomainGateDC.ps1`):** Replaced the shared `NT AUTHORITY\NetworkService` default with a dedicated AD Group Managed Service Account (`<NETBIOS>\gmsa-domaingate$`, with optional automated `ProvisionGmsaStep` / `-ProvisionGmsa`) on Domain Controllers and an isolated per-service virtual account (`NT SERVICE\DomainGateAuthServer`, deterministic `S-1-5-80-...` SID + `sc.exe sidtype unrestricted`) on standalone/member hosts.
+- **TLS Private-Key Read ACL Grant (`CertificateInspector.cs`, `Install-DomainGateDC.ps1`):** Automatically grants NTFS `Read` permission on the selected CNG/CSP machine private key file to the configured service account SID so Kestrel TLS handshakes do not fail with `Keyset does not exist`.
+- **Masked HA Key Input (`MainWindow.xaml`):** Replaced the plaintext HA key `TextBox` with a masked `PasswordBox` plus explicit `Copy` and temporary `Reveal` controls.
+
+### Fixed
+- **Exact Thumbprint-Pinned Kestrel TLS Binding (`TlsCertificateLoader.cs`, `Program.cs`, `SetupSteps.cs`, `Install-DomainGateDC.ps1`):** Added `DomainGate:Tls:CertificateThumbprint` loading in `Program.cs` (clearing `appsettings.json`'s dev HTTP `Urls` when configured) so Kestrel binds the exact audited certificate rather than falling back to Kestrel JSON `Subject` substring matching and longest-expiry tie-breaking.
+- **Trusted Lab Self-Signed Certificate Chain (`CertificateInspector.cs`, `Install-DomainGateDC.ps1`):** When generating a lab-only ECDSA P-256 certificate, the public certificate (without private key) is now installed into `LocalMachine\Root` so Kestrel (`AllowInvalid: false`) and the strict TLS post-install health check succeed out of the box without weakening certificate validation.
+- **Server Authentication EKU & DNS SAN Validation Parity (`CertificateInspector.cs`, `Install-DomainGateDC.ps1`):** Enforced TLS Server Authentication EKU (`1.3.6.1.5.5.7.3.1`) and DNS SAN matching against `ListenFqdn` in both C# and PowerShell certificate audits.
+- **Service Account Update on Re-Install (`InstallWindowsServiceStep`, `Install-DomainGateDC.ps1`):** Passed `obj=` and `password= ""` on `sc.exe config` (not just `sc.exe create`) so changing the service account on an existing installation applies cleanly.
+
+### Added
+- Real non-stand-in regression tests in `SetupEngineTests.cs` and `KestrelTlsThumbprintTests.cs` verifying actual NTFS ACLs on install root + `data\`, end-to-end DPAPI sealing <-> `MasterKeyProvider` decryption, Server Auth EKU/SAN rejection, and a live Kestrel HTTPS TLS 1.2/1.3 handshake verifying exact thumbprint selection over a longer-lived sibling certificate (`27/27` `.NET` tests passing).
+
 ## [1.3.0] - 2026-12-15
 
 ### Added

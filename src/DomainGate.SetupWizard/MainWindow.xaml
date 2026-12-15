@@ -24,7 +24,7 @@
             </Border>
             <StackPanel>
               <TextBlock Text="DomainGate" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
-              <TextBlock Text="AD setup wizard v1.3.7" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+              <TextBlock Text="AD setup wizard v1.3.8" FontSize="11" Foreground="{StaticResource TextMuted}"/>
             </StackPanel>
           </StackPanel>
         </StackPanel>

@@ -8,6 +8,14 @@ $script:PolicyRegPath = 'HKLM:\SOFTWARE\Policies\DomainGate'
 $script:ProviderGuid  = '{7D4E91A2-8C3B-4F61-B912-3A5E7C8D2E10}'
 $script:FilterGuid    = '{7D4E91A2-8C3B-4F61-B912-3A5E7C8D2E11}'
 
+function Get-RegValue {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
 function Protect-DomainGateSecret {
     [CmdletBinding()]
     param(
@@ -67,6 +75,16 @@ function Register-DomainGateMachine {
     if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Register-DomainGateMachine must be executed from an elevated Administrator PowerShell session.'
     }
+    if ($MachineApiKey -match 'PASTE_REAL|<API_KEY>' -or $MachineHmacKey -match 'PASTE_REAL|<HMAC') {
+        throw 'Replace the placeholder API Key and HMAC Key with the real values generated in Admin Console -> Endpoints -> Register endpoint.'
+    }
+    try {
+        $hmacRaw = [Convert]::FromBase64String($MachineHmacKey.Trim())
+        if ($hmacRaw.Length -lt 16) { throw 'too short' }
+        [Array]::Clear($hmacRaw, 0, $hmacRaw.Length)
+    } catch {
+        throw 'MachineHmacKey must be the valid Base64 HMAC key generated in Admin Console -> Endpoints.'
+    }
 
     if ($PSCmdlet.ShouldProcess($script:LocalRegPath, 'Write DPAPI-protected DomainGate endpoint configuration')) {
         if (-not (Test-Path $script:LocalRegPath)) {
@@ -91,7 +109,7 @@ function Register-DomainGateMachine {
         Set-ItemProperty -Path $script:LocalRegPath -Name 'EnableForUac' -Value ([int]$EnableForUac) -Type DWord
         Set-ItemProperty -Path $script:LocalRegPath -Name 'ApplyCredUiToAllPrompts' -Value ([int]$ApplyCredUiToAllPrompts) -Type DWord
         Set-ItemProperty -Path $script:LocalRegPath -Name 'FailOpenOnServerError' -Value ([int]$FailOpenOnServerError) -Type DWord
-        Set-ItemProperty -Path $script:LocalRegPath -Name 'TimeoutMs' -Value ([Math]::Clamp($TimeoutMs, 2000, 30000)) -Type DWord
+        Set-ItemProperty -Path $script:LocalRegPath -Name 'TimeoutMs' -Value ([Math]::Min(30000, [Math]::Max(2000, $TimeoutMs))) -Type DWord
 
         Set-DomainGateRegistryAcl -RegistryPath $script:LocalRegPath
 
@@ -113,10 +131,10 @@ function Test-DomainGateConnection {
 
     if (-not $ServerUrl) {
         if (Test-Path $script:PolicyRegPath) {
-            $ServerUrl = (Get-ItemProperty -Path $script:PolicyRegPath -ErrorAction SilentlyContinue).ServerUrl
+            $ServerUrl = Get-RegValue (Get-ItemProperty -Path $script:PolicyRegPath -ErrorAction SilentlyContinue) 'ServerUrl'
         }
         if (-not $ServerUrl -and (Test-Path $script:LocalRegPath)) {
-            $ServerUrl = (Get-ItemProperty -Path $script:LocalRegPath -ErrorAction SilentlyContinue).ServerUrl
+            $ServerUrl = Get-RegValue (Get-ItemProperty -Path $script:LocalRegPath -ErrorAction SilentlyContinue) 'ServerUrl'
         }
     }
 
@@ -124,6 +142,7 @@ function Test-DomainGateConnection {
         throw 'No ServerUrl specified or configured in registry.'
     }
 
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
     $uri = ($ServerUrl.TrimEnd('/')) + '/api/v1/health'
     $resp = Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 8
     return $resp
@@ -139,14 +158,21 @@ function Get-DomainGateStatus {
     $policy = if (Test-Path $script:PolicyRegPath) { Get-ItemProperty $script:PolicyRegPath } else { $null }
     $local  = if (Test-Path $script:LocalRegPath)  { Get-ItemProperty $script:LocalRegPath }  else { $null }
 
+    $polUrl   = Get-RegValue $policy 'ServerUrl'
+    $locUrl   = Get-RegValue $local  'ServerUrl'
+    $polFail  = Get-RegValue $policy 'FailOpenOnServerError'
+    $locFail  = Get-RegValue $local  'FailOpenOnServerError'
+    $failOpen = if ($null -ne $polFail) { [bool]$polFail } else { [bool]$locFail }
+
     [PSCustomObject]@{
         ComputerName         = $env:COMPUTERNAME
         ProviderRegistered   = (Test-Path $cpReg)
         FilterRegistered     = (Test-Path $flReg)
-        EffectiveServerUrl   = if ($policy.ServerUrl) { $policy.ServerUrl } elseif ($local.ServerUrl) { $local.ServerUrl } else { '(not configured)' }
-        ConfigSource         = if ($policy.ServerUrl) { 'Group Policy (HKLM\SOFTWARE\Policies\DomainGate)' } elseif ($local.ServerUrl) { 'Local Machine (HKLM\SOFTWARE\DomainGate)' } else { 'None' }
-        HasDpapiMachineKey   = [bool]($local -and $local.PSObject.Properties['MachineApiKeyDpapi'])
-        FailClosed           = -not [bool](if ($null -ne $policy.FailOpenOnServerError) { $policy.FailOpenOnServerError } else { $local.FailOpenOnServerError })
+        EffectiveServerUrl   = if ($polUrl) { $polUrl } elseif ($locUrl) { $locUrl } else { '(not configured)' }
+        ConfigSource         = if ($polUrl) { 'Group Policy (HKLM\SOFTWARE\Policies\DomainGate)' } elseif ($locUrl) { 'Local Machine (HKLM\SOFTWARE\DomainGate)' } else { 'None' }
+        HasDpapiMachineKey   = [bool](Get-RegValue $local 'MachineApiKeyDpapi')
+        HasDpapiHmacKey      = [bool](Get-RegValue $local 'MachineHmacKeyDpapi')
+        FailClosed           = (-not $failOpen)
     }
 }
 

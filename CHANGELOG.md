@@ -2,6 +2,12 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.8] - 2026-12-15
+
+### Fixed
+- **Windows PowerShell 5.1 Compatibility in `DomainGate.psm1` (`src/DomainGate.Management/DomainGate.psm1`):** Replaced .NET Core-only `[Math]::Clamp` with `[Math]::Min`/`[Math]::Max`, added `StrictMode`-safe `Get-RegValue` helpers in `Test-DomainGateConnection` and `Get-DomainGateStatus` (fixing `PropertyNotFoundStrict` when no GPO registry key exists yet), added TLS 1.2/1.3 enforcement in `Test-DomainGateConnection`, added `HasDpapiHmacKey` reporting, and rejected placeholder API/HMAC keys (`PASTE_REAL...` / invalid Base64) in `Register-DomainGateMachine`.
+- **Synchronous MSI Install Examples (`README.md`, `docs/DEPLOYMENT_GUIDE.md`):** Updated PowerShell MSI deployment examples to use `Start-Process msiexec -Wait` so `Import-Module` never races an asynchronous `msiexec /qn` install.
+
 ## [1.3.7] - 2026-12-15
 
 ### Fixed

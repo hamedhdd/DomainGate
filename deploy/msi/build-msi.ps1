@@ -10,7 +10,7 @@ if (-not (Test-Path (Join-Path $nativeDir "DomainGateCP.dll"))) {
     throw "DomainGateCP.dll not found at $nativeDir. Run build-native.ps1 first."
 }
 
-$msiOut = Join-Path $distDir "DomainGateEndpoint-1.3.7-x64.msi"
+$msiOut = Join-Path $distDir "DomainGateEndpoint-1.3.8-x64.msi"
 wix build (Join-Path $scriptDir "DomainGateEndpoint.wxs") `
     -arch x64 `
     -d "NativeOutDir=$nativeDir" `

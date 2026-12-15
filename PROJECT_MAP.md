@@ -54,13 +54,13 @@ DomainGate/
 │   │       └── js/companion.js                     # IndexedDB non-extractable ECDSA P-256 Push Approver client
 │   ├── DomainGate.CredentialProvider/
 │   │   ├── Guids.h                                 # COM CLSIDs for Provider, Filter & Windows Password Provider
-│   │   ├── ScenarioPolicy.h                        # Shared Logon/RDP/Unlock/UAC (CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT | consent.exe) policy
+│   │   ├── ScenarioPolicy.h                        # Shared Logon/RDP/Unlock (enforcing remote reconnects under RDP or Unlock)/UAC policy
 │   │   ├── SecureMemory.h                          # RAII SecureWString, CoTaskMemBuffer, checked KERB_INTERACTIVE_UNLOCK_LOGON serializer
 │   │   ├── Config.h / Config.cpp                   # GPO > Local HKLM registry reader with DPAPI decryption
 │   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + WINHTTP_NO_CLIENT_CERT_CONTEXT / optional mTLS JSON client
 │   │   ├── DomainGateFilter.h / .cpp               # ICredentialProviderFilter strict allowlist + RDP NLA UpdateRemoteCredential redirector
-│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile (standard + NLA 2FA-only mode), password pre-check, async Push polling
-│   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + SetSerialization (NLA CredUnPack) + ICredentialProviderSetUserArray tile builder
+│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile (standard + NLA 2FA-only with CredProtect LSASS handoff & ReportResult reveal), async Push polling
+│   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + SetSerialization (CPUS_LOGON & CPUS_UNLOCK_WORKSTATION NLA CredUnPack, SID/UPN match, Advise/CredentialsChanged) + SetUserArray
 │   │   ├── DllMain.cpp / DomainGateCP.def          # COM class factory & DllRegisterServer / DllUnregisterServer
 │   │   └── build-native.ps1                        # Hardened MSVC x64 build script (/W4 /WX /GS /guard:cf /sdl)
 │   ├── DomainGate.Setup.Core/

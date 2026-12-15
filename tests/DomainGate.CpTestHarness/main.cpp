@@ -4,13 +4,104 @@
 #include <windows.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
+#include <propkey.h>
+#include <shlwapi.h>
 #include <wincred.h>
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
 #include "../../src/DomainGate.CredentialProvider/Guids.h"
+
+namespace {
+class MockCpUser final : public ICredentialProviderUser {
+public:
+    MockCpUser(std::wstring sid, std::wstring qualName, std::wstring dispName)
+        : _sid(std::move(sid)), _qualName(std::move(qualName)), _dispName(std::move(dispName)) {}
+    IFACEMETHODIMP_(ULONG) AddRef() noexcept override { return static_cast<ULONG>(++_ref); }
+    IFACEMETHODIMP_(ULONG) Release() noexcept override { LONG c = --_ref; if (c == 0) delete this; return static_cast<ULONG>(c); }
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ICredentialProviderUser)) {
+            *ppv = static_cast<ICredentialProviderUser*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP GetSid(PWSTR* sid) noexcept override { return SHStrDupW(_sid.c_str(), sid); }
+    IFACEMETHODIMP GetProviderID(GUID* providerID) noexcept override { if (!providerID) return E_POINTER; *providerID = GUID_NULL; return S_OK; }
+    IFACEMETHODIMP GetStringValue(REFPROPERTYKEY key, PWSTR* stringValue) noexcept override {
+        if (IsEqualPropertyKey(key, PKEY_Identity_QualifiedUserName)) return SHStrDupW(_qualName.c_str(), stringValue);
+        if (IsEqualPropertyKey(key, PKEY_Identity_DisplayName)) return SHStrDupW(_dispName.c_str(), stringValue);
+        return E_NOTIMPL;
+    }
+    IFACEMETHODIMP GetValue(REFPROPERTYKEY, PROPVARIANT*) noexcept override { return E_NOTIMPL; }
+private:
+    std::atomic<LONG> _ref{ 1 };
+    std::wstring _sid, _qualName, _dispName;
+};
+
+class MockCpUserArray final : public ICredentialProviderUserArray {
+public:
+    explicit MockCpUserArray(MockCpUser* user) : _user(user) { if (_user) _user->AddRef(); }
+    ~MockCpUserArray() { if (_user) _user->Release(); }
+    IFACEMETHODIMP_(ULONG) AddRef() noexcept override { return static_cast<ULONG>(++_ref); }
+    IFACEMETHODIMP_(ULONG) Release() noexcept override { LONG c = --_ref; if (c == 0) delete this; return static_cast<ULONG>(c); }
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ICredentialProviderUserArray)) {
+            *ppv = static_cast<ICredentialProviderUserArray*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP SetProviderFilter(REFGUID) noexcept override { return S_OK; }
+    IFACEMETHODIMP GetAccountOptions(CREDENTIAL_PROVIDER_ACCOUNT_OPTIONS* opt) noexcept override { if (!opt) return E_POINTER; *opt = CPAO_NONE; return S_OK; }
+    IFACEMETHODIMP GetCount(DWORD* count) noexcept override { if (!count) return E_POINTER; *count = _user ? 1 : 0; return S_OK; }
+    IFACEMETHODIMP GetAt(DWORD idx, ICredentialProviderUser** outUser) noexcept override {
+        if (!outUser) return E_POINTER;
+        *outUser = nullptr;
+        if (idx != 0 || !_user) return E_INVALIDARG;
+        _user->AddRef();
+        *outUser = _user;
+        return S_OK;
+    }
+private:
+    std::atomic<LONG> _ref{ 1 };
+    MockCpUser* _user = nullptr;
+};
+
+class MockCpEvents final : public ICredentialProviderEvents {
+public:
+    std::atomic<int> changedCount{ 0 };
+    UINT_PTR lastContext = 0;
+    IFACEMETHODIMP_(ULONG) AddRef() noexcept override { return static_cast<ULONG>(++_ref); }
+    IFACEMETHODIMP_(ULONG) Release() noexcept override { LONG c = --_ref; if (c == 0) delete this; return static_cast<ULONG>(c); }
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ICredentialProviderEvents)) {
+            *ppv = static_cast<ICredentialProviderEvents*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP CredentialsChanged(UINT_PTR upAdviseContext) noexcept override {
+        lastContext = upAdviseContext;
+        ++changedCount;
+        return S_OK;
+    }
+private:
+    std::atomic<LONG> _ref{ 1 };
+};
+} // namespace
 
 using PfnDllGetClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
 using PfnDllCanUnloadNow   = HRESULT(STDAPICALLTYPE*)();
@@ -266,6 +357,131 @@ int wmain(int argc, wchar_t* argv[]) {
                 return Fail("NLA 2FA-only tile must hide username/password and focus FID_MFA_CODE");
             }
             Pass("RDP NLA UpdateRemoteCredential -> SetSerialization presents 2FA-only tile (username/password hidden, TOTP focused, autoLogon=FALSE)");
+
+            // RDP NLA Reconnect (CPUS_UNLOCK_WORKSTATION) with CredProtect-packed UPN matching CORP\jdoe in UserArray
+            {
+                wchar_t upnUser[] = L"jdoe@corp.local";
+                wchar_t upnPass[] = L"LabTestPass!2026";
+                DWORD cbProt = 0;
+                CredPackAuthenticationBufferW(CRED_PACK_PROTECTED_CREDENTIALS, upnUser, upnPass, nullptr, &cbProt);
+                if (cbProt == 0) {
+                    filter->Release();
+                    return Fail("CredPackAuthenticationBufferW(CRED_PACK_PROTECTED_CREDENTIALS) size query failed");
+                }
+                std::vector<BYTE> protPacked(cbProt);
+                if (!CredPackAuthenticationBufferW(CRED_PACK_PROTECTED_CREDENTIALS, upnUser, upnPass, protPacked.data(), &cbProt)) {
+                    filter->Release();
+                    return Fail("CredPackAuthenticationBufferW(CRED_PACK_PROTECTED_CREDENTIALS) failed");
+                }
+
+                CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION inUnlock{};
+                inUnlock.ulAuthenticationPackage = 0;
+                inUnlock.clsidCredentialProvider = CLSID_WindowsPasswordCredentialProvider;
+                inUnlock.rgbSerialization = protPacked.data();
+                inUnlock.cbSerialization = cbProt;
+
+                CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION outUnlock{};
+                hr = filter->UpdateRemoteCredential(&inUnlock, &outUnlock);
+                if (FAILED(hr) || !IsEqualGUID(outUnlock.clsidCredentialProvider, CLSID_DomainGateCredentialProvider)) {
+                    if (outUnlock.rgbSerialization) CoTaskMemFree(outUnlock.rgbSerialization);
+                    filter->Release();
+                    return Fail("UpdateRemoteCredential failed for RDP NLA reconnect (CredProtect)", hr);
+                }
+
+                IClassFactory* pFac2 = nullptr;
+                hr = getClassObject(CLSID_DomainGateCredentialProvider, IID_IClassFactory, reinterpret_cast<void**>(&pFac2));
+                ICredentialProvider* unlockProv = nullptr;
+                if (SUCCEEDED(hr) && pFac2) {
+                    hr = pFac2->CreateInstance(nullptr, IID_ICredentialProvider, reinterpret_cast<void**>(&unlockProv));
+                    pFac2->Release();
+                }
+                if (FAILED(hr) || !unlockProv) {
+                    SecureZeroMemory(outUnlock.rgbSerialization, outUnlock.cbSerialization);
+                    CoTaskMemFree(outUnlock.rgbSerialization);
+                    filter->Release();
+                    return Fail("CreateInstance(Provider) failed during NLA reconnect test", hr);
+                }
+
+                auto* mockUser = new MockCpUser(L"S-1-5-21-1000-2000-3000-1105", L"CORP\\jdoe", L"Jane Doe");
+                auto* mockArr  = new MockCpUserArray(mockUser);
+                auto* mockEv   = new MockCpEvents();
+                mockUser->Release();
+
+                ICredentialProviderSetUserArray* setArr = nullptr;
+                unlockProv->QueryInterface(IID_ICredentialProviderSetUserArray, reinterpret_cast<void**>(&setArr));
+                if (!setArr) {
+                    mockArr->Release();
+                    mockEv->Release();
+                    unlockProv->Release();
+                    SecureZeroMemory(outUnlock.rgbSerialization, outUnlock.cbSerialization);
+                    CoTaskMemFree(outUnlock.rgbSerialization);
+                    filter->Release();
+                    return Fail("Provider missing ICredentialProviderSetUserArray");
+                }
+
+                unlockProv->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0);
+                unlockProv->Advise(mockEv, 0xCAFE);
+                // Replicate exact Server 2025 LogonUI call order: SetSerialization BEFORE SetUserArray
+                unlockProv->SetSerialization(&outUnlock);
+                setArr->SetUserArray(mockArr);
+                setArr->Release();
+
+                DWORD uCount = 0, uDef = 0; BOOL uAuto = TRUE;
+                unlockProv->GetCredentialCount(&uCount, &uDef, &uAuto);
+                if (uCount != 1 || uDef != 0 || uAuto != FALSE) {
+                    unlockProv->UnAdvise();
+                    mockArr->Release();
+                    mockEv->Release();
+                    unlockProv->Release();
+                    SecureZeroMemory(outUnlock.rgbSerialization, outUnlock.cbSerialization);
+                    CoTaskMemFree(outUnlock.rgbSerialization);
+                    filter->Release();
+                    return Fail("CPUS_UNLOCK_WORKSTATION NLA reconnect must expose 1 2FA-only tile at index 0 with autoLogon=FALSE");
+                }
+
+                ICredentialProviderCredential* uCred = nullptr;
+                unlockProv->GetCredentialAt(0, &uCred);
+                ICredentialProviderCredential2* uCred2 = nullptr;
+                uCred->QueryInterface(IID_ICredentialProviderCredential2, reinterpret_cast<void**>(&uCred2));
+                PWSTR sidOut = nullptr;
+                HRESULT sidHr = uCred2 ? uCred2->GetUserSid(&sidOut) : E_NOINTERFACE;
+                std::wstring sidStr = sidOut ? sidOut : L"";
+                if (sidOut) CoTaskMemFree(sidOut);
+                if (uCred2) uCred2->Release();
+
+                CREDENTIAL_PROVIDER_FIELD_STATE ufsUser{}, ufsPass{}, ufsMfa{};
+                CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE ufisUser{}, ufisPass{}, ufisMfa{};
+                uCred->GetFieldState(2, &ufsUser, &ufisUser);
+                uCred->GetFieldState(3, &ufsPass, &ufisPass);
+                uCred->GetFieldState(4, &ufsMfa, &ufisMfa);
+                uCred->Release();
+
+                // Also verify late SetSerialization triggers CredentialsChanged via Advise
+                unlockProv->SetSerialization(&outUnlock);
+                int changedCalls = mockEv->changedCount.load();
+                UINT_PTR changedCtx = mockEv->lastContext;
+
+                unlockProv->UnAdvise();
+                mockArr->Release();
+                mockEv->Release();
+                unlockProv->Release();
+                SecureZeroMemory(outUnlock.rgbSerialization, outUnlock.cbSerialization);
+                CoTaskMemFree(outUnlock.rgbSerialization);
+
+                if (sidHr != S_OK || sidStr != L"S-1-5-21-1000-2000-3000-1105") {
+                    filter->Release();
+                    return Fail("CPUS_UNLOCK_WORKSTATION NLA reconnect tile did not preserve matched UserArray SID");
+                }
+                if (ufsUser != CPFS_HIDDEN || ufsPass != CPFS_HIDDEN || ufsMfa != CPFS_DISPLAY_IN_SELECTED_TILE || ufisMfa != CPFIS_FOCUSED) {
+                    filter->Release();
+                    return Fail("CPUS_UNLOCK_WORKSTATION NLA reconnect tile must hide username/password and focus FID_MFA_CODE");
+                }
+                if (changedCalls != 1 || changedCtx != 0xCAFE) {
+                    filter->Release();
+                    return Fail("Late SetSerialization after GetCredentialCount did not invoke ICredentialProviderEvents::CredentialsChanged");
+                }
+                Pass("RDP NLA reconnect (CPUS_UNLOCK_WORKSTATION + CredProtect + UPN-to-SID match + CredentialsChanged) passes cleanly");
+            }
         }
 
         filter->Release();

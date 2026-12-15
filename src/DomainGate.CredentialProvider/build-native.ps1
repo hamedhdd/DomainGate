@@ -48,7 +48,7 @@ cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE 
 if errorlevel 1 exit /b 1
 
 echo [3/3] Building DomainGate.CpTestHarness.exe...
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$testDir\\" "$harnessSrc" /Fe"$exeOut" /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF ole32.lib advapi32.lib credui.lib
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$testDir\\" "$harnessSrc" /Fe"$exeOut" /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF ole32.lib advapi32.lib credui.lib shlwapi.lib propsys.lib
 if errorlevel 1 exit /b 1
 "@
 

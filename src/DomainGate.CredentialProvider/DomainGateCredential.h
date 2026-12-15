@@ -55,7 +55,8 @@ public:
         const std::wstring& qualifiedUserName,
         const std::wstring& displayName,
         const std::wstring& preAuthPassword = L"",
-        bool remotePreAuthOnly = false) noexcept;
+        bool remotePreAuthOnly = false,
+        bool remotePasswordIsCredProtected = false) noexcept;
 
     ~DomainGateCredential() noexcept;
 
@@ -97,6 +98,7 @@ public:
 private:
     void ParseDomainAndUser(const std::wstring& input, std::wstring& outDomain, std::wstring& outUser) const;
     std::wstring ScenarioToApiString() const;
+    bool CanDeferPasswordVerifyToLsa() const noexcept;
     bool VerifyWindowsPassword(const std::wstring& domain, const std::wstring& user, const SecureWString& password) const noexcept;
     void CancelActivePushNonBlocking() noexcept;
     void UpdateStatusText(const std::wstring& text, uint64_t expectedGen = 0) noexcept;
@@ -109,6 +111,7 @@ private:
     std::wstring _userSid;
     std::wstring _displayName;
     bool _remotePreAuthOnly = false;
+    bool _remotePasswordIsCredProtected = false;
 
     mutable std::mutex _mutex;
     std::wstring _username;

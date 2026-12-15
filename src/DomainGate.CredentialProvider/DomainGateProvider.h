@@ -47,10 +47,13 @@ private:
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus = CPUS_INVALID;
     ProviderConfig _cfg;
     ICredentialProviderUserArray* _userArray = nullptr;
+    ICredentialProviderEvents* _events = nullptr;
+    UINT_PTR _adviseContext = 0;
     std::vector<DomainGateCredential*> _credentials;
 
     // Remote RDP (NLA / CredSSP or mstsc pre-supplied) credentials unpacked in SetSerialization
     bool _hasRemotePreAuthCreds = false;
+    bool _remotePasswordIsCredProtected = false;
     std::wstring _remoteQualifiedUser;
     SecureWString _remotePassword;
 };

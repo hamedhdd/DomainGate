@@ -29,12 +29,14 @@ DomainGateCredential::DomainGateCredential(
     const std::wstring& qualifiedUserName,
     const std::wstring& displayName,
     const std::wstring& preAuthPassword,
-    bool remotePreAuthOnly) noexcept
+    bool remotePreAuthOnly,
+    bool remotePasswordIsCredProtected) noexcept
     : _cpus(cpus),
       _cfg(cfg.Clone()),
       _userSid(userSid),
       _displayName(displayName.empty() ? L"DomainGate MFA" : displayName),
       _remotePreAuthOnly(remotePreAuthOnly),
+      _remotePasswordIsCredProtected(remotePreAuthOnly && remotePasswordIsCredProtected),
       _username(qualifiedUserName),
       _statusText(remotePreAuthOnly
           ? L"Signed in via RDP. Enter your 6-digit TOTP code, click Send Push Approval, or press Enter if exempt."
@@ -127,6 +129,14 @@ IFACEMETHODIMP DomainGateCredential::GetFieldState(
     if (!pcpfs || !pcpfis) return E_POINTER;
     *pcpfis = CPFIS_NONE;
 
+    bool remotePreAuthOnly = false;
+    bool hasUserSid = false;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        remotePreAuthOnly = _remotePreAuthOnly;
+        hasUserSid = !_userSid.empty();
+    }
+
     switch (dwFieldID) {
         case FID_LARGE_TEXT:
             *pcpfs = CPFS_DISPLAY_IN_BOTH;
@@ -135,16 +145,16 @@ IFACEMETHODIMP DomainGateCredential::GetFieldState(
             *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
             return S_OK;
         case FID_USERNAME:
-            *pcpfs = (_remotePreAuthOnly || !_userSid.empty()) ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
-            *pcpfis = (!_remotePreAuthOnly && _userSid.empty()) ? CPFIS_FOCUSED : CPFIS_NONE;
+            *pcpfs = (remotePreAuthOnly || hasUserSid) ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
+            *pcpfis = (!remotePreAuthOnly && !hasUserSid) ? CPFIS_FOCUSED : CPFIS_NONE;
             return S_OK;
         case FID_PASSWORD:
-            *pcpfs = _remotePreAuthOnly ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
-            *pcpfis = (!_remotePreAuthOnly && !_userSid.empty()) ? CPFIS_FOCUSED : CPFIS_NONE;
+            *pcpfs = remotePreAuthOnly ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
+            *pcpfis = (!remotePreAuthOnly && hasUserSid) ? CPFIS_FOCUSED : CPFIS_NONE;
             return S_OK;
         case FID_MFA_CODE:
             *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
-            *pcpfis = _remotePreAuthOnly ? CPFIS_FOCUSED : CPFIS_NONE;
+            *pcpfis = remotePreAuthOnly ? CPFIS_FOCUSED : CPFIS_NONE;
             return S_OK;
         case FID_SEND_PUSH_LINK:
         case FID_SUBMIT:
@@ -215,10 +225,12 @@ IFACEMETHODIMP DomainGateCredential::SetStringValue(DWORD dwFieldID, PCWSTR psz)
         switch (dwFieldID) {
             case FID_USERNAME:
                 _approvedPush.Clear();
+                _remotePasswordIsCredProtected = false;
                 _username = std::move(val);
                 return S_OK;
             case FID_PASSWORD:
                 _approvedPush.Clear();
+                _remotePasswordIsCredProtected = false;
                 _password.assign(val);
                 if (!val.empty()) SecureZeroMemory(val.data(), val.size() * sizeof(wchar_t));
                 return S_OK;
@@ -288,12 +300,13 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
         constexpr bool skipPwd = false;
 #endif
 
+        const bool deferPwdToLsa = CanDeferPasswordVerifyToLsa();
         if (user.empty() || (!skipPwd && pwdCopy.empty())) {
             UpdateStatusText(L"Enter your username and password first, then click Send Push Approval.", myGen);
             return S_OK;
         }
 
-        if (!skipPwd && !VerifyWindowsPassword(domain, user, pwdCopy)) {
+        if (!skipPwd && !deferPwdToLsa && !VerifyWindowsPassword(domain, user, pwdCopy)) {
             UpdateStatusText(L"Invalid username or password.", myGen);
             return S_OK;
         }
@@ -464,14 +477,17 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
         constexpr bool skipPwd = false;
 #endif
 
+        const bool deferPwdToLsa = CanDeferPasswordVerifyToLsa();
         if (user.empty() || (!skipPwd && password.empty())) {
             if (ppszOptionalStatusText) AllocCoTaskString(L"Enter your username and password.", ppszOptionalStatusText);
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
             return S_OK;
         }
 
-        // Step 1: Verify AD/Windows password BEFORE contacting MFA server
-        if (!skipPwd && !VerifyWindowsPassword(domain, user, password)) {
+        // Step 1: Verify AD/Windows password BEFORE contacting MFA server.
+        // For CredSSP-protected RDP NLA credentials where LogonUI cannot decrypt the LSASS CredProtect blob,
+        // CredSSP already validated the AD password before LogonUI launched and LSASS will re-verify it in LsaLogonUser.
+        if (!skipPwd && !deferPwdToLsa && !VerifyWindowsPassword(domain, user, password)) {
             if (ppszOptionalStatusText) AllocCoTaskString(L"Invalid username or password.", ppszOptionalStatusText);
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
             return S_OK;
@@ -596,6 +612,23 @@ IFACEMETHODIMP DomainGateCredential::ReportResult(
     if (ppszOptionalStatusText) *ppszOptionalStatusText = nullptr;
     if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
     if (ntsStatus != 0) {
+        ICredentialProviderCredentialEvents* ev = nullptr;
+        bool revealPassword = false;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (_remotePreAuthOnly) {
+                _remotePreAuthOnly = false;
+                _remotePasswordIsCredProtected = false;
+                revealPassword = true;
+                ev = _events;
+                if (ev) ev->AddRef();
+            }
+        }
+        if (revealPassword && ev) {
+            ev->SetFieldState(this, FID_PASSWORD, CPFS_DISPLAY_IN_SELECTED_TILE);
+            ev->SetFieldInteractiveState(this, FID_PASSWORD, CPFIS_FOCUSED);
+            ev->Release();
+        }
         if (ppszOptionalStatusText) AllocCoTaskString(L"Windows rejected the credentials. Verify your domain password.", ppszOptionalStatusText);
         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
     }
@@ -633,12 +666,35 @@ void DomainGateCredential::ParseDomainAndUser(const std::wstring& input, std::ws
 }
 
 std::wstring DomainGateCredential::ScenarioToApiString() const {
-    if (_cpus == CPUS_UNLOCK_WORKSTATION) return L"WorkstationUnlock";
     if (_cpus == CPUS_CREDUI) return L"UacElevation";
+    if (_cpus == CPUS_UNLOCK_WORKSTATION) {
+        bool remotePreAuthOnly = false;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            remotePreAuthOnly = _remotePreAuthOnly;
+        }
+        // Incoming RDP NLA reconnect (UpdateRemoteCredential -> SetSerialization over remote session)
+        // is evaluated as RemoteDesktop so RDP MFA policies apply consistently to both fresh logons and reconnects.
+        return (remotePreAuthOnly && GetSystemMetrics(SM_REMOTESESSION) != 0)
+            ? L"RemoteDesktop"
+            : L"WorkstationUnlock";
+    }
     if (_cpus == CPUS_LOGON) {
         return (GetSystemMetrics(SM_REMOTESESSION) != 0) ? L"RemoteDesktop" : L"InteractiveLogon";
     }
     return L"Unknown";
+}
+
+bool DomainGateCredential::CanDeferPasswordVerifyToLsa() const noexcept {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_remotePreAuthOnly || !_remotePasswordIsCredProtected) {
+        return false;
+    }
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
+    return true;
+#else
+    return GetSystemMetrics(SM_REMOTESESSION) != 0;
+#endif
 }
 
 bool DomainGateCredential::VerifyWindowsPassword(

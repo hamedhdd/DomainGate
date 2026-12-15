@@ -3,23 +3,95 @@
 #include "Guids.h"
 #include "ScenarioPolicy.h"
 #include <propkey.h>
+#include <sddl.h>
 #include <wincred.h>
 
 namespace DomainGate {
 
 namespace {
 
+void SplitNormalizedAccount(const std::wstring& input, std::wstring& outDomPrefix, std::wstring& outUser) {
+    outDomPrefix.clear();
+    outUser.clear();
+    size_t slash = input.find(L'\\');
+    if (slash != std::wstring::npos) {
+        outDomPrefix = input.substr(0, slash);
+        outUser = input.substr(slash + 1);
+    } else {
+        size_t at = input.find(L'@');
+        if (at != std::wstring::npos) {
+            outUser = input.substr(0, at);
+            outDomPrefix = input.substr(at + 1);
+        } else {
+            outUser = input;
+        }
+    }
+    size_t dot = outDomPrefix.find(L'.');
+    if (dot != std::wstring::npos) {
+        outDomPrefix = outDomPrefix.substr(0, dot);
+    }
+}
+
+bool NormalizedAccountsMatch(const std::wstring& a, const std::wstring& b) {
+    std::wstring domA, userA, domB, userB;
+    SplitNormalizedAccount(a, domA, userA);
+    SplitNormalizedAccount(b, domB, userB);
+    if (userA.empty() || userB.empty() || _wcsicmp(userA.c_str(), userB.c_str()) != 0) {
+        return false;
+    }
+    if (domA.empty() || domB.empty()) {
+        return true;
+    }
+    return _wcsicmp(domA.c_str(), domB.c_str()) == 0;
+}
+
+bool TryResolveAccountSidString(const std::wstring& accountName, std::wstring& outSid) noexcept {
+    outSid.clear();
+    if (accountName.empty() || accountName.size() > 512) {
+        return false;
+    }
+    try {
+        DWORD cbSid = 0;
+        DWORD cchDom = 0;
+        SID_NAME_USE use = SidTypeUnknown;
+        LookupAccountNameW(nullptr, accountName.c_str(), nullptr, &cbSid, nullptr, &cchDom, &use);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || cbSid == 0 || cbSid > 1024 || cchDom > 512) {
+            return false;
+        }
+
+        std::vector<BYTE> sidBuf(cbSid, 0);
+        std::vector<wchar_t> domBuf(cchDom > 0 ? cchDom : 1, L'\0');
+        if (!LookupAccountNameW(nullptr, accountName.c_str(), sidBuf.data(), &cbSid, domBuf.data(), &cchDom, &use)) {
+            return false;
+        }
+
+        LPWSTR sidStr = nullptr;
+        if (!ConvertSidToStringSidW(sidBuf.data(), &sidStr) || !sidStr) {
+            return false;
+        }
+        outSid.assign(sidStr);
+        LocalFree(sidStr);
+        return !outSid.empty();
+    } catch (...) {
+        outSid.clear();
+        return false;
+    }
+}
+
 bool UnpackCredBufferAttempt(
     DWORD flags,
     const BYTE* raw,
     DWORD cbRaw,
+    bool allowProtectedPassthrough,
     std::wstring& outUser,
     std::wstring& outDomain,
-    SecureWString& outPassword) noexcept
+    SecureWString& outPassword,
+    bool& outPasswordIsProtected) noexcept
 {
     outUser.clear();
     outDomain.clear();
     outPassword.scrub();
+    outPasswordIsProtected = false;
 
     DWORD cchUser = 0, cchDom = 0, cchPass = 0;
     BOOL probe = CredUnPackAuthenticationBufferW(
@@ -34,15 +106,16 @@ bool UnpackCredBufferAttempt(
         return false;
     }
 
-    constexpr DWORD kMaxFieldChars = 512;
-    if (cchUser == 0 || cchUser > kMaxFieldChars || cchDom > kMaxFieldChars || cchPass > kMaxFieldChars) {
+    constexpr DWORD kMaxIdentityChars = 512;
+    constexpr DWORD kMaxPasswordChars = 2048;
+    if (cchUser == 0 || cchUser > kMaxIdentityChars || cchDom > kMaxIdentityChars || cchPass > kMaxPasswordChars) {
         return false;
     }
 
     try {
-        std::vector<wchar_t> userBuf(cchUser, L'\0');
-        std::vector<wchar_t> domBuf(cchDom > 0 ? cchDom : 1, L'\0');
-        std::vector<wchar_t> passBuf(cchPass > 0 ? cchPass : 1, L'\0');
+        std::vector<wchar_t> userBuf(cchUser + 1, L'\0');
+        std::vector<wchar_t> domBuf(cchDom + 1, L'\0');
+        std::vector<wchar_t> passBuf(cchPass + 1, L'\0');
 
         DWORD uLen = cchUser;
         DWORD dLen = cchDom;
@@ -68,18 +141,33 @@ bool UnpackCredBufferAttempt(
                 CRED_PROTECTION_TYPE protType = CredUnprotected;
                 if (CredIsProtectedW(passBuf.data(), &protType) && protType != CredUnprotected) {
                     DWORD unprotLen = 0;
-                    if (!CredUnprotectW(FALSE, passBuf.data(), static_cast<DWORD>(wcslen(passBuf.data())), nullptr, &unprotLen)
+                    const DWORD passChars = static_cast<DWORD>(wcslen(passBuf.data()));
+                    bool decrypted = false;
+                    if (!CredUnprotectW(FALSE, passBuf.data(), passChars, nullptr, &unprotLen)
                         && GetLastError() == ERROR_INSUFFICIENT_BUFFER
-                        && unprotLen > 0 && unprotLen <= kMaxFieldChars) {
-                        std::vector<wchar_t> clearBuf(unprotLen, L'\0');
-                        if (CredUnprotectW(FALSE, passBuf.data(), static_cast<DWORD>(wcslen(passBuf.data())), clearBuf.data(), &unprotLen)) {
+                        && unprotLen > 0 && unprotLen <= kMaxPasswordChars) {
+                        std::vector<wchar_t> clearBuf(unprotLen + 1, L'\0');
+                        DWORD clearCap = unprotLen;
+                        if (CredUnprotectW(FALSE, passBuf.data(), passChars, clearBuf.data(), &clearCap)) {
                             clearBuf.back() = L'\0';
-                            outPassword.assign(clearBuf.data());
+                            if (clearBuf[0] != L'\0') {
+                                outPassword.assign(clearBuf.data());
+                                outPasswordIsProtected = false;
+                                decrypted = true;
+                            }
                         }
                         SecureZeroMemory(clearBuf.data(), clearBuf.size() * sizeof(wchar_t));
                     }
+                    // On Windows Server/10/11 RDP NLA, CredSSP protects the password in termsrv/LSASS
+                    // so LogonUI cannot decrypt it via CredUnprotectW(FALSE). Preserve the genuine
+                    // CredProtect string for LSASS to decrypt authoritatively during LsaLogonUser.
+                    if (!decrypted && allowProtectedPassthrough) {
+                        outPassword.assign(passBuf.data());
+                        outPasswordIsProtected = true;
+                    }
                 } else {
                     outPassword.assign(passBuf.data());
+                    outPasswordIsProtected = false;
                 }
             }
         }
@@ -88,6 +176,7 @@ bool UnpackCredBufferAttempt(
         return ok != FALSE && !outUser.empty() && !outPassword.empty();
     } catch (...) {
         outPassword.scrub();
+        outPasswordIsProtected = false;
         return false;
     }
 }
@@ -95,10 +184,12 @@ bool UnpackCredBufferAttempt(
 bool TryUnpackRemoteCredential(
     const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs,
     std::wstring& outQualifiedUser,
-    SecureWString& outPassword) noexcept
+    SecureWString& outPassword,
+    bool& outPasswordIsProtected) noexcept
 {
     outQualifiedUser.clear();
     outPassword.scrub();
+    outPasswordIsProtected = false;
 
     constexpr DWORD kMaxSerializedBytes = 64u * 1024u;
     if (!pcpcs || !pcpcs->rgbSerialization || pcpcs->cbSerialization == 0 || pcpcs->cbSerialization > kMaxSerializedBytes) {
@@ -106,10 +197,21 @@ bool TryUnpackRemoteCredential(
     }
 
     std::wstring user, dom;
-    // Try CredProtect-aware unpack first (standard for Windows 10/11/Server NLA CredSSP), then plain buffer fallback.
-    bool ok = UnpackCredBufferAttempt(CRED_PACK_PROTECTED_CREDENTIALS, pcpcs->rgbSerialization, pcpcs->cbSerialization, user, dom, outPassword);
+    // 1. Try CredProtect-decrypting unpack first (cleartext when same-session decryption succeeds).
+    bool ok = UnpackCredBufferAttempt(
+        CRED_PACK_PROTECTED_CREDENTIALS,
+        pcpcs->rgbSerialization,
+        pcpcs->cbSerialization,
+        /*allowProtectedPassthrough=*/false,
+        user, dom, outPassword, outPasswordIsProtected);
+    // 2. Fallback to raw unpack (flags=0): extracts cleartext OR preserves CredSSP/LSASS CredProtect blob.
     if (!ok) {
-        ok = UnpackCredBufferAttempt(0, pcpcs->rgbSerialization, pcpcs->cbSerialization, user, dom, outPassword);
+        ok = UnpackCredBufferAttempt(
+            0,
+            pcpcs->rgbSerialization,
+            pcpcs->cbSerialization,
+            /*allowProtectedPassthrough=*/true,
+            user, dom, outPassword, outPasswordIsProtected);
     }
     if (!ok) {
         return false;
@@ -125,6 +227,7 @@ bool TryUnpackRemoteCredential(
     } catch (...) {
         outQualifiedUser.clear();
         outPassword.scrub();
+        outPasswordIsProtected = false;
         return false;
     }
 }
@@ -155,6 +258,10 @@ DomainGateProvider::DomainGateProvider() noexcept {
 DomainGateProvider::~DomainGateProvider() noexcept {
     ReleaseCredentials();
     ClearRemoteCredentials();
+    if (_events) {
+        _events->Release();
+        _events = nullptr;
+    }
     if (_userArray) {
         _userArray->Release();
         _userArray = nullptr;
@@ -164,6 +271,7 @@ DomainGateProvider::~DomainGateProvider() noexcept {
 
 void DomainGateProvider::ClearRemoteCredentials() noexcept {
     _hasRemotePreAuthCreds = false;
+    _remotePasswordIsCredProtected = false;
     _remoteQualifiedUser.clear();
     _remotePassword.scrub();
 }
@@ -216,7 +324,10 @@ IFACEMETHODIMP DomainGateProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SC
 
 IFACEMETHODIMP DomainGateProvider::SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs) noexcept {
     ClearRemoteCredentials();
-    if (_cpus != CPUS_LOGON || !_cfg.enableForRdp || !pcpcs) {
+    // Accept NLA / CredSSP credentials for BOTH fresh RDP logon (CPUS_LOGON) and
+    // RDP reconnect to an existing disconnected/locked session (CPUS_UNLOCK_WORKSTATION).
+    const bool allowedScenario = (_cpus == CPUS_LOGON || _cpus == CPUS_UNLOCK_WORKSTATION);
+    if (!allowedScenario || !_cfg.enableForRdp || !pcpcs) {
         return S_OK;
     }
     if (!IsEqualGUID(pcpcs->clsidCredentialProvider, CLSID_DomainGateCredentialProvider)) {
@@ -225,19 +336,48 @@ IFACEMETHODIMP DomainGateProvider::SetSerialization(const CREDENTIAL_PROVIDER_CR
 
     std::wstring qualUser;
     SecureWString pwd;
-    if (TryUnpackRemoteCredential(pcpcs, qualUser, pwd)) {
+    bool pwdIsProtected = false;
+    if (TryUnpackRemoteCredential(pcpcs, qualUser, pwd, pwdIsProtected)) {
+#ifndef DOMAINGATE_ENABLE_TEST_HOOKS
+        // Never accept an undecrypted CredProtect passthrough blob outside a genuine remote RDP session
+        // where CredSSP already authenticated the password on the server.
+        if (pwdIsProtected && GetSystemMetrics(SM_REMOTESESSION) == 0) {
+            pwd.scrub();
+            return S_OK;
+        }
+#endif
         _remoteQualifiedUser = std::move(qualUser);
         _remotePassword = std::move(pwd);
+        _remotePasswordIsCredProtected = pwdIsProtected;
         _hasRemotePreAuthCreds = true;
+
+        // If LogonUI already enumerated tiles before calling SetSerialization, prompt a tile refresh.
+        if (_events && !_credentials.empty()) {
+            _events->CredentialsChanged(_adviseContext);
+        }
     }
     return S_OK;
 }
 
-IFACEMETHODIMP DomainGateProvider::Advise(ICredentialProviderEvents* /*pcpe*/, UINT_PTR /*upAdviseContext*/) noexcept {
+IFACEMETHODIMP DomainGateProvider::Advise(ICredentialProviderEvents* pcpe, UINT_PTR upAdviseContext) noexcept {
+    if (_events) {
+        _events->Release();
+        _events = nullptr;
+    }
+    _events = pcpe;
+    _adviseContext = upAdviseContext;
+    if (_events) {
+        _events->AddRef();
+    }
     return S_OK;
 }
 
 IFACEMETHODIMP DomainGateProvider::UnAdvise() noexcept {
+    if (_events) {
+        _events->Release();
+        _events = nullptr;
+    }
+    _adviseContext = 0;
     return S_OK;
 }
 
@@ -284,48 +424,75 @@ IFACEMETHODIMP DomainGateProvider::SetUserArray(ICredentialProviderUserArray* us
 void DomainGateProvider::BuildCredentials() noexcept {
     ReleaseCredentials();
     try {
-        // When RDP NLA / CredSSP already supplied the user's username + password via UpdateRemoteCredential -> SetSerialization,
-        // present a 2FA-only tile at index 0 (username & password hidden, TOTP box focused) so the user enters their password only once.
+        bool emittedRemoteTile = false;
+        bool remoteTileHasSid = false;
+
+        // When RDP NLA / CredSSP already supplied the user's username + password via UpdateRemoteCredential -> SetSerialization
+        // (for either fresh CPUS_LOGON or reconnect CPUS_UNLOCK_WORKSTATION), present a 2FA-only tile at index 0
+        // (username & password hidden, TOTP box focused) so the user enters their password only once.
         if (_hasRemotePreAuthCreds && !_remoteQualifiedUser.empty() && !_remotePassword.empty()) {
             std::wstring matchedSid;
+            std::wstring matchedQual = _remoteQualifiedUser;
             std::wstring matchedDisp = _remoteQualifiedUser;
-            if (_userArray) {
-                DWORD count = 0;
-                if (SUCCEEDED(_userArray->GetCount(&count))) {
-                    for (DWORD i = 0; i < count && i < 64; ++i) {
-                        ICredentialProviderUser* user = nullptr;
-                        if (SUCCEEDED(_userArray->GetAt(i, &user)) && user) {
-                            PWSTR sid = nullptr;
-                            PWSTR qualName = nullptr;
-                            PWSTR dispName = nullptr;
-                            user->GetSid(&sid);
-                            user->GetStringValue(PKEY_Identity_QualifiedUserName, &qualName);
-                            user->GetStringValue(PKEY_Identity_DisplayName, &dispName);
-                            if (qualName && _wcsicmp(qualName, _remoteQualifiedUser.c_str()) == 0) {
-                                if (sid) matchedSid = sid;
-                                if (dispName && dispName[0] != L'\0') matchedDisp = dispName;
-                            }
-                            if (sid) CoTaskMemFree(sid);
-                            if (qualName) CoTaskMemFree(qualName);
-                            if (dispName) CoTaskMemFree(dispName);
-                            user->Release();
-                            if (!matchedSid.empty()) break;
+            DWORD userArrayCount = 0;
+
+            if (_userArray && SUCCEEDED(_userArray->GetCount(&userArrayCount)) && userArrayCount > 0) {
+                std::wstring resolvedRemoteSid;
+                TryResolveAccountSidString(_remoteQualifiedUser, resolvedRemoteSid);
+
+                for (DWORD i = 0; i < userArrayCount && i < 64; ++i) {
+                    ICredentialProviderUser* user = nullptr;
+                    if (SUCCEEDED(_userArray->GetAt(i, &user)) && user) {
+                        PWSTR sid = nullptr;
+                        PWSTR qualName = nullptr;
+                        PWSTR dispName = nullptr;
+                        user->GetSid(&sid);
+                        user->GetStringValue(PKEY_Identity_QualifiedUserName, &qualName);
+                        user->GetStringValue(PKEY_Identity_DisplayName, &dispName);
+
+                        bool isMatch = false;
+                        if (!resolvedRemoteSid.empty() && sid && _wcsicmp(sid, resolvedRemoteSid.c_str()) == 0) {
+                            isMatch = true;
+                        } else if (qualName && _wcsicmp(qualName, _remoteQualifiedUser.c_str()) == 0) {
+                            isMatch = true;
+                        } else if (qualName && NormalizedAccountsMatch(qualName, _remoteQualifiedUser)) {
+                            isMatch = true;
                         }
+
+                        if (isMatch) {
+                            // Credential Provider v2 invariant: GetUserSid must ONLY return a SID present in _userArray.
+                            if (sid) matchedSid = sid;
+                            if (qualName && qualName[0] != L'\0') matchedQual = qualName;
+                            if (dispName && dispName[0] != L'\0') matchedDisp = dispName;
+                        }
+                        if (sid) CoTaskMemFree(sid);
+                        if (qualName) CoTaskMemFree(qualName);
+                        if (dispName) CoTaskMemFree(dispName);
+                        user->Release();
+                        if (!matchedSid.empty()) break;
                     }
                 }
             }
 
-            _credentials.push_back(new DomainGateCredential(
-                _cpus,
-                _cfg,
-                matchedSid,
-                _remoteQualifiedUser,
-                matchedDisp,
-                _remotePassword.str(),
-                /*remotePreAuthOnly=*/true));
+            // On CPUS_UNLOCK_WORKSTATION with a populated user array, only emit the 2FA-only tile when
+            // matched to the locked session user's SID; otherwise fall through to normal user tiles so LogonUI
+            // never hides the unlock tile.
+            if (_cpus != CPUS_UNLOCK_WORKSTATION || userArrayCount == 0 || !matchedSid.empty()) {
+                _credentials.push_back(new DomainGateCredential(
+                    _cpus,
+                    _cfg,
+                    matchedSid,
+                    matchedQual,
+                    matchedDisp,
+                    _remotePassword.str(),
+                    /*remotePreAuthOnly=*/true,
+                    /*remotePasswordIsCredProtected=*/_remotePasswordIsCredProtected));
+                emittedRemoteTile = true;
+                remoteTileHasSid = !matchedSid.empty();
+            }
         }
 
-        if (_userArray && !_hasRemotePreAuthCreds) {
+        if (_userArray && !emittedRemoteTile) {
             DWORD count = 0;
             if (SUCCEEDED(_userArray->GetCount(&count))) {
                 for (DWORD i = 0; i < count && i < 64; ++i) {
@@ -356,8 +523,13 @@ void DomainGateProvider::BuildCredentials() noexcept {
             }
         }
 
-        // Always expose a manual ("Other user" / UAC) tile when no user array exists or for interactive logon/UAC
-        if (_credentials.empty() || _cpus == CPUS_LOGON || _cpus == CPUS_CREDUI) {
+        // Expose a manual ("Other user" / UAC) tile when needed, without creating a duplicate competing
+        // empty-SID tile behind an already-emitted empty-SID RDP NLA 2FA-only tile.
+        const bool needOtherUserTile =
+            _credentials.empty() ||
+            _cpus == CPUS_CREDUI ||
+            (_cpus == CPUS_LOGON && (!emittedRemoteTile || remoteTileHasSid));
+        if (needOtherUserTile) {
             _credentials.push_back(new DomainGateCredential(_cpus, _cfg, L"", L"", L"DomainGate MFA"));
         }
     } catch (...) {}

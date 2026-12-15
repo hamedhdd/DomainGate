@@ -40,8 +40,12 @@ inline bool ShouldEnforceForScenario(
             const bool isRdp = (GetSystemMetrics(SM_REMOTESESSION) != 0);
             return isRdp ? cfg.enableForRdp : cfg.enableForLogon;
         }
-        case CPUS_UNLOCK_WORKSTATION:
-            return cfg.enableForUnlock;
+        case CPUS_UNLOCK_WORKSTATION: {
+            const bool isRdp = (GetSystemMetrics(SM_REMOTESESSION) != 0);
+            // Enforce RDP reconnects (CPUS_UNLOCK_WORKSTATION over remote session) whenever RDP OR Unlock is enabled
+            // so a disconnected session cannot bypass RDP MFA when EnableForUnlock=0.
+            return isRdp ? (cfg.enableForRdp || cfg.enableForUnlock) : cfg.enableForUnlock;
+        }
         case CPUS_CREDUI: {
             if (!cfg.enableForUac) return false;
             if (cfg.applyCredUiToAllPrompts) return true;

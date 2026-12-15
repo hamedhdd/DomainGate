@@ -2,6 +2,20 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.4.1] - 2026-12-15
+
+### Fixed
+- **RDP NLA Reconnect (`CPUS_UNLOCK_WORKSTATION`) & Cross-Session `CredProtect` Handling (`DomainGateProvider.cpp`, `DomainGateCredential.cpp`, `ScenarioPolicy.h`, `SecureMemory.h`):**
+  - Live tracing on Windows Server 2025 showed that reconnecting via RDP NLA to an existing disconnected session invokes `UpdateRemoteCredential` -> `SetSerialization` under **`CPUS_UNLOCK_WORKSTATION`** (`cpus = 2`) with a `CredProtect`-packed `KERB_INTERACTIVE_LOGON` (`cbSer = 228`), which `v1.4.0` dropped because `SetSerialization` only checked `CPUS_LOGON`.
+  - Accepted both `CPUS_LOGON` and `CPUS_UNLOCK_WORKSTATION` in `DomainGateProvider::SetSerialization`, with `Advise`/`CredentialsChanged` support for late serialization handoffs.
+  - Raised password buffer bounds for `CredProtect` blobs (`2048` UTF-16 chars, checked against `64 KB` max) with `+1` null-terminator sentinels; when `LogonUI` cannot decrypt a cross-session CredSSP/LSASS `CredProtect` blob via `CredUnprotectW(FALSE)`, preserved the genuine protected blob exclusively inside remote RDP sessions (`SM_REMOTESESSION != 0`) so LSASS decrypts and verifies it authoritatively in `LsaLogonUser` after full DomainGate MFA + single-use `/decision/consume`.
+  - Matched NLA credentials against `ICredentialProviderUserArray` via `LookupAccountNameW` SID resolution + normalized domain/UPN comparison (`ABR\user`, `abr.test\user`, `user@abr.test`) while strictly obeying the Credential Provider v2 invariant (never emitting a SID absent from `_userArray` and never emitting a competing duplicate empty-SID tile).
+  - Mapped incoming RDP NLA reconnects (`CPUS_UNLOCK_WORKSTATION` with `_remotePreAuthOnly && SM_REMOTESESSION != 0`) to the `RemoteDesktop` policy scenario and enforced `CPUS_UNLOCK_WORKSTATION` on remote sessions whenever `EnableForRdp` OR `EnableForUnlock` is enabled so disconnected sessions cannot bypass RDP MFA.
+  - Added fail-safe password field reveal in `ReportResult(ntsStatus != 0)` if LSASS ever rejects a pre-authenticated NLA credential.
+
+### Added
+- Extended `tests/DomainGate.CpTestHarness/main.cpp` with a full `CPUS_UNLOCK_WORKSTATION` + `CredPackAuthenticationBufferW(CRED_PACK_PROTECTED_CREDENTIALS)` + mock `ICredentialProviderUserArray` (UPN-to-SID match) + `ICredentialProviderEvents::CredentialsChanged` test.
+
 ## [1.4.0] - 2026-12-15
 
 ### Added

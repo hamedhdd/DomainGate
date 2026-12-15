@@ -136,8 +136,8 @@ inline HRESULT SerializeKerberosLogon(
     *ppOutBuffer = nullptr;
     *pcbOutBuffer = 0;
 
-    // Enforce safe upper bounds (Unicode LSA strings max 32766 bytes; cap well below at 512 chars).
-    if (domain.size() > 256 || username.size() > 256 || password.size() > 512) {
+    // Enforce safe upper bounds (Unicode LSA strings max 32766 bytes; allow up to 2048 chars for CredProtect blobs).
+    if (domain.size() > 256 || username.size() > 256 || password.size() > 2048) {
         return E_INVALIDARG;
     }
 

@@ -268,7 +268,7 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
             "if (-not $acct) { " +
                 "$dcCount = @(Get-ADDomainController -Filter *).Count; " +
                 "$readyCutoffUtc = [DateTime]::UtcNow.AddHours(-11); " +
-                "$readyKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $_.EffectiveTime.ToUniversalTime() -le $readyCutoffUtc }); " +
+                "$readyKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ -and ($_.EffectiveTime -is [DateTime]) -and $_.EffectiveTime.ToUniversalTime() -le $readyCutoffUtc }); " +
                 "$addedKds = $false; " +
                 "if ($readyKds.Count -eq 0) { " +
                     "if ($dcCount -le 1) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null; $addedKds = $true; Start-Sleep -Seconds 3 } " +

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.5 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.6 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -265,6 +265,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.6'),
         (Join-Path $repoRoot 'out\publish\server-1.3.5'),
         (Join-Path $repoRoot 'out\publish\server-1.3.4'),
         (Join-Path $repoRoot 'out\publish\server-1.3.3'),
@@ -318,7 +319,7 @@ if ($ProvisionGmsa -and $ServiceAccount.EndsWith('$')) {
         if (-not (Get-ADServiceAccount -Filter "Name -eq '$gmsaName'" -ErrorAction SilentlyContinue)) {
             $dcCount = @(Get-ADDomainController -Filter *).Count
             $readyCutoffUtc = [DateTime]::UtcNow.AddHours(-11)
-            $readyKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $_.EffectiveTime.ToUniversalTime() -le $readyCutoffUtc })
+            $readyKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ -and ($_.EffectiveTime -is [DateTime]) -and $_.EffectiveTime.ToUniversalTime() -le $readyCutoffUtc })
             $addedKds = $false
             if ($readyKds.Count -eq 0) {
                 if ($dcCount -le 1) {

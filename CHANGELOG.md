@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.6] - 2026-12-15
+
+### Fixed
+- **Null-Safe `Get-KdsRootKey` Pipeline Guard (`ProvisionGmsaStep`, `Install-DomainGateDC.ps1`):** Added `$null -ne $_ -and ($_.EffectiveTime -is [DateTime])` before calling `.ToUniversalTime()`, fixing both the PowerShell `$null -le (Get-Date)` false-positive in `v1.3.4` and the `You cannot call a method on a null-valued expression` error in `v1.3.5` when `Get-KdsRootKey` returns a null/uninitialized entry on a fresh Active Directory forest.
+
 ## [1.3.5] - 2026-12-15
 
 ### Fixed

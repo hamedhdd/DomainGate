@@ -830,6 +830,7 @@ public sealed class SetupEngineTests : IDisposable
         string decodedScript = Encoding.Unicode.GetString(Convert.FromBase64String(psCall.Args[encIdx + 1]));
         Assert.Contains("$ProgressPreference='SilentlyContinue'", decodedScript);
         Assert.Contains("Import-Module Kds", decodedScript);
+        Assert.Contains("$null -ne $_ -and ($_.EffectiveTime -is [DateTime])", decodedScript);
         Assert.Contains("EffectiveTime.ToUniversalTime() -le $readyCutoffUtc", decodedScript);
         Assert.Contains("Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))", decodedScript);
         Assert.Contains("Start-Sleep -Seconds 3", decodedScript);

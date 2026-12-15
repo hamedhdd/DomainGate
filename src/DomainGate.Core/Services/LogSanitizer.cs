@@ -1,4 +1,5 @@
 using System.Text;
+using DomainGate.Core.Interfaces;
 
 namespace DomainGate.Core.Services;
 
@@ -37,4 +38,13 @@ public static class LogSanitizer
 
     public static string NormalizeUsername(string? username) =>
         Sanitize(username, 128).ToLowerInvariant();
+}
+
+/// <summary>
+/// Default domain canonicalizer performing pure uppercase normalization without cross-domain aliasing.
+/// </summary>
+public sealed class IdentityDomainCanonicalizer : IDomainCanonicalizer
+{
+    public static IdentityDomainCanonicalizer Instance { get; } = new();
+    public string Canonicalize(string? domain) => LogSanitizer.NormalizeDomain(domain);
 }

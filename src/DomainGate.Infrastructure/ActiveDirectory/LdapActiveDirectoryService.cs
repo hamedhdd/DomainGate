@@ -42,6 +42,25 @@ public sealed class ActiveDirectoryOptions
 }
 
 /// <summary>
+/// Canonicalizes aliases of the configured managed Active Directory domain (DNS FQDN or NetBIOS)
+/// to the canonical uppercase NetBIOS DefaultDomain, while keeping unmanaged/foreign domains isolated.
+/// </summary>
+public sealed class ActiveDirectoryDomainCanonicalizer(ActiveDirectoryOptions options) : IDomainCanonicalizer
+{
+    public string Canonicalize(string? domain)
+    {
+        string norm = LogSanitizer.NormalizeDomain(domain);
+        if (string.IsNullOrEmpty(norm))
+            return norm;
+
+        if (options.IsManagedDomain(norm) && !string.IsNullOrWhiteSpace(options.DefaultDomain))
+            return LogSanitizer.NormalizeDomain(options.DefaultDomain);
+
+        return norm;
+    }
+}
+
+/// <summary>
 /// Queries Active Directory over LDAPS (TLS) with RFC 4515 filter escaping to prevent LDAP injection.
 /// </summary>
 public sealed class LdapActiveDirectoryService : IActiveDirectoryService

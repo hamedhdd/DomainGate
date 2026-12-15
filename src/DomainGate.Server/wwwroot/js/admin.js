@@ -99,10 +99,19 @@
     els.loginMfaCode.focus();
   }
 
+  function applyDefaultDomain(defaultDomain) {
+    if (!defaultDomain) return;
+    const userDom = document.getElementById('newUserDomain');
+    const machDom = document.getElementById('machDomain');
+    if (userDom && !userDom.value.trim()) userDom.value = defaultDomain;
+    if (machDom && !machDom.value.trim()) machDom.value = defaultDomain;
+  }
+
   function showApp(user) {
     els.loginView.classList.add('hidden');
     els.appShell.classList.remove('hidden');
     els.adminIdentityText.textContent = `${user.username} (${user.role})`;
+    if (user.defaultDomain) applyDefaultDomain(user.defaultDomain);
   }
 
   function outcomeTag(outcome) {
@@ -129,6 +138,9 @@
   async function loadDashboard() {
     try {
       const data = await apiFetch('/api/v1/admin/dashboard');
+      if (data.directory && data.directory.defaultDomain) {
+        applyDefaultDomain(data.directory.defaultDomain);
+      }
       const m = data.metrics;
       document.getElementById('metricEnrolled').textContent = String(m.enrolledUsers);
       document.getElementById('metricTotalUsers').textContent = `${m.totalUsers} tracked, ${m.breakGlassUsers} break-glass`;

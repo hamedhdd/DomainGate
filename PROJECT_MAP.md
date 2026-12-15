@@ -31,7 +31,7 @@ DomainGate/
 │   │   ├── Crypto/AesGcmSecretProtector.cs         # AES-256-GCM envelope vault + Windows DPAPI & HKDF MasterKeyProvider
 │   │   ├── Persistence/DomainGateDbContext.cs      # EF Core 9 DbContext with unique indexes & SQLite UTC ms converters
 │   │   ├── Persistence/Repositories.cs             # User, PushChallenge, Machine, Policy, and Audit repositories
-│   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS) & LdapKerberos (389 Kerberos Signing+Sealing) AD resolver with RFC 4515 escaping + Local dev provider
+│   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS), LdapKerberos (389 Signing+Sealing) & ActiveDirectoryDomainCanonicalizer (DNS FQDN -> NetBIOS)
 │   │   ├── Logging/CompositeAuditLogger.cs         # Dual DB + structured ILogger/EventLog audit sink
 │   │   ├── Services/EnrollmentAndMachineServices.cs # TOTP/Recovery/Push enrollment & machine key/mTLS authentication
 │   │   └── InfrastructureServiceCollectionExtensions.cs # DI registration (AddDomainGateServices)

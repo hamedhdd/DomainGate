@@ -122,7 +122,7 @@ public static class AdminRoutes
         var adminPreMfa = app.MapGroup("/api/v1/admin")
             .AddEndpointFilter(new AdminAuthEndpointFilter(requireMfaVerified: false));
 
-        adminPreMfa.MapGet("/me", (HttpContext http) =>
+        adminPreMfa.MapGet("/me", (HttpContext http, DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions) =>
         {
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
             return Results.Ok(new
@@ -130,7 +130,9 @@ public static class AdminRoutes
                 username = session.Username,
                 role = session.Role,
                 mfaVerified = session.MfaVerified,
-                expiresAtUtc = session.ExpiresAtUtc
+                expiresAtUtc = session.ExpiresAtUtc,
+                defaultDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain),
+                dnsDomainName = adOptions.DnsDomainName
             });
         });
 
@@ -217,6 +219,7 @@ public static class AdminRoutes
             IAuditRepository audits,
             IPushChallengeRepository pushes,
             IPkinitCertificateIssuer pkinit,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             CancellationToken ct) =>
         {
             var allUsers = await users.ListAllAsync(ct);
@@ -228,6 +231,11 @@ public static class AdminRoutes
 
             return Results.Ok(new
             {
+                directory = new
+                {
+                    defaultDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain),
+                    dnsDomainName = adOptions.DnsDomainName
+                },
                 metrics = new
                 {
                     totalUsers = allUsers.Count,

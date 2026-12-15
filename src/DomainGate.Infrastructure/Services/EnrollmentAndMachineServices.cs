@@ -25,24 +25,27 @@ public sealed class EnrollmentService
     private readonly ISecretProtector _protector;
     private readonly IPasswordHasher _hasher;
     private readonly IAuditLogger _audit;
+    private readonly IDomainCanonicalizer _domainCanonicalizer;
 
     public EnrollmentService(
         IUserRepository users,
         ITotpAlgorithm totp,
         ISecretProtector protector,
         IPasswordHasher hasher,
-        IAuditLogger audit)
+        IAuditLogger audit,
+        IDomainCanonicalizer? domainCanonicalizer = null)
     {
         _users = users;
         _totp = totp;
         _protector = protector;
         _hasher = hasher;
         _audit = audit;
+        _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
     }
 
     public async Task<UserAccount> EnsureUserAsync(string domain, string samAccountName, string? displayName = null, bool isBreakGlass = false, CancellationToken ct = default)
     {
-        var normDomain = LogSanitizer.NormalizeDomain(domain);
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(samAccountName);
         var existing = await _users.FindByDomainUserAsync(normDomain, normUser, ct);
         if (existing is not null)
@@ -233,17 +236,20 @@ public sealed class MachineRegistrationService
     private readonly IPasswordHasher _hasher;
     private readonly ISecretProtector _protector;
     private readonly IAuditLogger _audit;
+    private readonly IDomainCanonicalizer _domainCanonicalizer;
 
     public MachineRegistrationService(
         IMachineRepository machines,
         IPasswordHasher hasher,
         ISecretProtector protector,
-        IAuditLogger audit)
+        IAuditLogger audit,
+        IDomainCanonicalizer? domainCanonicalizer = null)
     {
         _machines = machines;
         _hasher = hasher;
         _protector = protector;
         _audit = audit;
+        _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
     }
 
     public async Task<MachineRegistrationResult> RegisterOrRotateMachineAsync(
@@ -252,7 +258,7 @@ public sealed class MachineRegistrationService
         string? clientCertThumbprint = null,
         CancellationToken ct = default)
     {
-        var normDomain = LogSanitizer.NormalizeDomain(domain);
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normMachine = LogSanitizer.Sanitize(machineName, 128).ToUpperInvariant();
         var normThumb = string.IsNullOrWhiteSpace(clientCertThumbprint)
             ? null

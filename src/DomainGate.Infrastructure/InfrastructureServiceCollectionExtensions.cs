@@ -71,6 +71,7 @@ public static class InfrastructureServiceCollectionExtensions
             UseKerberosServiceAccount = !bool.TryParse(adSec["UseKerberosServiceAccount"], out bool useKerb) || useKerb
         };
         services.AddSingleton(adOptions);
+        services.AddSingleton<IDomainCanonicalizer, ActiveDirectoryDomainCanonicalizer>();
 
         if (adOptions.Mode.Equals("Ldaps", StringComparison.OrdinalIgnoreCase)
             || adOptions.Mode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase))

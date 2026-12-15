@@ -54,6 +54,15 @@ public interface IActiveDirectoryService
     Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default);
 }
 
+/// <summary>
+/// Maps aliases of the server's managed Active Directory domain (e.g. DNS FQDN "ABR.TEST" -> NetBIOS "ABR")
+/// to a single canonical NetBIOS domain while leaving foreign or local machine domains untouched.
+/// </summary>
+public interface IDomainCanonicalizer
+{
+    string Canonicalize(string? domain);
+}
+
 public interface IPolicyEngine
 {
     Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default);

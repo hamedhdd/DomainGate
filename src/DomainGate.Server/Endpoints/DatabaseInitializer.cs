@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
+using DomainGate.Core.Services;
+using DomainGate.Infrastructure.ActiveDirectory;
 using DomainGate.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 
@@ -13,12 +15,18 @@ public static class DatabaseInitializer
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
         var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
+        var adOptions = scope.ServiceProvider.GetService<ActiveDirectoryOptions>();
 
         await db.Database.EnsureCreatedAsync();
 
         if (db.Database.IsSqlite())
         {
             await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
+        }
+
+        if (adOptions is not null)
+        {
+            await NormalizeManagedDomainAliasesAsync(db, adOptions, logger);
         }
 
         if (!await db.PolicyRules.AnyAsync())
@@ -72,6 +80,62 @@ public static class DatabaseInitializer
             {
                 logger.LogInformation("Provisioned initial admin account '{Username}' from environment/configuration.", username);
             }
+        }
+    }
+
+    /// <summary>
+    /// Safely migrates existing Users and RegisteredMachines records saved under the DNS domain name
+    /// (e.g. "ABR.TEST") to the canonical NetBIOS DefaultDomain (e.g. "ABR") whenever no colliding
+    /// canonical row already exists, preserving all enrolled TOTP/Push/Recovery factors and break-glass flags.
+    /// </summary>
+    public static async Task NormalizeManagedDomainAliasesAsync(
+        DomainGateDbContext db,
+        ActiveDirectoryOptions adOptions,
+        ILogger logger,
+        CancellationToken ct = default)
+    {
+        string canonical = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain);
+        string dnsAlias = LogSanitizer.NormalizeDomain(adOptions.DnsDomainName);
+
+        if (string.IsNullOrWhiteSpace(canonical) ||
+            string.IsNullOrWhiteSpace(dnsAlias) ||
+            canonical.Equals(dnsAlias, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        int migratedUsers = 0;
+        var aliasUsers = await db.Users.Where(u => u.Domain == dnsAlias).ToListAsync(ct);
+        foreach (var u in aliasUsers)
+        {
+            bool collision = await db.Users.AnyAsync(
+                x => x.Domain == canonical && x.SamAccountName == u.SamAccountName, ct);
+            if (!collision)
+            {
+                u.Domain = canonical;
+                migratedUsers++;
+            }
+        }
+
+        int migratedMachines = 0;
+        var aliasMachines = await db.RegisteredMachines.Where(m => m.Domain == dnsAlias).ToListAsync(ct);
+        foreach (var m in aliasMachines)
+        {
+            bool collision = await db.RegisteredMachines.AnyAsync(
+                x => x.Domain == canonical && x.MachineName == m.MachineName, ct);
+            if (!collision)
+            {
+                m.Domain = canonical;
+                migratedMachines++;
+            }
+        }
+
+        if (migratedUsers > 0 || migratedMachines > 0)
+        {
+            await db.SaveChangesAsync(ct);
+            logger.LogInformation(
+                "Canonicalized {UserCount} user(s) and {MachineCount} machine(s) from DNS domain '{DnsAlias}' to NetBIOS domain '{Canonical}'.",
+                migratedUsers, migratedMachines, dnsAlias, canonical);
         }
     }
 }

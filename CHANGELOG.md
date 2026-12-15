@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.10] - 2026-12-15
+
+### Fixed
+- **Canonical Managed AD Domain Resolution (`DNS FQDN` <-> `NetBIOS`, e.g. `ABR.TEST` -> `ABR`):** Introduced `IDomainCanonicalizer` (`ActiveDirectoryDomainCanonicalizer`) wired through `PolicyEngine`, `MfaOrchestrator`, `EnrollmentService`, and `MachineRegistrationService`. Users or endpoints registered with the managed Active Directory DNS FQDN (`ABR.TEST`) now seamlessly match Windows Logon NetBIOS requests (`ABR\username`) and decision tokens—eliminating false `"MFA enrollment is required before login."` errors when an admin enters the FQDN—while foreign or local machine domains remain strictly isolated and fail-closed.
+- **Automatic Startup Alias Migration (`DatabaseInitializer.NormalizeManagedDomainAliasesAsync`):** Safely normalizes existing `Users` and `RegisteredMachines` records stored under `ActiveDirectory:DnsDomainName` (`ABR.TEST`) to canonical `ActiveDirectory:DefaultDomain` (`ABR`) on startup whenever no colliding row exists, preserving all enrolled TOTP/Push/Recovery factors and break-glass flags with zero re-enrollment required.
+- **Dynamic Default Domain in Admin Console (`AdminRoutes.cs`, `index.html`, `admin.js`):** Replaced hardcoded `value="CORP"` inputs on the **Add domain user** and **Register endpoint** forms with the server's configured `ActiveDirectory:DefaultDomain` returned by `/api/v1/admin/me` and `/api/v1/admin/dashboard`.
+
+### Added
+- Regression test `ManagedDomainCanonicalizer_And_Migration_Unify_DnsFqdn_And_NetBios_Without_CrossDomain_Leak` in `tests/DomainGate.Server.Tests/KestrelTlsThumbprintTests.cs` (`39/39` `.NET` tests passing).
+
 ## [1.3.9] - 2026-12-15
 
 ### Fixed

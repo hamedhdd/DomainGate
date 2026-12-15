@@ -22,6 +22,7 @@ public sealed class MfaOrchestrator
     private readonly IRateLimiter _rateLimiter;
     private readonly IAuditLogger _audit;
     private readonly TimeProvider _timeProvider;
+    private readonly IDomainCanonicalizer _domainCanonicalizer;
 
     public MfaOrchestrator(
         IUserRepository users,
@@ -31,7 +32,8 @@ public sealed class MfaOrchestrator
         IDecisionTokenService decisionTokens,
         IRateLimiter rateLimiter,
         IAuditLogger audit,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IDomainCanonicalizer? domainCanonicalizer = null)
     {
         _users = users;
         _pushChallenges = pushChallenges;
@@ -41,11 +43,12 @@ public sealed class MfaOrchestrator
         _rateLimiter = rateLimiter;
         _audit = audit;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
     }
 
     public async Task<MfaVerificationResult> VerifyFactorAsync(MfaVerificationRequest request, CancellationToken ct = default)
     {
-        var domain = LogSanitizer.NormalizeDomain(request.Domain);
+        var domain = _domainCanonicalizer.Canonicalize(request.Domain);
         var username = LogSanitizer.NormalizeUsername(request.Username);
         var machine = LogSanitizer.Sanitize(request.MachineName, 128).ToUpperInvariant();
         var now = _timeProvider.GetUtcNow();
@@ -111,7 +114,7 @@ public sealed class MfaOrchestrator
 
     public async Task<PushInitiationResult> InitiatePushAsync(PushInitiationRequest request, CancellationToken ct = default)
     {
-        var domain = LogSanitizer.NormalizeDomain(request.Domain);
+        var domain = _domainCanonicalizer.Canonicalize(request.Domain);
         var username = LogSanitizer.NormalizeUsername(request.Username);
         var machine = LogSanitizer.Sanitize(request.MachineName, 128).ToUpperInvariant();
         var now = _timeProvider.GetUtcNow();
@@ -213,7 +216,7 @@ public sealed class MfaOrchestrator
             }
 
             var (token, exp) = _decisionTokens.IssueDecisionToken(
-                challenge.User.Domain, challenge.User.SamAccountName, challenge.MachineName, challenge.Scenario, MfaFactorType.Push);
+                _domainCanonicalizer.Canonicalize(challenge.User.Domain), challenge.User.SamAccountName, challenge.MachineName, challenge.Scenario, MfaFactorType.Push);
             return new PushStatusResult(challenge.Id, PushChallengeStatus.Approved, token, exp, "Push approved.");
         }
 
@@ -230,7 +233,7 @@ public sealed class MfaOrchestrator
         string correlationId,
         CancellationToken ct = default)
     {
-        var normDomain = LogSanitizer.NormalizeDomain(domain);
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(username);
         var normMachine = LogSanitizer.Sanitize(authenticatedMachineName, 128).ToUpperInvariant();
 
@@ -346,7 +349,7 @@ public sealed class MfaOrchestrator
             req.CorrelationId,
             eventType,
             outcome,
-            LogSanitizer.NormalizeDomain(req.Domain),
+            _domainCanonicalizer.Canonicalize(req.Domain),
             LogSanitizer.NormalizeUsername(req.Username),
             LogSanitizer.Sanitize(req.MachineName, 128),
             LogSanitizer.Sanitize(req.ClientIp, 64),

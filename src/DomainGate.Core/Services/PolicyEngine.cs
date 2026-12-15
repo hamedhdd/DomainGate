@@ -15,22 +15,25 @@ public sealed class PolicyEngine : IPolicyEngine
     private readonly IPolicyRepository _policies;
     private readonly IActiveDirectoryService _adService;
     private readonly IAuditLogger _audit;
+    private readonly IDomainCanonicalizer _domainCanonicalizer;
 
     public PolicyEngine(
         IUserRepository users,
         IPolicyRepository policies,
         IActiveDirectoryService adService,
-        IAuditLogger audit)
+        IAuditLogger audit,
+        IDomainCanonicalizer? domainCanonicalizer = null)
     {
         _users = users;
         _policies = policies;
         _adService = adService;
         _audit = audit;
+        _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
     }
 
     public async Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default)
     {
-        var domain = LogSanitizer.NormalizeDomain(request.Domain);
+        var domain = _domainCanonicalizer.Canonicalize(request.Domain);
         var username = LogSanitizer.NormalizeUsername(request.Username);
 
         if (string.IsNullOrWhiteSpace(domain) || string.IsNullOrWhiteSpace(username))
@@ -171,7 +174,7 @@ public sealed class PolicyEngine : IPolicyEngine
             req.CorrelationId,
             eventType,
             outcome,
-            LogSanitizer.NormalizeDomain(req.Domain),
+            _domainCanonicalizer.Canonicalize(req.Domain),
             LogSanitizer.NormalizeUsername(req.Username),
             LogSanitizer.Sanitize(req.MachineName, 128),
             LogSanitizer.Sanitize(req.ClientIp, 64),

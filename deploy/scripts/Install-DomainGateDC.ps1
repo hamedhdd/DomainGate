@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.10 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.11 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -35,12 +35,14 @@ param(
     [string]$BootstrapAdminUser = 'secadmin',
     [string]$ServiceAccount = '',
     [switch]$ProvisionGmsa,
+    [switch]$AllowLabKdsRootKeyInit,
     [string]$GpoName = 'DomainGate MFA Policy',
     [string]$MsiStagingDir = '',
     [switch]$SkipSysvolAdmx,
     [switch]$SkipGpo,
     [switch]$SkipAdGroups,
-    [switch]$SkipFirewall
+    [switch]$SkipFirewall,
+    [switch]$SkipHealthCheck
 )
 
 Set-StrictMode -Version Latest
@@ -172,13 +174,15 @@ function Test-ValidTlsCert([System.Security.Cryptography.X509Certificates.X509Ce
     }
 
     return [PSCustomObject]@{
-        Thumbprint = $Cert.Thumbprint.ToUpperInvariant()
-        Subject    = $Cert.Subject
-        NotAfter   = $Cert.NotAfter.ToString('yyyy-MM-dd')
-        SigAlg     = $sig
-        DnsSans    = ($dnsSans -join ', ')
-        IsValid    = ($issues.Count -eq 0)
-        Issues     = ($issues -join '; ')
+        Thumbprint   = $Cert.Thumbprint.ToUpperInvariant()
+        Subject      = $Cert.Subject
+        FriendlyName = $Cert.FriendlyName
+        IsSelfSigned = ($Cert.Subject -eq $Cert.Issuer)
+        NotAfter     = $Cert.NotAfter.ToString('yyyy-MM-dd')
+        SigAlg       = $sig
+        DnsSans      = ($dnsSans -join ', ')
+        IsValid      = ($issues.Count -eq 0)
+        Issues       = ($issues -join '; ')
     }
 }
 
@@ -265,6 +269,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.11'),
         (Join-Path $repoRoot 'out\publish\server-1.3.10'),
         (Join-Path $repoRoot 'out\publish\server-1.3.7'),
         (Join-Path $repoRoot 'out\publish\server-1.3.6'),
@@ -319,18 +324,30 @@ if ($ProvisionGmsa -and $ServiceAccount.EndsWith('$')) {
         Import-Module ActiveDirectory
         Import-Module Kds -ErrorAction SilentlyContinue
         if (-not (Get-ADServiceAccount -Filter "Name -eq '$gmsaName'" -ErrorAction SilentlyContinue)) {
-            $dcCount = @(Get-ADDomainController -Filter *).Count
+            $forest = Get-ADForest
+            $forestDcCount = 0
+            foreach ($dom in @($forest.Domains)) {
+                $forestDcCount += @(Get-ADDomainController -Filter * -Server $dom).Count
+            }
             $readyCutoffUtc = [DateTime]::UtcNow.AddHours(-11)
             $readyKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ -and ($_.EffectiveTime -is [DateTime]) -and $_.EffectiveTime.ToUniversalTime() -le $readyCutoffUtc })
             $addedKds = $false
+            $allowKdsInit = [bool]$AllowLabKdsRootKeyInit
             if ($readyKds.Count -eq 0) {
-                if ($dcCount -le 1) {
-                    Write-Host 'No mature KDS Root Key found in this single-DC forest; initializing backdated (-24h) KDS Root Key for immediate gMSA use...' -ForegroundColor Yellow
+                if ($forestDcCount -gt 1) {
+                    throw "No mature AD KDS Root Key exists in this multi-DC forest ($forestDcCount DCs across $($forest.Domains.Count) domain(s)). Run 'Add-KdsRootKey -EffectiveTime (Get-Date)' on a DC and wait 10 hours for forest-wide replication, or use -ServiceAccount 'NT SERVICE\DomainGateAuthServer'."
+                }
+                if (-not $allowKdsInit -and -not $NonInteractive) {
+                    $ans = Read-Host "No mature AD KDS Root Key exists in this single-DC forest. Create a permanent forest-wide backdated (-24h) KDS Root Key now? [y/N]"
+                    if ($ans -match '^(y|yes)$') { $allowKdsInit = $true }
+                }
+                if ($allowKdsInit) {
+                    Write-Host 'Initializing permanent forest-wide backdated (-24h) KDS Root Key (explicit opt-in, single-DC forest)...' -ForegroundColor Yellow
                     Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null
                     $addedKds = $true
                     Start-Sleep -Seconds 3
                 } else {
-                    throw "No mature AD KDS Root Key exists in this multi-DC forest. Run 'Add-KdsRootKey -EffectiveImmediately' (10h replication) or 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))' in a lab, or use -ServiceAccount 'NT SERVICE\DomainGateAuthServer'."
+                    throw "No mature AD KDS Root Key exists in this forest. Because Add-KdsRootKey is a permanent forest-wide change, either run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))' manually, re-run with -AllowLabKdsRootKeyInit in a single-DC lab, or use -ServiceAccount 'NT SERVICE\DomainGateAuthServer'."
                 }
             }
             for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -339,7 +356,7 @@ if ($ProvisionGmsa -and $ServiceAccount.EndsWith('$')) {
                     break
                 } catch {
                     $isNoKey = ($_.Exception.Message -match 'Key does not exist') -or ($_.FullyQualifiedErrorId -match '-2146893811')
-                    if ($isNoKey -and $dcCount -le 1 -and $attempt -lt 3) {
+                    if ($isNoKey -and $allowKdsInit -and $forestDcCount -le 1 -and $attempt -lt 3) {
                         if (-not $addedKds) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null; $addedKds = $true }
                         Start-Sleep -Seconds 3
                         continue
@@ -368,12 +385,13 @@ try {
     }
 } catch {} finally { $store.Close() }
 
-if ($validCerts.Count -gt 0 -and -not $TlsCertThumbprint) {
-    $validCerts | Format-Table Thumbprint, Subject, DnsSans, NotAfter, SigAlg -AutoSize
-    $TlsCertThumbprint = $validCerts[0].Thumbprint
-    Write-Host "Selected valid TLS certificate: $TlsCertThumbprint ($($validCerts[0].Subject))" -ForegroundColor Green
-} elseif (-not $TlsCertThumbprint -and $CreateLabCert) {
-    if ($DryRun) {
+if (-not $TlsCertThumbprint -and $CreateLabCert) {
+    # Honor -CreateLabCert strictly: reuse an existing DomainGate lab certificate if already present (never hijack a DC auth cert), otherwise generate a fresh one.
+    $existingLabCert = @($validCerts | Where-Object { $_.FriendlyName -like 'DomainGate*Lab TLS*' }) | Select-Object -First 1
+    if ($existingLabCert) {
+        $TlsCertThumbprint = $existingLabCert.Thumbprint
+        Write-Host "Reusing existing DomainGate lab TLS certificate: $TlsCertThumbprint ($($existingLabCert.Subject))" -ForegroundColor Green
+    } elseif ($DryRun) {
         $TlsCertThumbprint = '<DRY-RUN-LAB-CERT>'
         Write-Host "[Dry-Run] Would generate self-signed ECDSA P-256 lab TLS certificate for $ListenFqdn and trust its public cert in LocalMachine\Root."
     } else {
@@ -400,6 +418,12 @@ if ($validCerts.Count -gt 0 -and -not $TlsCertThumbprint) {
         }
         Write-Warning "Generated lab-only self-signed ECDSA P-256 certificate ($TlsCertThumbprint) and trusted public cert in LocalMachine\Root. Use AD CS Enterprise CA in production."
     }
+} elseif (-not $TlsCertThumbprint -and $validCerts.Count -gt 0) {
+    $validCerts | Format-Table Thumbprint, Subject, DnsSans, NotAfter, SigAlg, IsSelfSigned -AutoSize
+    $caCert = @($validCerts | Where-Object { -not $_.IsSelfSigned }) | Select-Object -First 1
+    $chosen = if ($caCert) { $caCert } else { $validCerts[0] }
+    $TlsCertThumbprint = $chosen.Thumbprint
+    Write-Host "Selected valid TLS certificate: $TlsCertThumbprint ($($chosen.Subject))" -ForegroundColor Green
 }
 
 if (-not $TlsCertThumbprint) {
@@ -572,25 +596,46 @@ if ($DryRun) {
     if (-not $isElevated) { throw 'Live installation requires Administrator privileges. Re-run elevated or pass -DryRun.' }
     if (-not $ServerSourceDir -or -not (Test-Path $ServerSourceDir)) { throw "Server source binaries not found at '$ServerSourceDir'." }
 
+    # 0. Snapshot pre-upgrade SCM service configuration (previous account, binPath, sidType, and TLS thumbprint) for safe rollback
+    $prevSvcAccount = $null
+    $prevBinPath    = $null
+    $prevSidType    = $null
+    $prevThumbprint = $null
+    $svcRegKeyPath  = 'HKLM:\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer'
+    if (Test-Path $svcRegKeyPath) {
+        $svcProps = Get-ItemProperty -Path $svcRegKeyPath -ErrorAction SilentlyContinue
+        if ($svcProps.PSObject.Properties.Name -contains 'ObjectName')     { $prevSvcAccount = $svcProps.ObjectName }
+        if ($svcProps.PSObject.Properties.Name -contains 'ImagePath')      { $prevBinPath    = $svcProps.ImagePath }
+        if ($svcProps.PSObject.Properties.Name -contains 'ServiceSidType') { $prevSidType    = [int]$svcProps.ServiceSidType }
+    }
+    $existingCfgPath = Join-Path $InstallDir 'appsettings.Production.json'
+    if (Test-Path $existingCfgPath) {
+        try {
+            $prevJson = Get-Content -Path $existingCfgPath -Raw | ConvertFrom-Json
+            if ($prevJson.DomainGate.Tls.CertificateThumbprint) { $prevThumbprint = $prevJson.DomainGate.Tls.CertificateThumbprint }
+        } catch {}
+    }
+
     # 1. Stop running service FIRST so Windows releases .exe/.dll handles before copying binaries
     $wasRunning = Stop-DomainGateServiceAndWait -TimeoutSeconds 15
     $backupDir  = Join-Path ([System.IO.Path]::GetTempPath()) ("DomainGateUpgradeBackup_" + [Guid]::NewGuid().ToString('N').Substring(0, 10))
-    $binariesModified = $false
-    $configModified   = $false
-    $serviceRestarted = $false
+    $binariesModified      = $false
+    $configModified        = $false
+    $aclsModified          = $false
+    $serviceConfigModified = $false
 
     try {
         # 2. Snapshot existing binaries and config for atomic rollback on failure
         if (Test-Path $InstallDir) {
             Copy-NonDataItems -SourceDir $InstallDir -DestDir $backupDir
-            $existingCfg = Join-Path $InstallDir 'appsettings.Production.json'
-            if (Test-Path $existingCfg) {
+            if (Test-Path $existingCfgPath) {
                 New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
-                Copy-Item -Path $existingCfg -Destination (Join-Path $backupDir '.backup-appsettings.Production.json') -Force
+                Copy-Item -Path $existingCfgPath -Destination (Join-Path $backupDir '.backup-appsettings.Production.json') -Force
             }
         }
 
         # 3. Harden install root BEFORE copying files so inherited C:\ Authenticated Users / Users ACEs are stripped immediately
+        $aclsModified = $true
         Set-ProtectedDirectoryAcl -Path $InstallDir -Account $ServiceAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
         $binariesModified = $true
         Copy-NonDataItems -SourceDir $ServerSourceDir -DestDir $InstallDir
@@ -642,6 +687,7 @@ if ($DryRun) {
         }
 
         if (Get-Service -Name DomainGateAuthServer -ErrorAction SilentlyContinue) {
+            $serviceConfigModified = $true
             $scArgs = @('config', 'DomainGateAuthServer', 'binPath=', $exePath, 'start=', 'auto', 'DisplayName=', 'DomainGate MFA Authentication Server') + $acctArgs
             & sc.exe @scArgs | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE." }
@@ -691,7 +737,45 @@ if ($DryRun) {
 
         & sc.exe start DomainGateAuthServer | Out-Null
         if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1056) { throw "sc.exe start failed with exit code $LASTEXITCODE." }
-        $serviceRestarted = $true
+
+        # Verify the newly started version stays Running (catches immediate startup crashes and triggers rollback!)
+        $svcObj = Get-Service -Name DomainGateAuthServer -ErrorAction Stop
+        $startDeadline = (Get-Date).AddSeconds(15)
+        $isRunning = $false
+        while ((Get-Date) -lt $startDeadline) {
+            $svcObj.Refresh()
+            if ($svcObj.Status -eq 'Running') {
+                Start-Sleep -Milliseconds 1200
+                $svcObj.Refresh()
+                $isRunning = ($svcObj.Status -eq 'Running')
+                break
+            }
+            if ($svcObj.Status -eq 'Stopped') { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $isRunning) {
+            throw "DomainGateAuthServer failed to stay running after startup (status=$($svcObj.Status)); triggering rollback."
+        }
+
+        if (-not $SkipHealthCheck) {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+            $healthUrl = "https://$ListenFqdn`:$Port/api/v1/health"
+            $healthOk = $false
+            $lastHealthErr = ''
+            for ($hAttempt = 1; $hAttempt -le 6; $hAttempt++) {
+                try {
+                    $hr = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 5
+                    if ($hr.status -eq 'healthy') { $healthOk = $true; break }
+                } catch {
+                    $lastHealthErr = $_.Exception.Message
+                    Start-Sleep -Seconds 1
+                }
+            }
+            if (-not $healthOk) {
+                throw "Post-upgrade HTTPS health check failed at '$healthUrl': $lastHealthErr"
+            }
+            Write-Host "Verified live HTTPS health endpoint at '$healthUrl'." -ForegroundColor Green
+        }
 
         if (-not $SkipFirewall) {
             & netsh.exe advfirewall firewall delete rule "name=$ruleName" | Out-Null
@@ -699,20 +783,66 @@ if ($DryRun) {
         }
         Write-Host "DomainGateAuthServer service running under '$ServiceAccount' and Domain firewall configured." -ForegroundColor Green
     } catch {
-        # Rollback: restore previous binaries/config (preventing mixed assemblies) and restart the previous service!
+        # Transactional Rollback: stop any unhealthy new version, independently restore binaries/config/ACLs/previous service account,
+        # and ALWAYS attempt to restart the previous working service even if partial file cleanup logs a warning.
         Write-Warning "Upgrade failed after stopping service: $($_.Exception.Message). Rolling back to previous state..."
+        try { $null = Stop-DomainGateServiceAndWait -TimeoutSeconds 15 } catch { Write-Warning "Rollback stop warning: $($_.Exception.Message)" }
+
         if ($binariesModified -and (Test-Path $backupDir)) {
-            Get-ChildItem -Path $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object {
-                $_.Name -ine 'data' -and $_.Name -ine 'appsettings.Production.json'
-            } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-            Copy-NonDataItems -SourceDir $backupDir -DestDir $InstallDir
+            try {
+                Get-ChildItem -Path $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object {
+                    $_.Name -ine 'data' -and $_.Name -ine 'appsettings.Production.json'
+                } | ForEach-Object {
+                    try { Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Rollback cleanup warning ($($_.Name)): $($_.Exception.Message)" }
+                }
+                Copy-NonDataItems -SourceDir $backupDir -DestDir $InstallDir
+            } catch {
+                Write-Warning "Rollback binary restore warning: $($_.Exception.Message)"
+            }
         }
         if ($configModified -and (Test-Path (Join-Path $backupDir '.backup-appsettings.Production.json'))) {
-            Copy-Item -Path (Join-Path $backupDir '.backup-appsettings.Production.json') -Destination (Join-Path $InstallDir 'appsettings.Production.json') -Force
+            try {
+                Copy-Item -Path (Join-Path $backupDir '.backup-appsettings.Production.json') -Destination (Join-Path $InstallDir 'appsettings.Production.json') -Force
+            } catch {
+                Write-Warning "Rollback config restore warning: $($_.Exception.Message)"
+            }
         }
-        if ($wasRunning -and (-not $serviceRestarted)) {
+        if ($aclsModified -and $prevSvcAccount) {
+            try {
+                Set-ProtectedDirectoryAcl -Path $InstallDir -Account $prevSvcAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
+                if (Test-Path $dataDir) {
+                    Set-ProtectedDirectoryAcl -Path $dataDir -Account $prevSvcAccount -ServiceRights ([System.Security.AccessControl.FileSystemRights]::Modify)
+                }
+                if ($prevThumbprint) { Grant-CertPrivateKeyReadAcl -Thumbprint $prevThumbprint -Account $prevSvcAccount }
+            } catch {
+                Write-Warning "Rollback ACL restore warning for '$prevSvcAccount': $($_.Exception.Message)"
+            }
+        }
+        if ($serviceConfigModified -and $prevSvcAccount) {
+            try {
+                $emptyPwd = if ($PSVersionTable.PSVersion.Major -lt 7) { '""' } else { '' }
+                $rbAcctArgs = if ($prevSvcAccount -ieq 'LocalSystem' -or $prevSvcAccount -ieq 'NT AUTHORITY\SYSTEM') {
+                    @('obj=', 'LocalSystem')
+                } elseif ($prevSvcAccount.StartsWith('NT SERVICE\', [StringComparison]::OrdinalIgnoreCase) -or $prevSvcAccount.EndsWith('$') -or $prevSvcAccount -match 'NetworkService|LocalService') {
+                    @('obj=', $prevSvcAccount, 'password=', $emptyPwd)
+                } else {
+                    @('obj=', $prevSvcAccount)
+                }
+                $rbScArgs = @('config', 'DomainGateAuthServer')
+                if ($prevBinPath) { $rbScArgs += @('binPath=', $prevBinPath) }
+                $rbScArgs += $rbAcctArgs
+                & sc.exe @rbScArgs | Out-Null
+                if ($null -ne $prevSidType) {
+                    $sidMode = switch ($prevSidType) { 1 { 'unrestricted' } 3 { 'restricted' } default { 'none' } }
+                    & sc.exe sidtype DomainGateAuthServer $sidMode | Out-Null
+                }
+            } catch {
+                Write-Warning "Rollback SCM account restore warning: $($_.Exception.Message)"
+            }
+        }
+        if ($wasRunning) {
             Write-Warning "Restarting previous 'DomainGateAuthServer' service to prevent MFA outage..."
-            & sc.exe start DomainGateAuthServer | Out-Null
+            try { & sc.exe start DomainGateAuthServer | Out-Null } catch { Write-Warning "Rollback restart warning: $($_.Exception.Message)" }
         }
         throw
     } finally {

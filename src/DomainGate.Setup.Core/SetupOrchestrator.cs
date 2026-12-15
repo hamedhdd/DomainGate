@@ -19,23 +19,30 @@ public sealed class SetupOrchestrator
 {
     private readonly IReadOnlyList<ISetupStep> _steps;
     private readonly IProcessRunner? _rollbackRunner;
+    private readonly IWindowsServiceLifecycle? _rollbackLifecycle;
+    private readonly ICertificateInspector? _rollbackCertInspector;
     private readonly UpgradeRollbackContext? _rollbackContext;
 
     public SetupOrchestrator(
         IReadOnlyList<ISetupStep> steps,
         IProcessRunner? rollbackRunner = null,
-        UpgradeRollbackContext? rollbackContext = null)
+        UpgradeRollbackContext? rollbackContext = null,
+        IWindowsServiceLifecycle? rollbackLifecycle = null,
+        ICertificateInspector? rollbackCertInspector = null)
     {
         _steps = steps;
         _rollbackRunner = rollbackRunner;
         _rollbackContext = rollbackContext;
+        _rollbackLifecycle = rollbackLifecycle;
+        _rollbackCertInspector = rollbackCertInspector;
     }
 
     public static SetupOrchestrator CreateDefault(
         ICertificateInspector? certInspector = null,
         IProcessRunner? runner = null,
         IServiceRegistryKeyStore? registryKeyStore = null,
-        IWindowsServiceLifecycle? serviceLifecycle = null)
+        IWindowsServiceLifecycle? serviceLifecycle = null,
+        ISetupStep? healthCheckStepOverride = null)
     {
         var ci = certInspector ?? new CertificateInspector();
         var pr = runner ?? new SafeProcessRunner();
@@ -55,8 +62,8 @@ public sealed class SetupOrchestrator
             new CreateDomainGpoStep(pr),
             new CreateAdSecurityGroupsStep(pr),
             new StageEndpointMsiStep(),
-            new PostInstallHealthCheckStep()
-        ], pr, rollback);
+            healthCheckStepOverride ?? new PostInstallHealthCheckStep()
+        ], pr, rollback, sl, ci);
     }
 
     public static string GenerateHaMasterKeyBase64()
@@ -79,6 +86,8 @@ public sealed class SetupOrchestrator
     {
         var results = new List<InstallStepResult>(_steps.Count + 1);
         bool allOk = true;
+        bool shouldRollbackUpgrade = false;
+        bool rollbackPerformed = false;
 
         try
         {
@@ -93,11 +102,26 @@ public sealed class SetupOrchestrator
                     continue;
                 }
 
+                if (ct.IsCancellationRequested)
+                {
+                    allOk = false;
+                    shouldRollbackUpgrade = true;
+                    var cancelledRes = new InstallStepResult(step.StepId, step.StepName, false, false, "Installation cancelled by caller.", []);
+                    results.Add(cancelledRes);
+                    progress?.Report(new SetupProgressEvent(i + 1, _steps.Count, step.StepName, "Failed", cancelledRes.Message));
+                    break;
+                }
+
                 progress?.Report(new SetupProgressEvent(i + 1, _steps.Count, step.StepName, "Running", "Executing..."));
                 InstallStepResult res;
                 try
                 {
                     res = await step.ExecuteAsync(options, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    res = new InstallStepResult(step.StepId, step.StepName, false, false, "Step cancelled by caller.", []);
+                    shouldRollbackUpgrade = true;
                 }
                 catch (Exception ex)
                 {
@@ -110,52 +134,169 @@ public sealed class SetupOrchestrator
                 if (!res.Succeeded)
                 {
                     allOk = false;
-                    // Abort pipeline on any preflight, gMSA, stop, copy, config, or service failure
-                    if (step.StepId is "preflight-upgrade" or "provision-gmsa" or "stop-service" or "copy-server" or "write-config" or "windows-service")
+                    // Roll back whenever any post-stop binary/config/service/health-check step fails (including startup crashes!)
+                    if (step.StepId is "copy-server" or "write-config" or "windows-service" or "health-check")
+                    {
+                        shouldRollbackUpgrade = true;
+                    }
+
+                    // Abort pipeline on any preflight, gMSA, stop, copy, config, service, or cancellation failure
+                    if (step.StepId is "preflight-upgrade" or "provision-gmsa" or "stop-service" or "copy-server" or "write-config" or "windows-service" || ct.IsCancellationRequested)
                         break;
                 }
             }
 
-            // If an upgrade failed AFTER stopping the previous running service, restore original binaries/config and restart it
-            if (!allOk && !options.DryRun && _rollbackContext is { ServiceWasStoppedForUpgrade: true, ServiceRestartedByUpgrade: false })
+            // Transactional rollback: runs with an INDEPENDENT bounded CancellationToken (never the run's canceled ct),
+            // stops any crashing/unhealthy new version, restores binaries/config/ACLs/previous service account independently,
+            // and ALWAYS attempts to restart the previous working service even if partial file cleanup fails.
+            if (!allOk && !options.DryRun && shouldRollbackUpgrade && _rollbackContext is { ServiceWasStoppedForUpgrade: true })
             {
+                rollbackPerformed = true;
+                using var rollbackCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                CancellationToken rct = rollbackCts.Token;
                 var rollbackWarnings = new List<string>();
+                bool filesRestored = true;
+                bool restarted = false;
+
                 try
                 {
+                    // 1. Stop any newly started / crashing / unhealthy service first so binary restore cannot hit file locks
+                    if (_rollbackLifecycle is not null)
+                    {
+                        try
+                        {
+                            await _rollbackLifecycle.StopAndWaitAsync(options.ServiceName, TimeSpan.FromSeconds(15), rct);
+                        }
+                        catch (Exception ex)
+                        {
+                            rollbackWarnings.Add($"Rollback stop warning: {ex.Message}");
+                        }
+                    }
+
+                    // 2. Restore original binaries and appsettings.Production.json (best-effort per file; never aborts restart)
                     if (!string.IsNullOrWhiteSpace(_rollbackContext.InstallDirectory))
                     {
-                        _rollbackContext.RestoreBinariesAndConfig(_rollbackContext.InstallDirectory);
+                        try
+                        {
+                            filesRestored = _rollbackContext.RestoreBinariesAndConfig(_rollbackContext.InstallDirectory, rollbackWarnings);
+                        }
+                        catch (Exception ex)
+                        {
+                            filesRestored = false;
+                            rollbackWarnings.Add($"Rollback file restoration warning: {ex.Message}");
+                        }
                     }
 
-                    bool restarted = false;
-                    if (_rollbackRunner is not null)
+                    // 3. If service account changed during upgrade, restore NTFS ACLs + TLS private-key Read ACL + SCM obj=/binPath=/sidtype
+                    var prevSnap = _rollbackContext.PreviousServiceSnapshot;
+                    string? prevAccount = prevSnap?.ServiceAccount;
+                    if (_rollbackContext.AclsModified && !string.IsNullOrWhiteSpace(prevAccount) && !string.IsNullOrWhiteSpace(_rollbackContext.InstallDirectory))
                     {
-                        var startRes = await _rollbackRunner.RunAsync("sc.exe", ["start", options.ServiceName], ct);
-                        restarted = startRes.ExitCode == 0 || startRes.StandardOutput.Contains("1056");
+                        try
+                        {
+                            NtfsAclHardener.HardenInstallDirectory(_rollbackContext.InstallDirectory, prevAccount, rollbackWarnings);
+                            string dataDir = Path.Combine(_rollbackContext.InstallDirectory, "data");
+                            if (Directory.Exists(dataDir))
+                                NtfsAclHardener.HardenDataDirectory(dataDir, prevAccount, rollbackWarnings);
+                        }
+                        catch (Exception ex)
+                        {
+                            rollbackWarnings.Add($"Rollback NTFS ACL restoration warning for '{prevAccount}': {ex.Message}");
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(_rollbackContext.PreviousTlsThumbprint) && _rollbackCertInspector is not null)
+                        {
+                            try
+                            {
+                                var pkRes = _rollbackCertInspector.GrantPrivateKeyReadAccess(_rollbackContext.PreviousTlsThumbprint, prevAccount);
+                                if (!pkRes.Succeeded)
+                                    rollbackWarnings.Add($"Rollback TLS key ACL warning: {pkRes.Message}");
+                            }
+                            catch (Exception ex)
+                            {
+                                rollbackWarnings.Add($"Rollback TLS key ACL warning: {ex.Message}");
+                            }
+                        }
                     }
 
-                    string rollbackMsg = restarted
-                        ? $"Upgrade failed after stopping '{options.ServiceName}'; restored previous binaries/config and restarted the existing service to prevent MFA outage."
-                        : $"Upgrade failed after stopping '{options.ServiceName}'; restored previous binaries/config, but automatic service restart failed — start '{options.ServiceName}' manually.";
-                    results.Add(new InstallStepResult("upgrade-rollback", "Rollback and restart previous service", restarted, false, rollbackMsg, rollbackWarnings));
-                    progress?.Report(new SetupProgressEvent(_steps.Count, _steps.Count, "Rollback and restart previous service", restarted ? "Succeeded" : "Failed", rollbackMsg));
+                    if (_rollbackContext.ServiceConfigModified && prevSnap is not null && _rollbackRunner is not null)
+                    {
+                        try
+                        {
+                            var restoreArgs = new List<string> { "config", options.ServiceName };
+                            if (!string.IsNullOrWhiteSpace(prevSnap.BinPath))
+                            {
+                                restoreArgs.Add("binPath=");
+                                restoreArgs.Add(prevSnap.BinPath);
+                            }
+                            if (!string.IsNullOrWhiteSpace(prevSnap.ServiceAccount))
+                            {
+                                restoreArgs.AddRange(InstallWindowsServiceStep.BuildServiceAccountArguments(prevSnap.ServiceAccount, rollbackWarnings));
+                            }
+                            if (restoreArgs.Count > 2)
+                            {
+                                var cfgBack = await _rollbackRunner.RunAsync("sc.exe", restoreArgs, rct);
+                                if (cfgBack.ExitCode != 0)
+                                    rollbackWarnings.Add($"Rollback sc.exe config warning: {cfgBack.StandardOutput} {cfgBack.StandardError}".Trim());
+                            }
+                            if (prevSnap.ServiceSidType.HasValue)
+                            {
+                                string sidMode = prevSnap.ServiceSidType.Value switch
+                                {
+                                    1 => "unrestricted",
+                                    3 => "restricted",
+                                    _ => "none"
+                                };
+                                await _rollbackRunner.RunAsync("sc.exe", ["sidtype", options.ServiceName, sidMode], rct);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            rollbackWarnings.Add($"Rollback SCM account restoration warning: {ex.Message}");
+                        }
+                    }
                 }
-                catch (Exception ex)
+                finally
                 {
-                    string err = $"Upgrade rollback encountered an error: {ex.Message}";
-                    results.Add(new InstallStepResult("upgrade-rollback", "Rollback and restart previous service", false, false, err, rollbackWarnings));
+                    // 4. ALWAYS attempt to restart the previous working service using the fresh rollback token
+                    try
+                    {
+                        if (_rollbackLifecycle is not null)
+                        {
+                            restarted = await _rollbackLifecycle.StartAndVerifyRunningAsync(options.ServiceName, TimeSpan.FromSeconds(15), rct);
+                        }
+                        else if (_rollbackRunner is not null)
+                        {
+                            var startRes = await _rollbackRunner.RunAsync("sc.exe", ["start", options.ServiceName], rct);
+                            restarted = startRes.ExitCode == 0 || startRes.StandardOutput.Contains("1056");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        rollbackWarnings.Add($"Rollback service restart error: {ex.Message}");
+                    }
                 }
+
+                string fileState = filesRestored ? "restored previous binaries/config" : "partially restored binaries/config (see warnings)";
+                string rollbackMsg = restarted
+                    ? $"Upgrade failed after stopping '{options.ServiceName}'; {fileState} and restarted the previous service to prevent MFA outage."
+                    : $"Upgrade failed after stopping '{options.ServiceName}'; {fileState}, but automatic service restart failed — start '{options.ServiceName}' manually.";
+                results.Add(new InstallStepResult("upgrade-rollback", "Rollback and restart previous service", restarted && filesRestored, false, rollbackMsg, rollbackWarnings));
+                progress?.Report(new SetupProgressEvent(_steps.Count, _steps.Count, "Rollback and restart previous service", restarted && filesRestored ? "Succeeded" : "Failed", rollbackMsg));
             }
 
             // Apply deferred non-elevated test-mode ACLs once all writes/rollback have finished
             if (!options.DryRun && _rollbackContext is { DeferredNonElevatedAclHardening: true } && !string.IsNullOrWhiteSpace(_rollbackContext.InstallDirectory))
             {
                 var aclWarnings = new List<string>();
+                string effectiveAccount = rollbackPerformed && !string.IsNullOrWhiteSpace(_rollbackContext.PreviousServiceSnapshot?.ServiceAccount)
+                    ? _rollbackContext.PreviousServiceSnapshot!.ServiceAccount!
+                    : (_rollbackContext.ServiceAccount ?? options.ServiceAccount);
                 string dataDir = Path.Combine(_rollbackContext.InstallDirectory, "data");
                 if (Directory.Exists(dataDir))
-                    NtfsAclHardener.HardenDataDirectory(dataDir, _rollbackContext.ServiceAccount ?? options.ServiceAccount, aclWarnings);
+                    NtfsAclHardener.HardenDataDirectory(dataDir, effectiveAccount, aclWarnings);
                 if (Directory.Exists(_rollbackContext.InstallDirectory))
-                    NtfsAclHardener.HardenInstallDirectory(_rollbackContext.InstallDirectory, _rollbackContext.ServiceAccount ?? options.ServiceAccount, aclWarnings);
+                    NtfsAclHardener.HardenInstallDirectory(_rollbackContext.InstallDirectory, effectiveAccount, aclWarnings);
             }
         }
         finally

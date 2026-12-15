@@ -2,6 +2,24 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.11] - 2026-12-15
+
+### Security
+- **Eliminated AD Group-Name Spoofing & Added Nested Group Resolution (`tokenGroups` SIDs + Full Group DNs):** Removed bare CN extraction (`ExtractCn`) from `LdapActiveDirectoryService.cs`, added constructed `tokenGroups` binary SID resolution (`TryFormatBinarySid` via `SearchScope.Base` on the user's DN so transitive nested AD security groups are honored), and restricted `PolicyEngine` + `/api/v1/admin/policies` (`POST`/`PUT`) to accept only `*`, unambiguous AD security group SIDs (`S-1-5-...`), or full Distinguished Names (`CN=...,DC=...`). Bare group names are rejected on policy save (`HTTP 400`) and fail closed in `PolicyEngine.FindMatchingRule`, preventing delegated OU admins or Account Operators from creating lookalike group CNs to inherit MFA exemptions.
+- **Hardened `LdapKerberos` Against Silent NTLM Downgrade (`LdapActiveDirectoryService.cs`, `EnvironmentAndPreflightServices.cs`):** Switched `LdapKerberos` mode from `AuthType.Negotiate` to strict `AuthType.Kerberos` and rejected bare IP addresses in `DomainController` so missing SPNs or IP targets produce an explicit Kerberos error instead of silently falling back to NTLM.
+
+### Fixed
+- **Forest-Wide KDS Root Key DC Scope & Explicit Opt-In (`ProvisionGmsaStep`, `WizardModels.cs`, `MainWindow.xaml`, `Install-DomainGateDC.ps1`):** Counted Domain Controllers across **all domains in the AD forest** (`(Get-ADForest).Domains`) instead of only the current domain, and gated permanent forest-wide backdated `Add-KdsRootKey` initialization behind an explicit opt-in (`AllowLabKdsRootKeyInit` checkbox / `-AllowLabKdsRootKeyInit` switch, default off; interactive `[y/N]` prompt in interactive PowerShell mode).
+- **Honored `-CreateLabCert` Strictly in `Install-DomainGateDC.ps1`:** When `-CreateLabCert` is passed without `-TlsCertThumbprint`, the installer now reuses only an existing `DomainGate*Lab TLS*` certificate or generates a fresh ECDSA P-256 lab cert instead of silently picking another valid certificate (such as the DC's own authentication certificate).
+- **Closed All Four Transactional Upgrade Rollback Gaps (`SetupOrchestrator.cs`, `SetupSteps.cs`, `WindowsSecurityHelpers.cs`, `ISetupServices.cs`, `Install-DomainGateDC.ps1`):**
+  1. **Startup Crash & Health-Check Rollback:** `StartAndVerifyRunningAsync` verifies the upgraded service stays `Running` past boot, and failures in `windows-service` or `health-check` now trigger full rollback (stopping any crashing/unhealthy new version first).
+  2. **Service Account Change Rollback:** Snapshots pre-upgrade `ObjectName`, `ImagePath`, `ServiceSidType`, and `CertificateThumbprint` before stopping; rollback restores NTFS ACLs (`InstallDir` + `data\`), TLS private-key Read ACL, and `sc.exe config` (`obj=`, `binPath=`, `sidtype`) for the previous account before restarting.
+  3. **Guaranteed Restart on Partial File-Restore Failure:** Each rollback phase (stop, per-file restore, ACL restore, SCM restore) runs independently with warning collection, and restarting the previous service runs unconditionally in `finally`.
+  4. **Independent Rollback CancellationToken:** Rollback uses a fresh bounded `CancellationTokenSource(45s)` instead of reusing the caller's canceled run token.
+
+### Added
+- 5 new regression tests covering bare-CN group spoofing denial, `tokenGroups` nested SID matching & `TryFormatBinarySid`, `LdapKerberos` IP rejection, forest-wide KDS opt-in gating, startup-crash/health-check rollback with service-account restoration, and locked-file/canceled-token rollback restart (`44/44` `.NET` tests passing).
+
 ## [1.3.10] - 2026-12-15
 
 ### Fixed

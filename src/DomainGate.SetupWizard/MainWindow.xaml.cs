@@ -251,6 +251,7 @@ public partial class MainWindow : Window
             InstallWindowsService = InstallServiceCheck.IsChecked == true,
             ServiceAccount = ServiceAccountBox.Text.Trim(),
             ProvisionGmsa = ProvisionGmsaCheck.IsChecked == true,
+            AllowLabKdsRootKeyInit = AllowLabKdsInitCheck.IsChecked == true,
             ConfigureFirewall = ConfigureFirewallCheck.IsChecked == true,
             DeploySysvolAdmx = DeploySysvolCheck.IsChecked == true,
             SysvolPolicyDefinitionsPath = SysvolTargetBox.Text.Trim(),

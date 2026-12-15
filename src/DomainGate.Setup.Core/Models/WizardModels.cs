@@ -88,6 +88,11 @@ public sealed class WizardInstallOptions
     public string ServiceName { get; set; } = "DomainGateAuthServer";
     public string ServiceAccount { get; set; } = @"NT SERVICE\DomainGateAuthServer";
     public bool ProvisionGmsa { get; set; }
+    /// <summary>
+    /// Explicit opt-in required before setup will ever create a permanent forest-wide backdated AD KDS Root Key
+    /// (and even then strictly guarded to forests whose total DC count across ALL domains is &lt;= 1).
+    /// </summary>
+    public bool AllowLabKdsRootKeyInit { get; set; }
     public bool ConfigureFirewall { get; set; } = true;
     public bool DeploySysvolAdmx { get; set; } = true;
     public string SysvolPolicyDefinitionsPath { get; set; } = string.Empty;

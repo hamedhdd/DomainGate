@@ -124,7 +124,7 @@ public sealed class KestrelTlsThumbprintTests
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(certA.Thumbprint.ToUpperInvariant(), observedThumbprint);
             Assert.Contains("\"healthy\"", body);
-            Assert.Contains("\"1.3.10\"", body);
+            Assert.Contains("\"1.3.11\"", body);
         }
         finally
         {
@@ -302,5 +302,24 @@ public sealed class KestrelTlsThumbprintTests
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task LdapKerberos_Rejects_IpAddress_To_Prevent_Silent_Ntlm_Fallback()
+    {
+        var adSvc = new LdapActiveDirectoryService(
+            new ActiveDirectoryOptions
+            {
+                Mode = "LdapKerberos",
+                DomainController = "192.168.17.132",
+                Port = 389,
+                BaseDn = "DC=abr,DC=test",
+                DefaultDomain = "ABR",
+                DnsDomainName = "abr.test"
+            },
+            NullLogger<LdapActiveDirectoryService>.Instance);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => adSvc.ResolveUserAsync("ABR", "hamed2"));
+        Assert.Contains("FQDN", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 }

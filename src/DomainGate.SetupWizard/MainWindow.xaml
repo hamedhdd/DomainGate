@@ -324,6 +324,7 @@
                   </StackPanel>
                 </Grid>
                 <CheckBox x:Name="ProvisionGmsaCheck" Content="Auto-provision AD Group Managed Service Account (gMSA) before ACL and service setup" Margin="22,0,0,6"/>
+                <CheckBox x:Name="AllowLabKdsInitCheck" Content="Allow backdated AD KDS Root Key init if missing (permanent forest-wide change; single-DC lab forests only)" IsChecked="False" Margin="44,0,0,6"/>
                 <TextBlock Text="Avoid NT AUTHORITY\NetworkService on Domain Controllers: it shares ACLs with other services and uses the DC computer identity over the network." FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="22,0,0,10"/>
 
                 <CheckBox x:Name="ConfigureFirewallCheck" Content="Add Windows Firewall inbound TCP rule scoped strictly to Domain profile" IsChecked="True"/>

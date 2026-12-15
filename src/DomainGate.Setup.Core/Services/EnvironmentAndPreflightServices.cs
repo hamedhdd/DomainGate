@@ -121,10 +121,17 @@ public sealed class LdapsPreflightTester : ILdapsPreflightTester
             string host = dcFqdn.Trim();
             bool useKerberosSealing = adMode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase);
 
+            if (useKerberosSealing && System.Net.IPAddress.TryParse(host, out _))
+            {
+                return new LdapsPreflightResult(
+                    false,
+                    $"LdapKerberos requires a Domain Controller FQDN (not IP address '{host}') so Kerberos authentication cannot fall back to NTLM.");
+            }
+
             try
             {
                 var id = new LdapDirectoryIdentifier(host, port, fullyQualifiedDnsHostName: true, connectionless: false);
-                using var conn = new LdapConnection(id) { AuthType = AuthType.Negotiate };
+                using var conn = new LdapConnection(id) { AuthType = useKerberosSealing ? AuthType.Kerberos : AuthType.Negotiate };
                 conn.SessionOptions.ProtocolVersion = 3;
                 if (useKerberosSealing)
                 {

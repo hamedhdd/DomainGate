@@ -24,14 +24,14 @@ DomainGate/
 │   │   ├── Crypto/HmacDecisionTokenService.cs      # Short-lived (90s) HMAC-SHA256 bound decision tokens
 │   │   ├── Services/LogSanitizer.cs                # CR/LF stripping & domain/username normalization
 │   │   ├── Services/SlidingWindowRateLimiter.cs    # Thread-safe sliding window throttle
-│   │   ├── Services/PolicyEngine.cs                # Priority rule matcher against AD groups, OUs, scenarios, break-glass
+│   │   ├── Services/PolicyEngine.cs                # Priority rule matcher against AD group SIDs (tokenGroups)/full DNs, OUs, scenarios, break-glass (zero bare CN spoofing)
 │   │   ├── Services/FactorProviders.cs             # TotpFactorProvider, RecoveryCodeFactorProvider, UnconfiguredPkinitCertificateIssuer
 │   │   └── Services/MfaOrchestrator.cs             # End-to-end MFA verify, Push number-matching lifecycle, lockout & audit
 │   ├── DomainGate.Infrastructure/
 │   │   ├── Crypto/AesGcmSecretProtector.cs         # AES-256-GCM envelope vault + Windows DPAPI & HKDF MasterKeyProvider
 │   │   ├── Persistence/DomainGateDbContext.cs      # EF Core 9 DbContext with unique indexes & SQLite UTC ms converters
 │   │   ├── Persistence/Repositories.cs             # User, PushChallenge, Machine, Policy, and Audit repositories
-│   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS), LdapKerberos (389 Signing+Sealing) & ActiveDirectoryDomainCanonicalizer (DNS FQDN -> NetBIOS)
+│   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS), strict AuthType.Kerberos LdapKerberos (389 Signing+Sealing), tokenGroups nested SIDs & ActiveDirectoryDomainCanonicalizer
 │   │   ├── Logging/CompositeAuditLogger.cs         # Dual DB + structured ILogger/EventLog audit sink
 │   │   ├── Services/EnrollmentAndMachineServices.cs # TOTP/Recovery/Push enrollment & machine key/mTLS authentication
 │   │   └── InfrastructureServiceCollectionExtensions.cs # DI registration (AddDomainGateServices)

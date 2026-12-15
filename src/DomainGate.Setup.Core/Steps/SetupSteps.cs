@@ -100,8 +100,12 @@ public sealed class UpgradeRollbackContext : IDisposable
     public bool ServiceRestartedByUpgrade { get; set; }
     public bool BinariesModified { get; set; }
     public bool ConfigModified { get; set; }
+    public bool AclsModified { get; set; }
+    public bool ServiceConfigModified { get; set; }
     public string? BinaryBackupDirectory { get; set; }
     public string? ConfigBackupPath { get; set; }
+    public string? PreviousTlsThumbprint { get; set; }
+    public ServiceConfigSnapshot? PreviousServiceSnapshot { get; set; }
     public bool DeferredNonElevatedAclHardening { get; set; }
     public string? InstallDirectory { get; set; }
     public string? ServiceAccount { get; set; }
@@ -130,13 +134,31 @@ public sealed class UpgradeRollbackContext : IDisposable
         string backupCfg = Path.Combine(backupRoot, ".backup-appsettings.Production.json");
         File.Copy(configPath, backupCfg, overwrite: true);
         ConfigBackupPath = backupCfg;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(backupCfg));
+            if (doc.RootElement.TryGetProperty("DomainGate", out var dg)
+                && dg.TryGetProperty("Tls", out var tls)
+                && tls.TryGetProperty("CertificateThumbprint", out var tp))
+            {
+                PreviousTlsThumbprint = tp.GetString();
+            }
+        }
+        catch { }
     }
 
-    public void RestoreBinariesAndConfig(string installDir)
+    /// <summary>
+    /// Best-effort rollback of binaries and config that records any per-file error into warnings
+    /// instead of throwing mid-restore, ensuring callers can still restore ACLs, SCM config, and restart the old service.
+    /// </summary>
+    public bool RestoreBinariesAndConfig(string installDir, List<string>? warnings = null)
     {
+        bool allRestored = true;
+        warnings ??= [];
+
         if (BinariesModified && !string.IsNullOrWhiteSpace(BinaryBackupDirectory) && Directory.Exists(BinaryBackupDirectory))
         {
-            // Remove newly added/partially overwritten files outside data\ and appsettings.Production.json so no mixed assemblies remain
             if (Directory.Exists(installDir))
             {
                 foreach (string file in Directory.GetFiles(installDir))
@@ -144,25 +166,90 @@ public sealed class UpgradeRollbackContext : IDisposable
                     string name = Path.GetFileName(file);
                     if (name.Equals("appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
                         continue;
-                    File.Delete(file);
+                    try
+                    {
+                        File.Delete(file);
+                    }
+                    catch (Exception ex)
+                    {
+                        allRestored = false;
+                        warnings.Add($"Rollback warning: could not remove '{file}': {ex.Message}");
+                    }
                 }
                 foreach (string sub in Directory.GetDirectories(installDir))
                 {
                     string name = Path.GetFileName(sub);
                     if (name.Equals("data", StringComparison.OrdinalIgnoreCase))
                         continue;
-                    Directory.Delete(sub, recursive: true);
+                    try
+                    {
+                        Directory.Delete(sub, recursive: true);
+                    }
+                    catch (Exception ex)
+                    {
+                        allRestored = false;
+                        warnings.Add($"Rollback warning: could not remove directory '{sub}': {ex.Message}");
+                    }
                 }
             }
 
-            // Restore exact pre-upgrade binaries snapshot
-            CopyServerBinariesAndHardenAclStep.CopyDirectoryRecursive(BinaryBackupDirectory, installDir, excludeBackupMarker: true);
+            // Restore each backed-up binary file individually so one locked file never aborts the rest
+            if (!CopyDirectoryBestEffort(BinaryBackupDirectory, installDir, excludeBackupMarker: true, warnings))
+                allRestored = false;
         }
 
         if (ConfigModified && !string.IsNullOrWhiteSpace(ConfigBackupPath) && File.Exists(ConfigBackupPath))
         {
-            File.Copy(ConfigBackupPath, Path.Combine(installDir, "appsettings.Production.json"), overwrite: true);
+            try
+            {
+                File.Copy(ConfigBackupPath, Path.Combine(installDir, "appsettings.Production.json"), overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                allRestored = false;
+                warnings.Add($"Rollback warning: could not restore appsettings.Production.json: {ex.Message}");
+            }
         }
+
+        return allRestored;
+    }
+
+    private static bool CopyDirectoryBestEffort(string sourceDir, string targetDir, bool excludeBackupMarker, List<string> warnings)
+    {
+        bool ok = true;
+        try { Directory.CreateDirectory(targetDir); }
+        catch (Exception ex)
+        {
+            warnings.Add($"Rollback warning: could not create '{targetDir}': {ex.Message}");
+            return false;
+        }
+
+        foreach (string file in Directory.GetFiles(sourceDir))
+        {
+            string name = Path.GetFileName(file);
+            if (name.Equals("appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (excludeBackupMarker && name.Equals(".backup-appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
+                continue;
+            try
+            {
+                File.Copy(file, Path.Combine(targetDir, name), overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                ok = false;
+                warnings.Add($"Rollback warning: could not restore '{name}': {ex.Message}");
+            }
+        }
+        foreach (string sub in Directory.GetDirectories(sourceDir))
+        {
+            string name = Path.GetFileName(sub);
+            if (name.Equals("data", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!CopyDirectoryBestEffort(sub, Path.Combine(targetDir, name), excludeBackupMarker, warnings))
+                ok = false;
+        }
+        return ok;
     }
 
     public void Dispose()
@@ -256,6 +343,7 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
                 $"[Dry-Run] Would ensure AD gMSA '{gmsaName}' exists, authorize '{hostComputer}' to retrieve its managed password, and run Install-ADServiceAccount.", []);
         }
 
+        string allowLabKdsLiteral = options.AllowLabKdsRootKeyInit ? "$true" : "$false";
         string script = string.Join("; ", [
             "$ErrorActionPreference='Stop'",
             "$ProgressPreference='SilentlyContinue'",
@@ -264,21 +352,25 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
             $"$name = {SetupInputValidation.EscapePsSingleQuoted(gmsaName)}",
             $"$fqdn = {SetupInputValidation.EscapePsSingleQuoted(options.ListenFqdn.Trim())}",
             $"$hostComp = {SetupInputValidation.EscapePsSingleQuoted(hostComputer)}",
+            $"$allowLabKdsInit = {allowLabKdsLiteral}",
             "$acct = Get-ADServiceAccount -Filter \"Name -eq '$name'\" -ErrorAction SilentlyContinue",
             "if (-not $acct) { " +
-                "$dcCount = @(Get-ADDomainController -Filter *).Count; " +
+                "$forest = Get-ADForest; " +
+                "$forestDcCount = 0; " +
+                "foreach ($dom in @($forest.Domains)) { $forestDcCount += @(Get-ADDomainController -Filter * -Server $dom).Count }; " +
                 "$readyCutoffUtc = [DateTime]::UtcNow.AddHours(-11); " +
                 "$readyKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ -and ($_.EffectiveTime -is [DateTime]) -and $_.EffectiveTime.ToUniversalTime() -le $readyCutoffUtc }); " +
                 "$addedKds = $false; " +
                 "if ($readyKds.Count -eq 0) { " +
-                    "if ($dcCount -le 1) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null; $addedKds = $true; Start-Sleep -Seconds 3 } " +
-                    "else { throw 'No mature AD KDS Root Key exists in this multi-DC forest. Run Add-KdsRootKey -EffectiveImmediately (10h replication) or Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) on a DC, or switch Service Account to NT SERVICE\\DomainGateAuthServer.' } " +
+                    "if ($allowLabKdsInit -and $forestDcCount -le 1) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null; $addedKds = $true; Start-Sleep -Seconds 3 } " +
+                    "elseif ($forestDcCount -gt 1) { throw \"No mature AD KDS Root Key exists in this multi-DC forest ($forestDcCount DCs across $($forest.Domains.Count) domain(s)). Run 'Add-KdsRootKey -EffectiveTime (Get-Date)' on a DC and wait 10 hours for forest-wide replication, or switch Service Account to NT SERVICE\\DomainGateAuthServer.\" } " +
+                    "else { throw \"No mature AD KDS Root Key exists in this forest. Because KDS Root Key creation is a permanent forest-wide change, either run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))' manually (or re-run with AllowLabKdsRootKeyInit enabled in a single-DC lab), or switch Service Account to NT SERVICE\\DomainGateAuthServer.\" } " +
                 "}; " +
                 "for ($attempt = 1; $attempt -le 3; $attempt++) { " +
                     "try { New-ADServiceAccount -Name $name -DNSHostName $fqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null; break } " +
                     "catch { " +
                         "$isNoKey = ($_.Exception.Message -match 'Key does not exist') -or ($_.FullyQualifiedErrorId -match '-2146893811'); " +
-                        "if ($isNoKey -and $dcCount -le 1 -and $attempt -lt 3) { " +
+                        "if ($isNoKey -and $allowLabKdsInit -and $forestDcCount -le 1 -and $attempt -lt 3) { " +
                             "if (-not $addedKds) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24)) | Out-Null; $addedKds = $true }; " +
                             "Start-Sleep -Seconds 3; continue " +
                         "}; " +
@@ -335,6 +427,12 @@ public sealed class StopExistingServiceStep(
         {
             return new InstallStepResult(StepId, StepName, true, false,
                 $"Service '{options.ServiceName}' is not running; ready for binary installation.", []);
+        }
+
+        // Capture pre-upgrade service account/binPath/sidtype snapshot BEFORE stopping or changing ACLs/SCM config
+        if (rollbackContext is not null)
+        {
+            rollbackContext.PreviousServiceSnapshot ??= serviceLifecycle.CaptureSnapshot(options.ServiceName);
         }
 
         bool stopped = await serviceLifecycle.StopAndWaitAsync(options.ServiceName, TimeSpan.FromSeconds(15), ct);
@@ -420,6 +518,8 @@ public sealed class CopyServerBinariesAndHardenAclStep(
         if (isElevated)
         {
             // Harden BEFORE copying binaries/config so inherited C:\ Authenticated Users / Users ACEs are stripped with zero TOCTOU window
+            if (rollbackContext is not null)
+                rollbackContext.AclsModified = true;
             NtfsAclHardener.HardenInstallDirectory(options.InstallDirectory, options.ServiceAccount, warnings);
         }
 
@@ -650,6 +750,8 @@ public sealed class InstallWindowsServiceStep(
                 "DisplayName=", "DomainGate MFA Authentication Server"
             };
             cfgArgs.AddRange(accountArgs);
+            if (rollbackContext is not null)
+                rollbackContext.ServiceConfigModified = true;
             var cfgRes = await runner.RunAsync("sc.exe", cfgArgs, ct);
             if (cfgRes.ExitCode != 0)
                 return new InstallStepResult(StepId, StepName, false, false, $"sc.exe config failed: {cfgRes.StandardOutput} {cfgRes.StandardError}", warnings);
@@ -682,9 +784,9 @@ public sealed class InstallWindowsServiceStep(
         if (migrateRes.Status != MasterKeyActionStatus.None)
             warnings.Add(migrateRes.Message);
 
-        var startRes = await runner.RunAsync("sc.exe", ["start", options.ServiceName], ct);
-        if (startRes.ExitCode != 0 && !startRes.StandardOutput.Contains("1056")) // 1056 = already running
-            return new InstallStepResult(StepId, StepName, false, false, $"Failed to start service: {startRes.StandardOutput} {startRes.StandardError}", warnings);
+        bool startedAndHealthy = await _serviceLifecycle.StartAndVerifyRunningAsync(options.ServiceName, TimeSpan.FromSeconds(15), ct);
+        if (!startedAndHealthy)
+            return new InstallStepResult(StepId, StepName, false, false, $"Service '{options.ServiceName}' failed to start or crashed immediately on startup.", warnings);
 
         if (rollbackContext is not null)
             rollbackContext.ServiceRestartedByUpgrade = true;

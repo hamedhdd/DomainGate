@@ -36,11 +36,19 @@ public interface IServiceRegistryKeyStore
     bool RemoveLegacyMasterKey(string serviceName);
 }
 
+public sealed record ServiceConfigSnapshot(
+    string ServiceName,
+    string? ServiceAccount,
+    string? BinPath,
+    int? ServiceSidType);
+
 public interface IWindowsServiceLifecycle
 {
     bool ServiceExists(string serviceName);
     bool IsServiceRunning(string serviceName);
+    ServiceConfigSnapshot? CaptureSnapshot(string serviceName);
     Task<bool> StopAndWaitAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default);
+    Task<bool> StartAndVerifyRunningAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default);
 }
 
 public interface ISetupStep

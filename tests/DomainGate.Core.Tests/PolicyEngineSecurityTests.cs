@@ -50,7 +50,7 @@ public sealed class PolicyEngineSecurityTests
     {
         var rules = new List<DomainPolicyRule>
         {
-            new() { Name = "Admins Only", Priority = 10, TargetAdGroup = "Domain Admins", IsEnabled = true }
+            new() { Name = "Admins Only", Priority = 10, TargetAdGroup = "CN=Domain Admins,CN=Users,DC=corp,DC=local", IsEnabled = true }
         };
         var engine = new PolicyEngine(new FakeUserRepo([]), new FakePolicyRepo(rules), new FakeAdService((_, _) => null), new NullAuditLogger());
 
@@ -92,7 +92,7 @@ public sealed class PolicyEngineSecurityTests
         // Only a Domain Admins rule exists; ordinary user "bob" does NOT match -> MUST fail closed (Deny), never Bypass!
         var rules = new List<DomainPolicyRule>
         {
-            new() { Name = "Admins Only", Priority = 10, TargetAdGroup = "Domain Admins", IsEnabled = true }
+            new() { Name = "Admins Only", Priority = 10, TargetAdGroup = "CN=Domain Admins,CN=Users,DC=corp,DC=local", IsEnabled = true }
         };
         var engine = new PolicyEngine(
             new FakeUserRepo([]),
@@ -122,5 +122,109 @@ public sealed class PolicyEngineSecurityTests
         var res = await engine.EvaluateAsync(new PolicyEvaluationRequest("WKSTN-01", "localops", "WKSTN-01", "127.0.0.1", LogonScenario.InteractiveLogon, "c4"));
         Assert.Equal(PolicyDecision.RequireMfa, res.Decision);
         Assert.Contains(MfaFactorType.Totp, res.AvailableFactors);
+    }
+
+    [Fact]
+    public async Task Bare_Cn_Group_Spoofing_Is_Blocked_And_Exact_Dn_Or_TokenGroups_Sid_Matches()
+    {
+        // Group target validation strictly rejects bare CNs and partial DNs
+        Assert.True(PolicyEngine.IsValidGroupTarget("*"));
+        Assert.True(PolicyEngine.IsValidGroupTarget("S-1-5-21-3623811015-3361044348-30300820-1013"));
+        Assert.True(PolicyEngine.IsValidGroupTarget("CN=MFA-Exempt-RDP,OU=IT,DC=corp,DC=local"));
+        Assert.False(PolicyEngine.IsValidGroupTarget("MFA-Exempt-RDP"));
+        Assert.False(PolicyEngine.IsValidGroupTarget("Domain Admins"));
+        Assert.False(PolicyEngine.IsValidGroupTarget("CN=MFA-Exempt-RDP,OU=IT"));
+
+        // 1. Spoofed group with identical CN in a delegated OU MUST NOT match the legitimate OU rule
+        var spoofRules = new List<DomainPolicyRule>
+        {
+            new()
+            {
+                Name = "Legacy Bare CN Exemption",
+                Priority = 5,
+                TargetAdGroup = "MFA-Exempt-RDP",
+                RequireForRdp = false,
+                IsEnabled = true
+            },
+            new()
+            {
+                Name = "Legitimate RDP Exemption",
+                Priority = 10,
+                TargetAdGroup = "CN=MFA-Exempt-RDP,OU=Security,DC=corp,DC=local",
+                RequireForRdp = false,
+                IsEnabled = true
+            },
+            new()
+            {
+                Name = "Default Domain MFA",
+                Priority = 100,
+                TargetAdGroup = "*",
+                RequireForRdp = true,
+                IsEnabled = true
+            }
+        };
+
+        var attackerUser = new UserAccount
+        {
+            Domain = "CORP",
+            SamAccountName = "delegated_admin",
+            TotpEnrollments = [new TotpEnrollment { IsActive = true, IsConfirmed = true }]
+        };
+        var engine = new PolicyEngine(
+            new FakeUserRepo([attackerUser]),
+            new FakePolicyRepo(spoofRules),
+            new FakeAdService((d, u) => new AdUserInfo(
+                d, u, null, u,
+                "CN=delegated_admin,OU=Delegated,DC=corp,DC=local",
+                ["CN=MFA-Exempt-RDP,OU=Delegated,DC=corp,DC=local", "S-1-5-21-100-200-300-9999"],
+                IsEnabled: true)),
+            new NullAuditLogger());
+
+        var spoofAttempt = await engine.EvaluateAsync(new PolicyEvaluationRequest("CORP", "delegated_admin", "WKSTN-01", "127.0.0.1", LogonScenario.RemoteDesktop, "c5"));
+        Assert.Equal(PolicyDecision.RequireMfa, spoofAttempt.Decision);
+        Assert.Equal("Default Domain MFA", spoofAttempt.MatchedRuleName);
+
+        // 2. Transitive nested group SID (from AD tokenGroups) matches SID-targeted rule cleanly
+        var sidRules = new List<DomainPolicyRule>
+        {
+            new()
+            {
+                Name = "Nested Security Group SID Rule",
+                Priority = 10,
+                TargetAdGroup = "S-1-5-21-100-200-300-512",
+                RequireForRdp = true,
+                AllowUnenrolledGrace = false,
+                IsEnabled = true
+            }
+        };
+        var sidEngine = new PolicyEngine(
+            new FakeUserRepo([attackerUser]),
+            new FakePolicyRepo(sidRules),
+            new FakeAdService((d, u) => new AdUserInfo(
+                d, u, null, u,
+                "CN=delegated_admin,OU=IT,DC=corp,DC=local",
+                ["CN=SubGroup,OU=IT,DC=corp,DC=local", "S-1-5-21-100-200-300-512"],
+                IsEnabled: true)),
+            new NullAuditLogger());
+
+        var sidMatch = await sidEngine.EvaluateAsync(new PolicyEvaluationRequest("CORP", "delegated_admin", "WKSTN-01", "127.0.0.1", LogonScenario.RemoteDesktop, "c6"));
+        Assert.Equal(PolicyDecision.RequireMfa, sidMatch.Decision);
+        Assert.Equal("Nested Security Group SID Rule", sidMatch.MatchedRuleName);
+    }
+
+    [Fact]
+    public void TryFormatBinarySid_Matches_Windows_SecurityIdentifier_Format()
+    {
+        // Construct exact binary SID for S-1-5-21-3623811015-3361044348-30300820-512 (little-endian sub-authorities)
+        byte[] binarySid = new byte[8 + (5 * 4)];
+        binarySid[0] = 1; // Revision
+        binarySid[1] = 5; // SubAuthorityCount
+        binarySid[7] = 5; // SECURITY_NT_AUTHORITY (5)
+        uint[] subs = [21u, 3623811015u, 3361044348u, 30300820u, 512u];
+        for (int i = 0; i < subs.Length; i++)
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(binarySid.AsSpan(8 + (i * 4), 4), subs[i]);
+
+        Assert.Equal("S-1-5-21-3623811015-3361044348-30300820-512", LdapActiveDirectoryService.TryFormatBinarySid(binarySid));
+        Assert.Null(LdapActiveDirectoryService.TryFormatBinarySid([0x01, 0x02])); // truncated
     }
 }

@@ -269,8 +269,8 @@
                 <input id="polPriority" class="input tabular" type="number" value="50" min="1" max="9999" required>
               </div>
               <div class="field">
-                <label for="polGroup">Target AD group</label>
-                <input id="polGroup" class="input" type="text" value="Domain Admins" required>
+                <label for="polGroup">Target AD group (*, SID, or full DN)</label>
+                <input id="polGroup" class="input mono" type="text" value="*" placeholder="* or S-1-5-21-... or CN=Domain Admins,CN=Users,DC=corp,DC=local" required>
               </div>
               <div class="field">
                 <label for="polOu">Target OU DN (optional)</label>

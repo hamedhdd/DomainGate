@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 
@@ -8,9 +9,12 @@ namespace DomainGate.Core.Services;
 /// - Unresolved accounts (unknown domain, local machine accounts, or AD lookup null) are NEVER bypassed.
 /// - Disabled AD or local accounts are always denied.
 /// - Accounts outside any matching rule are denied by default (no implicit bypass on rule miss).
+/// - Group targets require '*', an AD security group SID (S-1-5-...), or a full Distinguished Name (CN=...,DC=...)
+///   to prevent delegated OU admins from spoofing exemptions via duplicate bare group CNs.
 /// </summary>
 public sealed class PolicyEngine : IPolicyEngine
 {
+    private static readonly Regex SidRegex = new(@"^S-1-\d+(?:-\d+)+$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private readonly IUserRepository _users;
     private readonly IPolicyRepository _policies;
     private readonly IActiveDirectoryService _adService;
@@ -125,13 +129,52 @@ public sealed class PolicyEngine : IPolicyEngine
         return new PolicyEvaluationResult(PolicyDecision.RequireMfa, completionMode, availableFactors, matchedRule.Name, "Multi-factor authentication required.");
     }
 
+    /// <summary>
+    /// Validates that a policy group selector is unambiguous: wildcard ('*' or empty),
+    /// an AD security group SID ('S-1-5-...'), or a full Distinguished Name ('CN=...,DC=...').
+    /// Bare group CNs (e.g. 'MFA-Exempt-RDP') are strictly rejected to prevent OU group-name spoofing.
+    /// </summary>
+    public static bool IsValidGroupTarget(string? targetAdGroup)
+    {
+        if (string.IsNullOrWhiteSpace(targetAdGroup))
+            return true;
+
+        string trimmed = targetAdGroup.Trim();
+        if (trimmed == "*")
+            return true;
+
+        if (SidRegex.IsMatch(trimmed))
+            return true;
+
+        // Require full Distinguished Name anchored to a domain partition (CN=...,DC=...)
+        if (trimmed.StartsWith("CN=", StringComparison.OrdinalIgnoreCase) &&
+            trimmed.Contains(",DC=", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     private static DomainPolicyRule? FindMatchingRule(IReadOnlyList<DomainPolicyRule> orderedRules, AdUserInfo adUser)
     {
         foreach (var rule in orderedRules)
         {
-            bool groupMatch = string.IsNullOrWhiteSpace(rule.TargetAdGroup)
-                || rule.TargetAdGroup.Trim() == "*"
-                || adUser.MemberOfGroups.Any(g => g.Equals(rule.TargetAdGroup.Trim(), StringComparison.OrdinalIgnoreCase));
+            string targetGroup = rule.TargetAdGroup?.Trim() ?? string.Empty;
+            bool groupMatch;
+            if (string.IsNullOrEmpty(targetGroup) || targetGroup == "*")
+            {
+                groupMatch = true;
+            }
+            else if (!IsValidGroupTarget(targetGroup))
+            {
+                // Fail-closed: legacy/ambiguous bare CN group rules NEVER match, preventing OU group-name spoofing.
+                groupMatch = false;
+            }
+            else
+            {
+                groupMatch = adUser.MemberOfGroups.Any(g => g.Equals(targetGroup, StringComparison.OrdinalIgnoreCase));
+            }
 
             bool ouMatch = string.IsNullOrWhiteSpace(rule.TargetOuDn)
                 || (adUser.DistinguishedName?.EndsWith(rule.TargetOuDn.Trim(), StringComparison.OrdinalIgnoreCase) == true);

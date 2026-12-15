@@ -221,6 +221,25 @@ public sealed class WindowsServiceLifecycle(IProcessRunner runner) : IWindowsSer
         }
     }
 
+    public ServiceConfigSnapshot? CaptureSnapshot(string serviceName)
+    {
+        try
+        {
+            using var svcKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}", writable: false);
+            if (svcKey is null)
+                return null;
+
+            string? account = svcKey.GetValue("ObjectName")?.ToString();
+            string? binPath = svcKey.GetValue("ImagePath")?.ToString();
+            int? sidType = svcKey.GetValue("ServiceSidType") is int st ? st : null;
+            return new ServiceConfigSnapshot(serviceName, account, binPath, sidType);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<bool> StopAndWaitAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default)
     {
         if (!ServiceExists(serviceName))
@@ -254,6 +273,45 @@ public sealed class WindowsServiceLifecycle(IProcessRunner runner) : IWindowsSer
         }
 
         return false;
+    }
+
+    public async Task<bool> StartAndVerifyRunningAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default)
+    {
+        var startRes = await runner.RunAsync("sc.exe", ["start", serviceName], ct);
+        if (startRes.ExitCode != 0 && !startRes.StandardOutput.Contains("1056")) // 1056 = already running
+            return false;
+
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        bool sawRunning = false;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var sc = new ServiceController(serviceName);
+                sc.Refresh();
+                if (sc.Status == ServiceControllerStatus.Running)
+                {
+                    sawRunning = true;
+                    // Stability check: ensure the newly started process stays running and doesn't crash immediately on boot
+                    await Task.Delay(1200, ct);
+                    sc.Refresh();
+                    return sc.Status == ServiceControllerStatus.Running;
+                }
+                if (sc.Status == ServiceControllerStatus.Stopped)
+                {
+                    // Crashed during startup before reaching Running
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            await Task.Delay(250, ct);
+        }
+
+        return sawRunning;
     }
 }
 

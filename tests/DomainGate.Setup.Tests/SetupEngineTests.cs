@@ -50,12 +50,13 @@ public sealed class SetupEngineTests : IDisposable
             RestoreOwnerAccessRecursive(sub);
     }
 
-    private sealed class FakeProcessRunner : IProcessRunner
+    private sealed class FakeProcessRunner(Action<string, IReadOnlyList<string>, CancellationToken>? onRun = null) : IProcessRunner
     {
-        public List<(string FileName, IReadOnlyList<string> Args)> Invocations { get; } = [];
+        public List<(string FileName, IReadOnlyList<string> Args, bool WasCancelled)> Invocations { get; } = [];
         public Task<ProcessRunResult> RunAsync(string fileName, IReadOnlyList<string> arguments, CancellationToken ct = default)
         {
-            Invocations.Add((fileName, arguments));
+            onRun?.Invoke(fileName, arguments, ct);
+            Invocations.Add((fileName, arguments, ct.IsCancellationRequested));
             return Task.FromResult(new ProcessRunResult(0, "OK", string.Empty));
         }
     }
@@ -76,22 +77,51 @@ public sealed class SetupEngineTests : IDisposable
         }
     }
 
-    private sealed class FakeServiceLifecycle(bool exists = false, bool running = false, Action? onStop = null) : IWindowsServiceLifecycle
+    private sealed class FakeServiceLifecycle(
+        bool exists = false,
+        bool running = false,
+        Action? onStop = null,
+        ServiceConfigSnapshot? snapshot = null,
+        Func<int, CancellationToken, bool>? onStart = null) : IWindowsServiceLifecycle
     {
         public bool Exists { get; set; } = exists;
         public bool Running { get; set; } = running;
         public int StopCalls { get; private set; }
+        public int StartCalls { get; private set; }
+        public List<bool> StartTokenCancelledStates { get; } = [];
+        public List<bool> StopTokenCancelledStates { get; } = [];
 
         public bool ServiceExists(string serviceName) => Exists;
         public bool IsServiceRunning(string serviceName) => Running;
+        public ServiceConfigSnapshot? CaptureSnapshot(string serviceName) => snapshot;
 
         public Task<bool> StopAndWaitAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default)
         {
             StopCalls++;
+            StopTokenCancelledStates.Add(ct.IsCancellationRequested);
+            ct.ThrowIfCancellationRequested();
             Running = false;
             onStop?.Invoke();
             return Task.FromResult(true);
         }
+
+        public Task<bool> StartAndVerifyRunningAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default)
+        {
+            StartCalls++;
+            StartTokenCancelledStates.Add(ct.IsCancellationRequested);
+            ct.ThrowIfCancellationRequested();
+            bool ok = onStart is null || onStart(StartCalls, ct);
+            Running = ok;
+            return Task.FromResult(ok);
+        }
+    }
+
+    private sealed class DelegateSetupStep(string id, string name, Func<WizardInstallOptions, CancellationToken, Task<InstallStepResult>> exec) : ISetupStep
+    {
+        public string StepId => id;
+        public string StepName => name;
+        public bool ShouldRun(WizardInstallOptions options) => true;
+        public Task<InstallStepResult> ExecuteAsync(WizardInstallOptions options, CancellationToken ct = default) => exec(options, ct);
     }
 
     private sealed class FailingCertInspector : ICertificateInspector
@@ -436,7 +466,7 @@ public sealed class SetupEngineTests : IDisposable
         await File.WriteAllTextAsync(exePath, "stub");
 
         var runner = new FakeProcessRunner();
-        var step = new InstallWindowsServiceStep(runner);
+        var step = new InstallWindowsServiceStep(runner, serviceLifecycle: new FakeServiceLifecycle(exists: false));
         string svcName = "DomainGateTestSvc_" + Guid.NewGuid().ToString("N")[..6];
         var opts = new WizardInstallOptions
         {
@@ -480,7 +510,7 @@ public sealed class SetupEngineTests : IDisposable
         string originalHaKey = SetupOrchestrator.GenerateHaMasterKeyBase64();
         var regStore = new FakeRegistryKeyStore(originalHaKey);
         var runner = new FakeProcessRunner();
-        var step = new InstallWindowsServiceStep(runner, regStore);
+        var step = new InstallWindowsServiceStep(runner, regStore, new FakeServiceLifecycle(exists: false));
 
         // Simulate v1.3.0 -> v1.3.2 upgrade with blank HaMasterKeyBase64 (no master.key.dpapi yet!)
         var opts = new WizardInstallOptions
@@ -520,7 +550,7 @@ public sealed class SetupEngineTests : IDisposable
 
         var regStore = new FakeRegistryKeyStore(differentRegKey);
         var runner = new FakeProcessRunner();
-        var step = new InstallWindowsServiceStep(runner, regStore);
+        var step = new InstallWindowsServiceStep(runner, regStore, new FakeServiceLifecycle(exists: false));
 
         var opts = new WizardInstallOptions
         {
@@ -675,9 +705,9 @@ public sealed class SetupEngineTests : IDisposable
             Assert.Equal(expected.VaultKey, migrated.VaultKey);
             Assert.Equal(expected.TokenSigningKey, migrated.TokenSigningKey);
 
-            // sc.exe config and sc.exe start were executed
+            // sc.exe config and StartAndVerifyRunningAsync were executed
             Assert.Contains(runner.Invocations, i => i.FileName == "sc.exe" && i.Args.FirstOrDefault() == "config");
-            Assert.Contains(runner.Invocations, i => i.FileName == "sc.exe" && i.Args.FirstOrDefault() == "start");
+            Assert.Equal(1, lifecycle.StartCalls);
         }
         finally
         {
@@ -773,12 +803,13 @@ public sealed class SetupEngineTests : IDisposable
 
         var summary = await orch.ExecuteAsync(opts);
         Assert.False(summary.AllSucceeded);
-        Assert.Equal(1, lifecycle.StopCalls);
+        Assert.True(lifecycle.StopCalls >= 1);
 
         // Rollback step MUST have executed and restarted the previously running service
         var rollbackStep = Assert.Single(summary.StepResults, s => s.StepId == "upgrade-rollback");
         Assert.True(rollbackStep.Succeeded);
-        Assert.Contains(runner.Invocations, i => i.FileName == "sc.exe" && i.Args.SequenceEqual(["start", "DomainGateRollbackSvc"]));
+        Assert.Equal(1, lifecycle.StartCalls);
+        Assert.True(lifecycle.Running);
 
         // Restore owner read access in non-elevated test runner and verify ZERO mixed assemblies remain!
         RestoreOwnerAccessRecursive(liveInstall);
@@ -809,31 +840,193 @@ public sealed class SetupEngineTests : IDisposable
     }
 
     [Fact]
-    public async Task ProvisionGmsaStep_AutoInits_Backdated24h_KdsRootKey_With_UtcCheck_And_Retry()
+    public async Task ProvisionGmsaStep_Uses_ForestWide_DcCount_And_Requires_Explicit_OptIn_For_KdsRootKey()
     {
         var runner = new FakeProcessRunner();
         var step = new ProvisionGmsaStep(runner);
-        var opts = new WizardInstallOptions
+
+        // 1. Default AllowLabKdsRootKeyInit=false MUST NOT auto-create a forest-wide KDS root key
+        var defaultOpts = new WizardInstallOptions
         {
             ListenFqdn = "dc01.abr.test",
             ServiceAccount = @"ABR\gmsa-domaingate$",
             ProvisionGmsa = true,
+            AllowLabKdsRootKeyInit = false,
             DryRun = false
         };
+        Assert.True((await step.ExecuteAsync(defaultOpts)).Succeeded);
+        var defaultPs = runner.Invocations.Single(i => i.FileName == "powershell.exe");
+        string defaultScript = Encoding.Unicode.GetString(Convert.FromBase64String(defaultPs.Args[defaultPs.Args.ToList().IndexOf("-EncodedCommand") + 1]));
+        Assert.Contains("$allowLabKdsInit = $false", defaultScript);
+        Assert.Contains("Get-ADForest", defaultScript);
+        Assert.Contains("foreach ($dom in @($forest.Domains))", defaultScript);
+        Assert.Contains("$allowLabKdsInit -and $forestDcCount -le 1", defaultScript);
 
-        var res = await step.ExecuteAsync(opts);
-        Assert.True(res.Succeeded);
+        // 2. Explicit opt-in AllowLabKdsRootKeyInit=true enables single-DC-forest backdated KDS init
+        runner.Invocations.Clear();
+        defaultOpts.AllowLabKdsRootKeyInit = true;
+        Assert.True((await step.ExecuteAsync(defaultOpts)).Succeeded);
+        var optInPs = runner.Invocations.Single(i => i.FileName == "powershell.exe");
+        string optInScript = Encoding.Unicode.GetString(Convert.FromBase64String(optInPs.Args[optInPs.Args.ToList().IndexOf("-EncodedCommand") + 1]));
+        Assert.Contains("$allowLabKdsInit = $true", optInScript);
+        Assert.Contains("Import-Module Kds", optInScript);
+        Assert.Contains("$null -ne $_ -and ($_.EffectiveTime -is [DateTime])", optInScript);
+        Assert.Contains("EffectiveTime.ToUniversalTime() -le $readyCutoffUtc", optInScript);
+        Assert.Contains("Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))", optInScript);
+    }
 
-        var psCall = Assert.Single(runner.Invocations, i => i.FileName == "powershell.exe");
-        int encIdx = psCall.Args.ToList().IndexOf("-EncodedCommand");
-        Assert.True(encIdx >= 0);
-        string decodedScript = Encoding.Unicode.GetString(Convert.FromBase64String(psCall.Args[encIdx + 1]));
-        Assert.Contains("$ProgressPreference='SilentlyContinue'", decodedScript);
-        Assert.Contains("Import-Module Kds", decodedScript);
-        Assert.Contains("$null -ne $_ -and ($_.EffectiveTime -is [DateTime])", decodedScript);
-        Assert.Contains("EffectiveTime.ToUniversalTime() -le $readyCutoffUtc", decodedScript);
-        Assert.Contains("Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))", decodedScript);
-        Assert.Contains("Start-Sleep -Seconds 3", decodedScript);
-        Assert.Contains("$dcCount -le 1", decodedScript);
+    [Fact]
+    public async Task Rollback_Triggers_On_StartupCrash_Or_HealthCheckFailure_And_Restores_Previous_ServiceAccount()
+    {
+        string srcNew = Path.Combine(_tempDir, "src-crash-rb");
+        string liveInstall = Path.Combine(_tempDir, "live-crash-rb");
+        Directory.CreateDirectory(srcNew);
+        Directory.CreateDirectory(liveInstall);
+
+        await File.WriteAllTextAsync(Path.Combine(liveInstall, "DomainGate.Server.exe"), "OLD_STABLE_EXE");
+        await File.WriteAllTextAsync(Path.Combine(liveInstall, "appsettings.Production.json"),
+            "{\"DomainGate\":{\"Tls\":{\"CertificateThumbprint\":\"1111111111111111111111111111111111111111\"}}}");
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "DomainGate.Server.exe"), "NEW_CRASHING_EXE");
+
+        var runner = new FakeProcessRunner();
+        var certInspector = new RecordingCertificateInspector();
+        var prevSnap = new ServiceConfigSnapshot(
+            "DomainGateCrashSvc",
+            @"NT SERVICE\DomainGateAuthServer",
+            Path.Combine(liveInstall, "DomainGate.Server.exe"),
+            1);
+
+        // First StartAndVerifyRunningAsync (new crashing binary) succeeds boot, then health-check fails -> rollback stops, restores, and restarts (2nd start succeeds)
+        var lifecycle = new FakeServiceLifecycle(
+            exists: true,
+            running: true,
+            snapshot: prevSnap,
+            onStart: (_, _) => true);
+
+        var failingHealth = new DelegateSetupStep("health-check", "Verify HTTPS health", (_, _) =>
+            Task.FromResult(new InstallStepResult("health-check", "Verify HTTPS health", false, false, "Simulated new version startup crash / health check failure", [])));
+
+        var orch = SetupOrchestrator.CreateDefault(certInspector, runner, new FakeRegistryKeyStore(), lifecycle, failingHealth);
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = liveInstall,
+            ServerSourceDirectory = srcNew,
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            TlsCertThumbprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            ServiceName = "DomainGateCrashSvc",
+            // Service account changed during upgrade -> rollback MUST restore NT SERVICE\DomainGateAuthServer!
+            ServiceAccount = @"CORP\gmsa-domaingate$",
+            ProvisionGmsa = false,
+            InstallWindowsService = true,
+            ConfigureFirewall = false,
+            DeploySysvolAdmx = false,
+            CreateDomainGpo = false,
+            CreateAdSecurityGroups = false,
+            StageEndpointMsi = false,
+            RunPostInstallHealthCheck = true
+        };
+
+        var summary = await orch.ExecuteAsync(opts);
+        Assert.False(summary.AllSucceeded);
+        var rb = Assert.Single(summary.StepResults, s => s.StepId == "upgrade-rollback");
+        Assert.True(rb.Succeeded, rb.Message);
+
+        // Stopped twice (initial upgrade stop + rollback stop before restoring), started twice (upgrade start + rollback restart)
+        Assert.Equal(2, lifecycle.StopCalls);
+        Assert.Equal(2, lifecycle.StartCalls);
+        Assert.True(lifecycle.Running);
+
+        // Rollback restored SCM obj= to the PREVIOUS service account NT SERVICE\DomainGateAuthServer
+        var scConfigCalls = runner.Invocations.Where(i => i.FileName == "sc.exe" && i.Args.FirstOrDefault() == "config").ToList();
+        Assert.Equal(2, scConfigCalls.Count);
+        Assert.Contains(@"CORP\gmsa-domaingate$", scConfigCalls[0].Args);
+        Assert.Contains(@"NT SERVICE\DomainGateAuthServer", scConfigCalls[1].Args);
+
+        // Original binary and config restored cleanly
+        RestoreOwnerAccessRecursive(liveInstall);
+        Assert.Equal("OLD_STABLE_EXE", await File.ReadAllTextAsync(Path.Combine(liveInstall, "DomainGate.Server.exe")));
+        Assert.Contains("1111111111111111111111111111111111111111", await File.ReadAllTextAsync(Path.Combine(liveInstall, "appsettings.Production.json")));
+    }
+
+    [Fact]
+    public async Task Rollback_Still_Restarts_Service_When_FileRestore_Encounters_Lock_And_Uses_Independent_CancellationToken()
+    {
+        string srcNew = Path.Combine(_tempDir, "src-cancel-rb");
+        string liveInstall = Path.Combine(_tempDir, "live-cancel-rb");
+        Directory.CreateDirectory(srcNew);
+        Directory.CreateDirectory(liveInstall);
+
+        await File.WriteAllTextAsync(Path.Combine(liveInstall, "DomainGate.Server.exe"), "OLD_EXE");
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "DomainGate.Server.exe"), "NEW_EXE");
+        await File.WriteAllTextAsync(Path.Combine(srcNew, "LockedStray.dll"), "STRAY");
+
+        using var runCts = new CancellationTokenSource();
+        var runner = new FakeProcessRunner();
+        var lifecycle = new FakeServiceLifecycle(exists: true, running: true);
+        FileStream? strayLock = null;
+
+        // Cancel the run token AND hold a real OS lock on a stray new file after copy completes!
+        var cancelAndLockCertInspector = new CancelOnAclCertInspector(() =>
+        {
+            strayLock = new FileStream(Path.Combine(liveInstall, "LockedStray.dll"), FileMode.Open, FileAccess.Read, FileShare.None);
+            runCts.Cancel();
+            throw new OperationCanceledException(runCts.Token);
+        });
+
+        try
+        {
+            var orch = SetupOrchestrator.CreateDefault(cancelAndLockCertInspector, runner, new FakeRegistryKeyStore(), lifecycle);
+            var opts = new WizardInstallOptions
+            {
+                InstallDirectory = liveInstall,
+                ServerSourceDirectory = srcNew,
+                ListenFqdn = "dc01.corp.local",
+                Port = 8443,
+                TlsCertThumbprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+                ServiceName = "DomainGateCancelSvc",
+                ServiceAccount = @"NT SERVICE\DomainGateAuthServer",
+                InstallWindowsService = true,
+                ConfigureFirewall = false,
+                DeploySysvolAdmx = false,
+                CreateDomainGpo = false,
+                CreateAdSecurityGroups = false,
+                StageEndpointMsi = false,
+                RunPostInstallHealthCheck = false
+            };
+
+            var summary = await orch.ExecuteAsync(opts, ct: runCts.Token);
+            Assert.False(summary.AllSucceeded);
+            Assert.True(runCts.IsCancellationRequested);
+
+            var rb = Assert.Single(summary.StepResults, s => s.StepId == "upgrade-rollback");
+            // File restore recorded warning for LockedStray.dll, YET old service was STILL restarted with a NON-cancelled token!
+            Assert.NotEmpty(rb.Warnings);
+            Assert.Equal(1, lifecycle.StartCalls);
+            Assert.True(lifecycle.Running);
+            Assert.All(lifecycle.StartTokenCancelledStates, wasCancelled => Assert.False(wasCancelled));
+            Assert.All(lifecycle.StopTokenCancelledStates, wasCancelled => Assert.False(wasCancelled));
+
+            // Core binary was still restored despite the unrelated locked stray file
+            RestoreOwnerAccessRecursive(liveInstall);
+            Assert.Equal("OLD_EXE", await File.ReadAllTextAsync(Path.Combine(liveInstall, "DomainGate.Server.exe")));
+        }
+        finally
+        {
+            strayLock?.Dispose();
+        }
+    }
+
+    private sealed class CancelOnAclCertInspector(Action onGrant) : ICertificateInspector
+    {
+        private readonly CertificateInspector _inner = new();
+        public TlsCertificateCandidate Inspect(X509Certificate2 cert, string? expectedFqdn = null) => _inner.Inspect(cert, expectedFqdn);
+        public IReadOnlyList<TlsCertificateCandidate> ListLocalMachineCertificates(string? expectedFqdn = null) => _inner.ListLocalMachineCertificates(expectedFqdn);
+        public TlsCertificateCandidate CreateLabSelfSignedCertificate(string dnsFqdn, StoreLocation storeLocation = StoreLocation.LocalMachine, bool installToTrustedRoot = true) => _inner.CreateLabSelfSignedCertificate(dnsFqdn, storeLocation, installToTrustedRoot);
+        public PrivateKeyAclResult GrantPrivateKeyReadAccess(string thumbprint, string serviceAccount, StoreLocation storeLocation = StoreLocation.LocalMachine)
+        {
+            onGrant();
+            return new PrivateKeyAclResult(true, "Never reached");
+        }
     }
 }

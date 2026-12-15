@@ -93,10 +93,14 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
         if (string.IsNullOrWhiteSpace(_options.DomainController) || string.IsNullOrWhiteSpace(_options.BaseDn))
             throw new InvalidOperationException($"ActiveDirectory:DomainController and ActiveDirectory:BaseDn must be configured in {_options.Mode} mode.");
 
+        if (!useTls && IPAddress.TryParse(_options.DomainController.Trim(), out _))
+            throw new InvalidOperationException("ActiveDirectory:Mode='LdapKerberos' requires a Domain Controller FQDN (not an IP address) so Kerberos SPN mutual authentication cannot fall back to NTLM.");
+
+        var authType = useTls ? AuthType.Negotiate : AuthType.Kerberos;
         var identifier = new LdapDirectoryIdentifier(_options.DomainController, _options.Port, fullyQualifiedDnsHostName: true, connectionless: false);
         using var connection = _options.UseKerberosServiceAccount || string.IsNullOrWhiteSpace(_options.BindUsername)
-            ? new LdapConnection(identifier) { AuthType = AuthType.Negotiate }
-            : new LdapConnection(identifier, new NetworkCredential(_options.BindUsername, _options.BindPassword), AuthType.Negotiate);
+            ? new LdapConnection(identifier) { AuthType = authType }
+            : new LdapConnection(identifier, new NetworkCredential(_options.BindUsername, _options.BindPassword), authType);
 
         connection.SessionOptions.ProtocolVersion = 3;
         if (useTls)
@@ -106,7 +110,7 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
         }
         else
         {
-            // Kerberos SASL Negotiate with mandatory cryptographic Signing + Sealing (confidentiality + integrity; zero plaintext).
+            // Strict AuthType.Kerberos (zero NTLM downgrade) with mandatory Signing + Sealing (confidentiality + integrity).
             connection.SessionOptions.SecureSocketLayer = false;
             connection.SessionOptions.Signing = true;
             connection.SessionOptions.Sealing = true;
@@ -141,29 +145,52 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             isEnabled = (uac & ACCOUNTDISABLE) == 0;
         }
 
-        var groups = new List<string>();
+        var groups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1. Collect exact full Distinguished Names from memberOf (NEVER bare CNs — defeats OU group-name spoofing).
         if (entry.Attributes.Contains("memberOf"))
         {
             foreach (var raw in entry.Attributes["memberOf"].GetValues(typeof(string)))
             {
-                if (raw is string groupDn)
-                {
-                    groups.Add(groupDn);
-                    string? cn = ExtractCn(groupDn);
-                    if (!string.IsNullOrWhiteSpace(cn))
-                        groups.Add(cn);
-                }
+                if (raw is string groupDn && !string.IsNullOrWhiteSpace(groupDn))
+                    groups.Add(groupDn.Trim());
             }
         }
 
-        _logger.LogDebug("Resolved AD user {Domain}\\{User} with {GroupCount} groups.", LogSanitizer.NormalizeDomain(domain), LogSanitizer.NormalizeUsername(sam), groups.Count);
+        // 2. Collect transitive security group SIDs (including nested groups and primary group) via constructed tokenGroups.
+        if (!string.IsNullOrWhiteSpace(dn))
+        {
+            try
+            {
+                var tokenReq = new SearchRequest(dn, "(objectClass=*)", SearchScope.Base, "tokenGroups");
+                var tokenResp = (SearchResponse)connection.SendRequest(tokenReq);
+                if (tokenResp.Entries.Count > 0 && tokenResp.Entries[0].Attributes.Contains("tokenGroups"))
+                {
+                    foreach (var raw in tokenResp.Entries[0].Attributes["tokenGroups"].GetValues(typeof(byte[])))
+                    {
+                        if (raw is byte[] sidBytes)
+                        {
+                            string? sid = TryFormatBinarySid(sidBytes);
+                            if (!string.IsNullOrEmpty(sid))
+                                groups.Add(sid);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not query constructed tokenGroups for '{Dn}'; falling back to direct full-DN memberOf entries.", dn);
+            }
+        }
+
+        _logger.LogDebug("Resolved AD user {Domain}\\{User} with {GroupCount} group identifiers (DNs + tokenGroups SIDs).", LogSanitizer.NormalizeDomain(domain), LogSanitizer.NormalizeUsername(sam), groups.Count);
         return new AdUserInfo(
             string.IsNullOrWhiteSpace(domain) ? _options.DefaultDomain : domain.ToUpperInvariant(),
             sam.ToLowerInvariant(),
             upn,
             display,
             dn,
-            groups,
+            groups.ToList(),
             isEnabled);
     }
 
@@ -205,12 +232,35 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
         return entry.Attributes[attrName][0]?.ToString();
     }
 
-    private static string? ExtractCn(string dn)
+    /// <summary>
+    /// Formats a binary MS-DTYP Windows SID (e.g. AD tokenGroups / objectSid) into its canonical "S-1-..." string.
+    /// </summary>
+    public static string? TryFormatBinarySid(ReadOnlySpan<byte> sidBytes)
     {
-        var first = dn.Split(',').FirstOrDefault();
-        if (first is not null && first.StartsWith("CN=", StringComparison.OrdinalIgnoreCase))
-            return first[3..];
-        return null;
+        if (sidBytes.Length < 8)
+            return null;
+
+        byte revision = sidBytes[0];
+        byte subAuthorityCount = sidBytes[1];
+        if (revision != 1 || sidBytes.Length != 8 + (subAuthorityCount * 4))
+            return null;
+
+        ulong authority = 0;
+        for (int i = 2; i < 8; i++)
+            authority = (authority << 8) | sidBytes[i];
+
+        var sb = new StringBuilder(64);
+        sb.Append("S-").Append(revision).Append('-').Append(authority);
+        for (int i = 0; i < subAuthorityCount; i++)
+        {
+            int offset = 8 + (i * 4);
+            uint subAuth = (uint)(sidBytes[offset]
+                | (sidBytes[offset + 1] << 8)
+                | (sidBytes[offset + 2] << 16)
+                | (sidBytes[offset + 3] << 24));
+            sb.Append('-').Append(subAuth);
+        }
+        return sb.ToString();
     }
 }
 
@@ -237,16 +287,30 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
         if (string.IsNullOrWhiteSpace(normUser) || normUser.StartsWith("unknown", StringComparison.OrdinalIgnoreCase))
             return Task.FromResult<AdUserInfo?>(null);
 
-        var groups = new List<string> { "Domain Users", "MFA-Users" };
+        string baseDn = !string.IsNullOrWhiteSpace(_options.BaseDn)
+            ? _options.BaseDn.Trim()
+            : string.Join(",", _options.DnsDomainName.Split('.', StringSplitOptions.RemoveEmptyEntries).Select(p => $"DC={p}"));
+        if (string.IsNullOrWhiteSpace(baseDn))
+            baseDn = $"DC={normDomain.ToLowerInvariant()},DC=local";
+
+        var groups = new List<string>
+        {
+            $"CN=Domain Users,CN=Users,{baseDn}",
+            $"CN=DomainGate-MFA-Users,CN=Users,{baseDn}",
+            "S-1-5-21-0-0-0-513"
+        };
         if (normUser.Contains("admin", StringComparison.OrdinalIgnoreCase))
-            groups.Add("Domain Admins");
+        {
+            groups.Add($"CN=Domain Admins,CN=Users,{baseDn}");
+            groups.Add("S-1-5-21-0-0-0-512");
+        }
 
         var info = new AdUserInfo(
             normDomain,
             normUser,
             $"{normUser}@{_options.DnsDomainName.ToLowerInvariant()}",
             normUser,
-            $"CN={normUser},OU=Users,DC={normDomain.ToLowerInvariant()},DC=local",
+            $"CN={normUser},OU=Users,{baseDn}",
             groups,
             IsEnabled: true);
 

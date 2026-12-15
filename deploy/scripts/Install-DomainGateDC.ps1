@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.6 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.7 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -265,6 +265,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.7'),
         (Join-Path $repoRoot 'out\publish\server-1.3.6'),
         (Join-Path $repoRoot 'out\publish\server-1.3.5'),
         (Join-Path $repoRoot 'out\publish\server-1.3.4'),
@@ -366,7 +367,7 @@ try {
     }
 } catch {} finally { $store.Close() }
 
-if ($validCerts.Count -gt 0 -and -not $TlsCertThumbprint -and -not $CreateLabCert) {
+if ($validCerts.Count -gt 0 -and -not $TlsCertThumbprint) {
     $validCerts | Format-Table Thumbprint, Subject, DnsSans, NotAfter, SigAlg -AutoSize
     $TlsCertThumbprint = $validCerts[0].Thumbprint
     Write-Host "Selected valid TLS certificate: $TlsCertThumbprint ($($validCerts[0].Subject))" -ForegroundColor Green
@@ -451,7 +452,9 @@ function Write-DpapiMasterKeyVerified([string]$KeyFilePath, [byte[]]$RawKey) {
 function Get-LegacyServiceRegistryMasterKey {
     $svcRegPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer'
     if (-not (Test-Path $svcRegPath)) { return $null }
-    $envVals = (Get-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue).Environment
+    $prop = Get-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue
+    if ($null -eq $prop -or -not ($prop.PSObject.Properties.Name -contains 'Environment')) { return $null }
+    $envVals = $prop.Environment
     if (-not $envVals) { return $null }
     foreach ($line in @($envVals)) {
         if ($line -match '^DOMAINGATE_MASTER_KEY_B64=(.+)$') { return $Matches[1].Trim() }
@@ -462,7 +465,9 @@ function Get-LegacyServiceRegistryMasterKey {
 function Remove-LegacyServiceRegistryMasterKey {
     $svcRegPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer'
     if (-not (Test-Path $svcRegPath)) { return }
-    $envVals = (Get-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue).Environment
+    $prop = Get-ItemProperty -Path $svcRegPath -Name 'Environment' -ErrorAction SilentlyContinue
+    if ($null -eq $prop -or -not ($prop.PSObject.Properties.Name -contains 'Environment')) { return }
+    $envVals = $prop.Environment
     if (-not $envVals) { return }
     $filtered = @($envVals | Where-Object { $_ -notmatch '^DOMAINGATE_MASTER_KEY_B64=' })
     if ($filtered.Count -ne @($envVals).Count) {
@@ -625,10 +630,11 @@ if ($DryRun) {
         # 4. Configure Windows Service, migrate legacy v1.3.0 key, and start service
         Write-Section 'Step 4/5 — Windows Service, Key Migration & Domain-Profile Firewall'
         $exePath = Join-Path $InstallDir 'DomainGate.Server.exe'
+        $emptyPwdArg = if ($PSVersionTable.PSVersion.Major -lt 7) { '""' } else { '' }
         $acctArgs = if ($ServiceAccount -ieq 'LocalSystem' -or $ServiceAccount -ieq 'NT AUTHORITY\SYSTEM') {
             @('obj=', 'LocalSystem')
         } elseif ($ServiceAccount.StartsWith('NT SERVICE\', [StringComparison]::OrdinalIgnoreCase) -or $ServiceAccount.EndsWith('$') -or $ServiceAccount -match 'NetworkService|LocalService') {
-            @('obj=', $ServiceAccount, 'password=', '')
+            @('obj=', $ServiceAccount, 'password=', $emptyPwdArg)
         } else {
             Write-Warning "Service account '$ServiceAccount' is not a gMSA or virtual account; set its password manually in services.msc."
             @('obj=', $ServiceAccount)

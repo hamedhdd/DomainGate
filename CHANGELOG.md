@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.7] - 2026-12-15
+
+### Fixed
+- **Self-Contained `win-x64` Server & Wizard Bundles (Zero Runtime Prerequisites):** Switched `DomainGateServer-1.3.7-win-x64.zip` and `DomainGateSetupWizard-1.3.7-win-x64.zip` to `--self-contained true` so `DomainGate.Server.exe` and `DomainGate.SetupWizard.exe` run out of the box on clean Windows Server 2019/2022/2025 hosts without needing separate `.NET 9 Desktop` or `ASP.NET Core 9 Hosting Bundle` installs.
+- **Windows PowerShell 5.1 `sc.exe` Empty Password & `StrictMode` Registry Fixes (`Install-DomainGateDC.ps1`):** Fixed two live-tested Windows Server 2025 PowerShell 5.1 issues: passing literal `'""'` for `password=` on `sc.exe create`/`config` with gMSA or virtual service accounts (avoiding `ERROR_INVALID_COMMAND_LINE` 1639 when PS 5.1 drops empty `''` args), guarding missing `Environment` property reads under `Set-StrictMode -Version Latest`, and reusing an already-valid TLS cert on re-runs.
+- **Windows Server 2025 LDAPS Port-636 Reset & `0x80070032` Diagnostics (`EnvironmentAndPreflightServices.cs`, `SetupSteps.cs`):** Detected immediate TLS socket reset (`forcibly closed`) on TCP `636` when NTDS has no DC certificate yet (Directory Service Event 1220) and added targeted `0x80070032` Enterprise Admin token refresh guidance on newly promoted DCs.
+
+### Verified Live
+- Validated end-to-end on a live **Windows Server 2025 Standard Evaluation (`26100`) Active Directory Domain Controller** (`Windows2025Forest`): dedicated gMSA (`ABR\gmsa-domaingate$`), CNG private-key Read ACL grant, strict TLS `https://<dc>:8443/api/v1/health` + Admin Console (`/`) + Companion PWA (`/companion.html`) with `AllowInvalid: false`, protected install-root (`ReadAndExecute`) and `data\` (`Modify`) NTFS ACLs, Domain-profile firewall, SYSVOL ADMX/ADML, unlinked GPO, AD groups, MSI staging, and live running-service upgrade preserving `data\master.key.dpapi` (`37/37` `.NET` tests passing).
+
 ## [1.3.6] - 2026-12-15
 
 ### Fixed

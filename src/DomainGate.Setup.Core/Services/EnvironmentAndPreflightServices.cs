@@ -175,10 +175,18 @@ public sealed class LdapsPreflightTester : ILdapsPreflightTester
             return $"Cannot reach TCP port {port} on '{host}' ({rawError}). Verify DNS resolution, firewall rules, and that Active Directory Domain Services is running.";
         }
 
-        // TCP 636 IS open, so failure is likely TLS certificate chain/hostname trust
+        // TCP 636 IS open, so failure is likely missing DC cert (NTDS Event 1220 resets TLS immediately) or TLS cert chain/hostname trust
         string? tlsReason = ProbeTlsCertificateError(host, port);
         if (!string.IsNullOrWhiteSpace(tlsReason))
         {
+            if (tlsReason.Contains("forcibly closed", StringComparison.OrdinalIgnoreCase)
+                || tlsReason.Contains("EOF", StringComparison.OrdinalIgnoreCase)
+                || tlsReason.Contains("0 bytes", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"LDAPS TCP {port} on '{host}' accepted the connection but immediately closed the TLS handshake (no DC Server Authentication certificate / AD CS installed yet — Directory Service Event 1220). " +
+                       "Either install AD CS / a DC TLS certificate for LDAPS (636), or switch Directory mode to 'LdapKerberos' (port 389 with Kerberos Signing+Sealing encryption).";
+            }
+
             return $"LDAPS TCP {port} on '{host}' is open, but TLS certificate validation failed: {tlsReason}. " +
                    "Ensure the DC certificate matches the FQDN and its CA is trusted in LocalMachine\\Root, or use 'LdapKerberos' (port 389 encrypted).";
         }

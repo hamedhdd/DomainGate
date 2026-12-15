@@ -296,8 +296,11 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
         {
             string cleanErr = PowerShellErrorFormatter.CleanStderr(res.StandardError);
             if (string.IsNullOrWhiteSpace(cleanErr)) cleanErr = res.StandardOutput.Trim();
+            string tip = cleanErr.Contains("0x80070032", StringComparison.OrdinalIgnoreCase) || cleanErr.Contains("not supported", StringComparison.OrdinalIgnoreCase)
+                ? "Tip: Sign out/in or reboot if this DC was just promoted (to refresh the Enterprise Admins token), verify Forest Functional Level >= 2012, or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'."
+                : "Tip: On a fresh DC run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))', wait 5s, and retry; or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'.";
             return new InstallStepResult(StepId, StepName, false, false,
-                $"gMSA provisioning failed: {cleanErr} (Tip: On a fresh DC run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))', wait 5s, and retry; or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'.)", []);
+                $"gMSA provisioning failed: {cleanErr} ({tip})", []);
         }
 
         return new InstallStepResult(StepId, StepName, true, false,

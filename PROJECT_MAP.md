@@ -31,7 +31,7 @@ DomainGate/
 │   │   ├── Crypto/AesGcmSecretProtector.cs         # AES-256-GCM envelope vault + Windows DPAPI & HKDF MasterKeyProvider
 │   │   ├── Persistence/DomainGateDbContext.cs      # EF Core 9 DbContext with unique indexes & SQLite UTC ms converters
 │   │   ├── Persistence/Repositories.cs             # User, PushChallenge, Machine, Policy, and Audit repositories
-│   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636) AD resolver with RFC 4515 escaping + Local dev provider
+│   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS) & LdapKerberos (389 Kerberos Signing+Sealing) AD resolver with RFC 4515 escaping + Local dev provider
 │   │   ├── Logging/CompositeAuditLogger.cs         # Dual DB + structured ILogger/EventLog audit sink
 │   │   ├── Services/EnrollmentAndMachineServices.cs # TOTP/Recovery/Push enrollment & machine key/mTLS authentication
 │   │   └── InfrastructureServiceCollectionExtensions.cs # DI registration (AddDomainGateServices)
@@ -68,8 +68,8 @@ DomainGate/
 │   │   ├── Interfaces/ISetupServices.cs            # SOLID abstractions (IEnvironmentDetector, ICertificateInspector, ILdapsPreflightTester, IProcessRunner, IServiceRegistryKeyStore, IWindowsServiceLifecycle, ISetupStep)
 │   │   ├── Services/WindowsSecurityHelpers.cs      # Deterministic NT SERVICE SID resolver, service lifecycle poller, install+data NTFS ACL hardener, read-only key preflight, DPAPI HA key sealer & v1.3.0 migrator
 │   │   ├── Services/CertificateInspector.cs        # LocalMachine\My TLS cert auditor (EKU+SAN), lab ECDSA P-256 + Root trust & CNG/CSP private-key ACL grant
-│   │   ├── Services/EnvironmentAndPreflightServices.cs # AD/DC Tier-0 detector, strict LDAPS 636 pre-flight tester, safe ArgumentList process runner
-│   │   ├── Steps/SetupSteps.cs                     # 12 SRP steps + UpgradeRollbackContext (read-only preflight, gMSA, stop service, backup+copy+ACL, thumbprint config, service+key migrate+start, firewall, SYSVOL ADMX, unlinked GPO, AD groups, MSI staging, HTTPS health)
+│   │   ├── Services/EnvironmentAndPreflightServices.cs # AD/DC Tier-0 detector, LDAPS/LdapKerberos preflight with TCP/TLS diagnostics, safe ArgumentList process runner
+│   │   ├── Steps/SetupSteps.cs                     # 12 SRP steps + PowerShellErrorFormatter + UpgradeRollbackContext (read-only preflight, single-DC KDS+gMSA, stop service, backup+copy+ACL, thumbprint config, service+key migrate+start, firewall, SYSVOL ADMX, unlinked GPO, AD groups, MSI staging, HTTPS health)
 │   │   └── SetupOrchestrator.cs                    # Transactional step orchestrator with automatic binary/config rollback + old service restart on post-stop failure
 │   ├── DomainGate.SetupWizard/
 │   │   ├── App.xaml / App.xaml.cs                  # WPF entry point supporting --demo-dc, --step, --capture-screenshot

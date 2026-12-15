@@ -2,7 +2,9 @@ using System.Net;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using DomainGate.Core.Interfaces;
 using DomainGate.Infrastructure;
+using DomainGate.Infrastructure.ActiveDirectory;
 using DomainGate.Server.Endpoints;
 using DomainGate.Server.Security;
 using Microsoft.AspNetCore.Builder;
@@ -116,12 +118,56 @@ public sealed class KestrelTlsThumbprintTests
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(certA.Thumbprint.ToUpperInvariant(), observedThumbprint);
             Assert.Contains("\"healthy\"", body);
-            Assert.Contains("\"1.3.3\"", body);
+            Assert.Contains("\"1.3.4\"", body);
         }
         finally
         {
             await app.StopAsync();
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Infrastructure_Wires_LdapKerberos_Mode_And_Rejects_PlainLdap()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "DomainGateAdModeTest_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var cfg = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Database:Provider"] = "Sqlite",
+                    ["Database:ConnectionString"] = $"Data Source={Path.Combine(tempDir, "admode.db")}",
+                    ["ActiveDirectory:Mode"] = "LdapKerberos",
+                    ["ActiveDirectory:DomainController"] = "dc01.abr.test",
+                    ["ActiveDirectory:Port"] = "389",
+                    ["ActiveDirectory:BaseDn"] = "DC=abr,DC=test",
+                    ["ActiveDirectory:DefaultDomain"] = "ABR",
+                    ["ActiveDirectory:DnsDomainName"] = "abr.test"
+                })
+                .Build();
+
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddDomainGateServices(cfg, tempDir);
+            using var sp = services.BuildServiceProvider();
+            using var scope = sp.CreateScope();
+            var adSvc = scope.ServiceProvider.GetRequiredService<IActiveDirectoryService>();
+            Assert.IsType<LdapActiveDirectoryService>(adSvc);
+
+            var badCfg = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ActiveDirectory:Mode"] = "PlainLdap"
+                })
+                .Build();
+            var badServices = new ServiceCollection();
+            Assert.Throws<InvalidOperationException>(() => { badServices.AddDomainGateServices(badCfg, tempDir); });
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
 }

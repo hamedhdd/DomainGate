@@ -24,7 +24,7 @@
             </Border>
             <StackPanel>
               <TextBlock Text="DomainGate" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
-              <TextBlock Text="AD setup wizard v1.3.3" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+              <TextBlock Text="AD setup wizard v1.3.4" FontSize="11" Foreground="{StaticResource TextMuted}"/>
             </StackPanel>
           </StackPanel>
         </StackPanel>
@@ -181,9 +181,10 @@
                 </Grid.RowDefinitions>
 
                 <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,12">
-                  <TextBlock Text="Directory mode" Style="{StaticResource FieldLabel}"/>
-                  <ComboBox x:Name="AdModeCombo" SelectedIndex="0">
+                  <TextBlock Text="Directory mode (Ldaps=636 TLS; LdapKerberos=389 Kerberos encrypted)" Style="{StaticResource FieldLabel}"/>
+                  <ComboBox x:Name="AdModeCombo" SelectedIndex="0" SelectionChanged="AdModeCombo_SelectionChanged">
                     <ComboBoxItem Content="Ldaps"/>
+                    <ComboBoxItem Content="LdapKerberos"/>
                     <ComboBoxItem Content="Local"/>
                   </ComboBox>
                 </StackPanel>
@@ -206,7 +207,7 @@
                   <TextBox x:Name="BaseDnBox" FontFamily="Cascadia Mono, Consolas"/>
                 </StackPanel>
                 <StackPanel Grid.Row="2" Grid.Column="2">
-                  <TextBlock Text="LDAPS port" Style="{StaticResource FieldLabel}"/>
+                  <TextBlock Text="Directory port (636 for Ldaps, 389 for LdapKerberos)" Style="{StaticResource FieldLabel}"/>
                   <TextBox x:Name="LdapsPortBox" Text="636" FontFamily="Cascadia Mono, Consolas"/>
                 </StackPanel>
               </Grid>
@@ -214,10 +215,10 @@
 
             <Border Style="{StaticResource CardPanel}">
               <StackPanel>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                  <Button x:Name="TestLdapsBtn" Content="Test LDAPS connection" Style="{StaticResource BtnSecondary}" Click="TestLdapsBtn_Click"/>
-                  <TextBlock x:Name="LdapsStatusText" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
-                </StackPanel>
+                <DockPanel LastChildFill="True">
+                  <Button x:Name="TestLdapsBtn" DockPanel.Dock="Left" Content="Test AD connection" Style="{StaticResource BtnSecondary}" VerticalAlignment="Top" Click="TestLdapsBtn_Click"/>
+                  <TextBlock x:Name="LdapsStatusText" Margin="12,6,0,0" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                </DockPanel>
                 <CheckBox x:Name="CreateAdGroupsCheck" Content="Create AD security groups (DomainGate-MFA-Users and DomainGate-BreakGlass)" IsChecked="True" Margin="0,14,0,4"/>
                 <TextBlock Text="Creates global security groups idempotently so Domain Policies and Break-Glass exemptions can be managed in ADUC." FontSize="12" Foreground="{StaticResource TextMuted}" Margin="22,0,0,0"/>
               </StackPanel>

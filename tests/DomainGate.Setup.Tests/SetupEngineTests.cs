@@ -787,4 +787,50 @@ public sealed class SetupEngineTests : IDisposable
         Assert.Equal("{\"old\":true}", await File.ReadAllTextAsync(Path.Combine(liveInstall, "appsettings.Production.json")));
         Assert.False(File.Exists(Path.Combine(liveInstall, "NewV133Only.dll")));
     }
+
+    [Fact]
+    public void PowerShellErrorFormatter_Strips_CliXml_Progress_And_Extracts_Clean_Error()
+    {
+        const string sampleCliXml =
+            "#< CLIXML\r\n" +
+            "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">" +
+            "<Obj S=\"progress\" RefId=\"0\"><MS><PR N=\"Record\"><AV>Loading Active Directory module</AV></PR></MS></Obj>" +
+            "<S S=\"Error\">New-ADServiceAccount : Key does not exist_x000D__x000A_</S>" +
+            "<S S=\"Error\">At line:1 char:263_x000D__x000A_</S>" +
+            "<S S=\"Error\">+ ... ot $acct) { New-ADServiceAccount ..._x000D__x000A_</S>" +
+            "<S S=\"Error\">    + FullyQualifiedErrorId : ActiveDirectoryServer:-2146893811,NewADServiceAccount_x000D__x000A_</S>" +
+            "</Objs>";
+
+        string cleaned = PowerShellErrorFormatter.CleanStderr(sampleCliXml);
+        Assert.Contains("New-ADServiceAccount : Key does not exist", cleaned);
+        Assert.DoesNotContain("CLIXML", cleaned);
+        Assert.DoesNotContain("<Objs", cleaned);
+        Assert.DoesNotContain("Loading Active Directory module", cleaned);
+    }
+
+    [Fact]
+    public async Task ProvisionGmsaStep_AutoInits_KdsRootKey_On_SingleDc_And_Cleans_CliXml_Errors()
+    {
+        var runner = new FakeProcessRunner();
+        var step = new ProvisionGmsaStep(runner);
+        var opts = new WizardInstallOptions
+        {
+            ListenFqdn = "dc01.abr.test",
+            ServiceAccount = @"ABR\gmsa-domaingate$",
+            ProvisionGmsa = true,
+            DryRun = false
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.True(res.Succeeded);
+
+        var psCall = Assert.Single(runner.Invocations, i => i.FileName == "powershell.exe");
+        int encIdx = psCall.Args.ToList().IndexOf("-EncodedCommand");
+        Assert.True(encIdx >= 0);
+        string decodedScript = Encoding.Unicode.GetString(Convert.FromBase64String(psCall.Args[encIdx + 1]));
+        Assert.Contains("$ProgressPreference='SilentlyContinue'", decodedScript);
+        Assert.Contains("Get-KdsRootKey", decodedScript);
+        Assert.Contains("Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))", decodedScript);
+        Assert.Contains("$dcCount -le 1", decodedScript);
+    }
 }

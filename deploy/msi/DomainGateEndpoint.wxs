@@ -1,7 +1,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="DomainGate Windows MFA Endpoint"
            Manufacturer="DomainGate"
-           Version="1.3.3.0"
+           Version="1.3.4.0"
            UpgradeCode="E47B19D2-2C98-4F4A-A061-9B18C3D271AA"
            Scope="perMachine">
 

@@ -129,7 +129,7 @@ public partial class MainWindow : Window
         BaseDnBox.Text = _discovery.DefaultBaseDn;
         DcFqdnBox.Text = _discovery.DnsHostName;
         ListenFqdnBox.Text = _discovery.DnsHostName;
-        AdModeCombo.SelectedIndex = _discovery.IsDomainJoined ? 0 : 1;
+        AdModeCombo.SelectedIndex = _discovery.IsDomainJoined ? 0 : 2;
 
         CertCombo.ItemsSource = _discovery.LocalMachineCertificates;
         if (_discovery.LocalMachineCertificates.Count > 0)
@@ -309,14 +309,35 @@ public partial class MainWindow : Window
         catch { }
     }
 
+    private void AdModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (LdapsPortBox is null) return;
+        string mode = (AdModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Ldaps";
+        if (mode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase))
+            LdapsPortBox.Text = "389";
+        else if (mode.Equals("Ldaps", StringComparison.OrdinalIgnoreCase))
+            LdapsPortBox.Text = "636";
+    }
+
     private async void TestLdapsBtn_Click(object sender, RoutedEventArgs e)
     {
+        string adMode = (AdModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Ldaps";
+        if (adMode.Equals("Local", StringComparison.OrdinalIgnoreCase))
+        {
+            LdapsStatusText.Text = "Local mode selected (non-domain dev/test only; no AD connection needed).";
+            LdapsStatusText.Foreground = (Brush)FindResource("TextSecondary");
+            return;
+        }
+
         TestLdapsBtn.IsEnabled = false;
-        LdapsStatusText.Text = "Testing LDAPS TLS connection...";
+        LdapsStatusText.Text = adMode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase)
+            ? "Testing encrypted LDAP Kerberos (Signing+Sealing) connection..."
+            : "Testing LDAPS TLS connection...";
         LdapsStatusText.Foreground = (Brush)FindResource("TextSecondary");
 
-        int port = int.TryParse(LdapsPortBox.Text.Trim(), out int p) ? p : 636;
-        var res = await _ldapsTester.TestConnectionAsync(DcFqdnBox.Text.Trim(), port, BaseDnBox.Text.Trim());
+        int defaultPort = adMode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase) ? 389 : 636;
+        int port = int.TryParse(LdapsPortBox.Text.Trim(), out int p) ? p : defaultPort;
+        var res = await _ldapsTester.TestConnectionAsync(DcFqdnBox.Text.Trim(), port, BaseDnBox.Text.Trim(), adMode);
 
         LdapsStatusText.Text = res.Message;
         LdapsStatusText.Foreground = (Brush)FindResource(res.Succeeded ? "OkText" : "ErrText");

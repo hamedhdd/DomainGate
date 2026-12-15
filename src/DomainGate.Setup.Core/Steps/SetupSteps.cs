@@ -6,6 +6,7 @@ using System.ServiceProcess;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using DomainGate.Setup.Core.Interfaces;
 using DomainGate.Setup.Core.Models;
 using DomainGate.Setup.Core.Services;
@@ -25,6 +26,59 @@ internal static class SetupInputValidation
 
     public static string EscapePsSingleQuoted(string input) =>
         "'" + input.Replace("'", "''") + "'";
+}
+
+/// <summary>
+/// Strips Windows PowerShell -EncodedCommand CLIXML progress noise from stderr and returns crisp, human-readable error text.
+/// </summary>
+public static class PowerShellErrorFormatter
+{
+    public static string CleanStderr(string? rawStderr)
+    {
+        if (string.IsNullOrWhiteSpace(rawStderr))
+            return string.Empty;
+
+        string text = rawStderr.Trim();
+        if (!text.StartsWith("#< CLIXML", StringComparison.OrdinalIgnoreCase) && !text.Contains("<Objs ", StringComparison.Ordinal))
+            return text;
+
+        try
+        {
+            int xmlStart = text.IndexOf('<');
+            if (xmlStart < 0) return text;
+            // CLIXML starts with "#< CLIXML\r\n<Objs ...>" — skip the leading "#< CLIXML" header line
+            int objsIdx = text.IndexOf("<Objs", StringComparison.OrdinalIgnoreCase);
+            if (objsIdx < 0) return text;
+
+            var doc = XDocument.Parse(text[objsIdx..]);
+            var errorLines = doc.Descendants()
+                .Where(e => e.Name.LocalName == "S" && string.Equals(e.Attribute("S")?.Value, "Error", StringComparison.OrdinalIgnoreCase))
+                .Select(e => DecodeCliXmlNewlines(e.Value))
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .ToList();
+
+            if (errorLines.Count > 0)
+            {
+                string combined = string.Concat(errorLines).Trim();
+                // Return the concise headline + details without excessive PowerShell stack frames
+                var firstLines = combined
+                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                    .Where(l => !l.TrimStart().StartsWith('+') && !l.TrimStart().StartsWith("At line:", StringComparison.OrdinalIgnoreCase))
+                    .Take(3);
+                string summary = string.Join(" ", firstLines.Select(l => l.Trim()));
+                return string.IsNullOrWhiteSpace(summary) ? combined : summary;
+            }
+        }
+        catch
+        {
+            // Fall through if XML is truncated
+        }
+
+        return text;
+    }
+
+    private static string DecodeCliXmlNewlines(string value) =>
+        value.Replace("_x000D__x000A_", "\n").Replace("_x000A_", "\n").Replace("_x000D_", "\r");
 }
 
 /// <summary>
@@ -195,12 +249,21 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
 
         string script = string.Join("; ", [
             "$ErrorActionPreference='Stop'",
+            "$ProgressPreference='SilentlyContinue'",
             "Import-Module ActiveDirectory",
             $"$name = {SetupInputValidation.EscapePsSingleQuoted(gmsaName)}",
             $"$fqdn = {SetupInputValidation.EscapePsSingleQuoted(options.ListenFqdn.Trim())}",
             $"$hostComp = {SetupInputValidation.EscapePsSingleQuoted(hostComputer)}",
             "$acct = Get-ADServiceAccount -Filter \"Name -eq '$name'\" -ErrorAction SilentlyContinue",
-            "if (-not $acct) { New-ADServiceAccount -Name $name -DNSHostName $fqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null }",
+            "if (-not $acct) { " +
+                "$activeKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $_.EffectiveTime -le (Get-Date) }); " +
+                "if ($activeKds.Count -eq 0) { " +
+                    "$dcCount = @(Get-ADDomainController -Filter *).Count; " +
+                    "if ($dcCount -le 1) { Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10)) | Out-Null } " +
+                    "else { throw 'No active AD KDS Root Key exists in this multi-DC forest. Run Add-KdsRootKey -EffectiveImmediately (10h replication) or Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10)) on a DC, or switch Service Account to NT SERVICE\\DomainGateAuthServer.' } " +
+                "}; " +
+                "New-ADServiceAccount -Name $name -DNSHostName $fqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null " +
+            "}",
             "Install-ADServiceAccount -Identity $name",
             "if (-not (Test-ADServiceAccount -Identity $name)) { throw \"gMSA '$name' failed Test-ADServiceAccount on $hostComp.\" }"
         ]);
@@ -208,7 +271,12 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
         string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
         var res = await runner.RunAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], ct);
         if (res.ExitCode != 0)
-            return new InstallStepResult(StepId, StepName, false, false, $"gMSA provisioning failed (ensure AD KDS Root Key exists via Add-KdsRootKey and RSAT ActiveDirectory module is installed): {res.StandardError}", []);
+        {
+            string cleanErr = PowerShellErrorFormatter.CleanStderr(res.StandardError);
+            if (string.IsNullOrWhiteSpace(cleanErr)) cleanErr = res.StandardOutput.Trim();
+            return new InstallStepResult(StepId, StepName, false, false,
+                $"gMSA provisioning failed: {cleanErr} (Tip: On a fresh forest run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))', or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'.)", []);
+        }
 
         return new InstallStepResult(StepId, StepName, true, false,
             $"Verified and installed AD gMSA '{rawAcct}' on '{hostComputer}'.", []);
@@ -733,6 +801,7 @@ public sealed class CreateDomainGpoStep(IProcessRunner runner) : ISetupStep
 
         string script = string.Join("; ", [
             "$ErrorActionPreference='Stop'",
+            "$ProgressPreference='SilentlyContinue'",
             "Import-Module GroupPolicy",
             $"$gpoName = {SetupInputValidation.EscapePsSingleQuoted(options.GpoName.Trim())}",
             "$gpo = Get-GPO -Name $gpoName -ErrorAction SilentlyContinue",
@@ -752,7 +821,7 @@ public sealed class CreateDomainGpoStep(IProcessRunner runner) : ISetupStep
         string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
         var res = await runner.RunAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], ct);
         if (res.ExitCode != 0)
-            return new InstallStepResult(StepId, StepName, false, false, $"GPO creation failed (ensure RSAT GroupPolicy module is installed): {res.StandardError}", []);
+            return new InstallStepResult(StepId, StepName, false, false, $"GPO creation failed (ensure RSAT GroupPolicy module is installed): {PowerShellErrorFormatter.CleanStderr(res.StandardError)}", []);
 
         return new InstallStepResult(StepId, StepName, true, false,
             $"Created and configured unlinked GPO '{options.GpoName}'. Link it to your Pilot OU in GPMC after enrolling pilot users.", []);
@@ -781,6 +850,7 @@ public sealed class CreateAdSecurityGroupsStep(IProcessRunner runner) : ISetupSt
 
         string script = string.Join("; ", [
             "$ErrorActionPreference='Stop'",
+            "$ProgressPreference='SilentlyContinue'",
             "Import-Module ActiveDirectory",
             $"$groups = @({SetupInputValidation.EscapePsSingleQuoted(options.MfaUsersGroupName.Trim())}, {SetupInputValidation.EscapePsSingleQuoted(options.BreakGlassGroupName.Trim())})",
             "foreach ($g in $groups) { if (-not (Get-ADGroup -Filter \"Name -eq '$g'\" -ErrorAction SilentlyContinue)) { New-ADGroup -Name $g -GroupCategory Security -GroupScope Global -Description 'Managed by DomainGate MFA Setup Wizard' | Out-Null } }"
@@ -789,7 +859,7 @@ public sealed class CreateAdSecurityGroupsStep(IProcessRunner runner) : ISetupSt
         string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
         var res = await runner.RunAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], ct);
         if (res.ExitCode != 0)
-            return new InstallStepResult(StepId, StepName, false, false, $"AD group provisioning failed (ensure RSAT ActiveDirectory module & permissions): {res.StandardError}", []);
+            return new InstallStepResult(StepId, StepName, false, false, $"AD group provisioning failed (ensure RSAT ActiveDirectory module & permissions): {PowerShellErrorFormatter.CleanStderr(res.StandardError)}", []);
 
         return new InstallStepResult(StepId, StepName, true, false,
             $"Verified AD security groups '{options.MfaUsersGroupName}' and '{options.BreakGlassGroupName}'.", []);

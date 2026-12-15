@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.DirectoryServices.Protocols;
 using System.Net.NetworkInformation;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Principal;
 using DomainGate.Setup.Core.Interfaces;
 using DomainGate.Setup.Core.Models;
@@ -99,39 +101,131 @@ public sealed class WindowsEnvironmentDetector(ICertificateInspector certInspect
 }
 
 /// <summary>
-/// Performs real LDAPS (port 636, strict TLS certificate validation) bind + BaseDN search pre-flight check.
+/// Performs real LDAPS (port 636, strict TLS) or LdapKerberos (port 389, Kerberos Signing+Sealing encrypted)
+/// bind + BaseDN search pre-flight checks with actionable diagnostics for missing DC certificates / closed port 636.
 /// </summary>
 public sealed class LdapsPreflightTester : ILdapsPreflightTester
 {
-    public Task<LdapsPreflightResult> TestConnectionAsync(string dcFqdn, int port, string baseDn, CancellationToken ct = default)
+    public Task<LdapsPreflightResult> TestConnectionAsync(
+        string dcFqdn,
+        int port,
+        string baseDn,
+        string adMode = "Ldaps",
+        CancellationToken ct = default)
     {
         return Task.Run(() =>
         {
             if (string.IsNullOrWhiteSpace(dcFqdn) || string.IsNullOrWhiteSpace(baseDn))
                 return new LdapsPreflightResult(false, "Domain Controller FQDN and Base DN are required.");
 
+            string host = dcFqdn.Trim();
+            bool useKerberosSealing = adMode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase);
+
             try
             {
-                var id = new LdapDirectoryIdentifier(dcFqdn.Trim(), port, fullyQualifiedDnsHostName: true, connectionless: false);
+                var id = new LdapDirectoryIdentifier(host, port, fullyQualifiedDnsHostName: true, connectionless: false);
                 using var conn = new LdapConnection(id) { AuthType = AuthType.Negotiate };
                 conn.SessionOptions.ProtocolVersion = 3;
-                conn.SessionOptions.SecureSocketLayer = true; // Strict OS TLS verification — never bypassed!
+                if (useKerberosSealing)
+                {
+                    conn.SessionOptions.SecureSocketLayer = false;
+                    conn.SessionOptions.Signing = true;
+                    conn.SessionOptions.Sealing = true;
+                }
+                else
+                {
+                    conn.SessionOptions.SecureSocketLayer = true; // Strict OS TLS verification — never bypassed!
+                }
                 conn.SessionOptions.ReferralChasing = ReferralChasingOptions.None;
                 conn.Timeout = TimeSpan.FromSeconds(6);
                 conn.Bind();
 
                 var req = new SearchRequest(baseDn.Trim(), "(objectClass=domain)", SearchScope.Base, "distinguishedName");
                 var resp = (SearchResponse)conn.SendRequest(req);
+                string protoLabel = useKerberosSealing ? "LDAP Kerberos (Signing+Sealing encrypted)" : "LDAPS TLS";
                 return new LdapsPreflightResult(
                     true,
-                    $"LDAPS TLS connection to {dcFqdn}:{port} succeeded (BaseDN verified).",
+                    $"{protoLabel} connection to {host}:{port} succeeded (BaseDN verified).",
                     resp.Entries.Count);
             }
             catch (Exception ex)
             {
-                return new LdapsPreflightResult(false, $"LDAPS connection failed: {ex.Message}");
+                if (!useKerberosSealing)
+                {
+                    string diagnostic = DiagnoseLdapsFailure(host, port, ex.Message);
+                    return new LdapsPreflightResult(false, diagnostic);
+                }
+                return new LdapsPreflightResult(false, $"LDAP Kerberos connection to {host}:{port} failed: {ex.Message}");
             }
         }, ct);
+    }
+
+    private static string DiagnoseLdapsFailure(string host, int port, string rawError)
+    {
+        bool ldapsOpen = CanConnectTcp(host, port, TimeSpan.FromSeconds(3));
+        if (!ldapsOpen)
+        {
+            bool ldap389Open = port != 389 && CanConnectTcp(host, 389, TimeSpan.FromSeconds(2));
+            if (ldap389Open)
+            {
+                return $"LDAPS port {port} is not listening on '{host}', while LDAP port 389 IS open. " +
+                       "Fresh Active Directory Domain Controllers only enable LDAPS (636) after AD CS or a DC Server Authentication certificate is installed. " +
+                       "Either install AD CS / a DC TLS certificate, or switch Directory mode to 'LdapKerberos' (port 389 with Kerberos Signing+Sealing encryption).";
+            }
+            return $"Cannot reach TCP port {port} on '{host}' ({rawError}). Verify DNS resolution, firewall rules, and that Active Directory Domain Services is running.";
+        }
+
+        // TCP 636 IS open, so failure is likely TLS certificate chain/hostname trust
+        string? tlsReason = ProbeTlsCertificateError(host, port);
+        if (!string.IsNullOrWhiteSpace(tlsReason))
+        {
+            return $"LDAPS TCP {port} on '{host}' is open, but TLS certificate validation failed: {tlsReason}. " +
+                   "Ensure the DC certificate matches the FQDN and its CA is trusted in LocalMachine\\Root, or use 'LdapKerberos' (port 389 encrypted).";
+        }
+
+        return $"LDAPS connection to '{host}:{port}' failed: {rawError}";
+    }
+
+    private static bool CanConnectTcp(string host, int port, TimeSpan timeout)
+    {
+        try
+        {
+            using var tcp = new TcpClient();
+            var task = tcp.ConnectAsync(host, port);
+            return task.Wait(timeout) && tcp.Connected;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? ProbeTlsCertificateError(string host, int port)
+    {
+        SslPolicyErrors capturedErrors = SslPolicyErrors.None;
+        string? chainDetails = null;
+        try
+        {
+            using var tcp = new TcpClient();
+            if (!tcp.ConnectAsync(host, port).Wait(TimeSpan.FromSeconds(3)))
+                return null;
+
+            using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false, (_, _, chain, errors) =>
+            {
+                capturedErrors = errors;
+                if (chain is not null && chain.ChainStatus.Length > 0)
+                    chainDetails = string.Join("; ", chain.ChainStatus.Select(s => s.StatusInformation.Trim()).Where(s => s.Length > 0));
+                return errors == SslPolicyErrors.None;
+            });
+            ssl.AuthenticateAsClient(host);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            if (capturedErrors != SslPolicyErrors.None)
+                return string.IsNullOrWhiteSpace(chainDetails) ? capturedErrors.ToString() : $"{capturedErrors} ({chainDetails})";
+            return ex.InnerException?.Message ?? ex.Message;
+        }
     }
 }
 

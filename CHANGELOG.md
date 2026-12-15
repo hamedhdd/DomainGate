@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.4] - 2026-12-15
+
+### Added
+- **Encrypted `LdapKerberos` Directory Mode (Port 389 with Mandatory Kerberos Signing + Sealing):** Added `ActiveDirectory:Mode = "LdapKerberos"` in `LdapActiveDirectoryService`, `InfrastructureServiceCollectionExtensions`, WPF Setup Wizard (`MainWindow.xaml`), and `Install-DomainGateDC.ps1` so fresh Active Directory Domain Controllers without AD CS / LDAPS (636) certificates yet can immediately authenticate over Kerberos-encrypted LDAP (`Signing = true`, `Sealing = true`, zero plaintext wire traffic).
+- **Actionable LDAPS Preflight Diagnostics (`LdapsPreflightTester`):** Probes TCP `636` vs `389` and runs an `SslStream` chain check on LDAPS failures so operators see clearly whether port 636 isn't listening yet (no AD CS / DC cert) or whether a DC certificate chain/hostname error occurred, instead of Microsoft's opaque `"The LDAP server is unavailable"`.
+
+### Fixed
+- **Fresh Forest gMSA `Key does not exist` (`Add-KdsRootKey`) Auto-Init (`ProvisionGmsaStep`, `Install-DomainGateDC.ps1`):** Checks for an active AD KDS Root Key before calling `New-ADServiceAccount`; on single-DC lab/small forests (`Count <= 1`), automatically initializes `Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))` so gMSA provisioning succeeds on the first click, while multi-DC forests emit a clear 1-line command instead of failing with `-2146893811`.
+- **Stripped Raw `#< CLIXML` Progress Output from Wizard Errors (`PowerShellErrorFormatter`, `SetupSteps.cs`):** Prepended `$ProgressPreference='SilentlyContinue'` to all `-EncodedCommand` scripts and parsed PowerShell CLIXML stderr so wizard errors display concise, human-readable text (`37/37` `.NET` tests passing).
+
 ## [1.3.3] - 2026-12-15
 
 ### Fixed

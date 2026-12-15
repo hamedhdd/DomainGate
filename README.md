@@ -2,7 +2,7 @@
 
 **DomainGate** is an on-premises, domain-wide multi-factor authentication (MFA) platform for **Windows and Active Directory**, inspired by **REINER SCT Login**.
 
-- **Phase 1 (Shipped in v1.3.3):** Enterprise **Password + 2FA** across Interactive Windows Logon, Workstation Unlock, non-NLA Remote Desktop (RDP), and UAC Elevation (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI` covering `CREDUIWIN_ENUMERATE_ADMINS`, `CREDUIWIN_SECURE_PROMPT`, and `consent.exe`) with **TOTP (RFC 6238)**, **Push Approval with 2-Digit Number Matching**, **Single-Use Recovery Codes**, and an automated **Domain Controller / Active Directory Setup Wizard** (native WPF GUI + Server Core PowerShell CLI).
+- **Phase 1 (Shipped in v1.3.4):** Enterprise **Password + 2FA** across Interactive Windows Logon, Workstation Unlock, non-NLA Remote Desktop (RDP), and UAC Elevation (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI` covering `CREDUIWIN_ENUMERATE_ADMINS`, `CREDUIWIN_SECURE_PROMPT`, and `consent.exe`) with **TOTP (RFC 6238)**, **Push Approval with 2-Digit Number Matching**, **Single-Use Recovery Codes**, and an automated **Domain Controller / Active Directory Setup Wizard** (native WPF GUI + Server Core PowerShell CLI).
 - **Phase 2 (Architected Upgrade Seam):** Clean `IPkinitCertificateIssuer` and `AuthCompletionMode.PkinitCertificateIssued` interfaces ready for AD CS Enrollment Agent short-lived smartcard certificates (`SMARTCARD_REQUIRED` + Kerberos PKINIT) to transition to true domain-wide passwordless authentication.
 
 > **Step-by-Step Deployment & Operations Guide:** See [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) for the complete walkthrough from a 5-minute local lab setup to a production Active Directory GPO/MSI rollout.
@@ -87,12 +87,12 @@ Outputs:
 powershell -ExecutionPolicy Bypass -File deploy\msi\build-msi.ps1
 ```
 Output:
-- `dist\DomainGateEndpoint-1.3.3-x64.msi`
+- `dist\DomainGateEndpoint-1.3.4-x64.msi`
 
 ### 4. Automated Domain Controller & Active Directory Setup Wizard (GUI or Server Core)
 Run the native WPF setup wizard on a Windows Server (member server recommended for large forests; direct Domain Controller install supported with Tier-0 advisory and dedicated gMSA support):
 ```powershell
-# Interactive GUI wizard (run from extracted DomainGateSetupWizard-1.3.3-win-x64.zip or built output)
+# Interactive GUI wizard (run from extracted DomainGateSetupWizard-1.3.4-win-x64.zip or built output)
 .\DomainGate.SetupWizard.exe
 ```
 Or run the headless **Server Core PowerShell CLI wizard** (supports interactive prompts, `-NonInteractive`, `-DryRun`, and `-Uninstall`):
@@ -121,7 +121,7 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
 | :--- | :--- | :--- |
 | `Database:Provider` | `Sqlite` | `Sqlite` (single node, WAL enabled), `SqlServer`, or `Postgres` (multi-node HA) |
 | `Database:ConnectionString` | `data/domaingate.db` | Connection string for chosen provider |
-| `ActiveDirectory:Mode` | `Local` | `Ldaps` (production AD over TLS 636) or `Local` (non-domain dev/test) |
+| `ActiveDirectory:Mode` | `Local` | `Ldaps` (production AD over TLS 636), `LdapKerberos` (Kerberos Signing+Sealing encrypted LDAP 389 for DCs without AD CS), or `Local` (non-domain dev/test) |
 | `ActiveDirectory:DomainController` | `dc01.corp.local` | FQDN of Domain Controller (must match TLS certificate SAN) |
 | `ActiveDirectory:BaseDn` | `DC=corp,DC=local` | LDAP search base DN |
 | `DomainGate:MasterKeyBase64` | *(DPAPI auto-generated)* | Optional 32-byte Base64 master key (sealed DPAPI in `data\master.key.dpapi` by the setup wizard, or via `DOMAINGATE_MASTER_KEY_B64` in containers) |
@@ -140,7 +140,7 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
    - **Failure Mode:** Keep **Fail-Closed** (`FailOpenOnServerError = 0`) in production.
 3. **Deploy MSI Silently:**
    ```powershell
-   msiexec /i DomainGateEndpoint-1.3.3-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
+   msiexec /i DomainGateEndpoint-1.3.4-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
    ```
 4. **Register Machine Key & Mandatory HMAC Signing Key (if not using mTLS):**
    ```powershell

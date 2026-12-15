@@ -11,8 +11,10 @@ namespace DomainGate.Infrastructure.ActiveDirectory;
 public sealed class ActiveDirectoryOptions
 {
     /// <summary>
-    /// "Ldaps" for production Active Directory over TLS (port 636), or "Local" for non-domain development/testing.
-    /// Never silently falls back from Ldaps to Local.
+    /// "Ldaps" for production Active Directory over TLS (port 636),
+    /// "LdapKerberos" for Kerberos Signing+Sealing encrypted LDAP (port 389, e.g. fresh DCs without AD CS yet),
+    /// or "Local" for non-domain development/testing.
+    /// Never silently falls back to Local or unencrypted LDAP.
     /// </summary>
     public string Mode { get; set; } = "Local";
     public string DomainController { get; set; } = string.Empty;
@@ -67,17 +69,29 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             return null;
         }
 
+        bool useTls = !_options.Mode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase);
+
         if (string.IsNullOrWhiteSpace(_options.DomainController) || string.IsNullOrWhiteSpace(_options.BaseDn))
-            throw new InvalidOperationException("ActiveDirectory:DomainController and ActiveDirectory:BaseDn must be configured in Ldaps mode.");
+            throw new InvalidOperationException($"ActiveDirectory:DomainController and ActiveDirectory:BaseDn must be configured in {_options.Mode} mode.");
 
         var identifier = new LdapDirectoryIdentifier(_options.DomainController, _options.Port, fullyQualifiedDnsHostName: true, connectionless: false);
         using var connection = _options.UseKerberosServiceAccount || string.IsNullOrWhiteSpace(_options.BindUsername)
             ? new LdapConnection(identifier) { AuthType = AuthType.Negotiate }
             : new LdapConnection(identifier, new NetworkCredential(_options.BindUsername, _options.BindPassword), AuthType.Negotiate);
 
-        // Enforce TLS (LDAPS) with strict OS certificate chain validation — never bypass certificate checks.
         connection.SessionOptions.ProtocolVersion = 3;
-        connection.SessionOptions.SecureSocketLayer = true;
+        if (useTls)
+        {
+            // Enforce TLS (LDAPS) with strict OS certificate chain validation — never bypass certificate checks.
+            connection.SessionOptions.SecureSocketLayer = true;
+        }
+        else
+        {
+            // Kerberos SASL Negotiate with mandatory cryptographic Signing + Sealing (confidentiality + integrity; zero plaintext).
+            connection.SessionOptions.SecureSocketLayer = false;
+            connection.SessionOptions.Signing = true;
+            connection.SessionOptions.Sealing = true;
+        }
         connection.SessionOptions.ReferralChasing = ReferralChasingOptions.None;
         connection.Timeout = TimeSpan.FromSeconds(5);
 

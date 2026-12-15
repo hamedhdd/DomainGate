@@ -20,7 +20,7 @@ public interface ICertificateInspector
 
 public interface ILdapsPreflightTester
 {
-    Task<LdapsPreflightResult> TestConnectionAsync(string dcFqdn, int port, string baseDn, CancellationToken ct = default);
+    Task<LdapsPreflightResult> TestConnectionAsync(string dcFqdn, int port, string baseDn, string adMode = "Ldaps", CancellationToken ct = default);
 }
 
 public sealed record ProcessRunResult(int ExitCode, string StandardOutput, string StandardError);

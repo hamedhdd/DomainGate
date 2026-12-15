@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.3.3 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.3.4 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -26,9 +26,9 @@ param(
     [string]$DatabaseConnectionString = '',
     [string]$HaMasterKeyBase64 = '',
     [switch]$ForceOverwriteMasterKey,
-    [string]$AdMode = 'Ldaps',
+    [ValidateSet('Ldaps', 'LdapKerberos', 'Local')][string]$AdMode = 'Ldaps',
     [string]$DomainControllerFqdn = '',
-    [int]$LdapsPort = 636,
+    [int]$LdapsPort = 0,
     [string]$BaseDn = '',
     [string]$NetBiosDomain = '',
     [string]$DnsDomainName = '',
@@ -265,6 +265,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
+        (Join-Path $repoRoot 'out\publish\server-1.3.4'),
         (Join-Path $repoRoot 'out\publish\server-1.3.3'),
         (Join-Path $repoRoot 'out\publish\server-1.3.2'),
         (Join-Path $repoRoot 'out\publish\server-1.3.1'),
@@ -273,6 +274,9 @@ if (-not $ServerSourceDir) {
         (Join-Path $repoRoot 'src\DomainGate.Server\bin\Release\net9.0')
     )
     $ServerSourceDir = ($candidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
+}
+if ($LdapsPort -le 0) {
+    $LdapsPort = if ($AdMode -ieq 'LdapKerberos') { 389 } else { 636 }
 }
 
 Write-Host "Host FQDN        : $detectedFqdn"
@@ -295,7 +299,8 @@ if (-not $NonInteractive) {
     $inSvc  = Read-Host "Service Account (gMSA or NT SERVICE\DomainGateAuthServer) [$ServiceAccount]"; if ($inSvc) { $ServiceAccount = $inSvc.Trim() }
     $inDc   = Read-Host "Domain Controller FQDN for LDAPS [$DomainControllerFqdn]"; if ($inDc) { $DomainControllerFqdn = $inDc.Trim() }
     $inBase = Read-Host "LDAP Base DN [$BaseDn]"; if ($inBase) { $BaseDn = $inBase.Trim() }
-    $inMode = Read-Host "AD Mode (Ldaps or Local) [$AdMode]"; if ($inMode) { $AdMode = $inMode.Trim() }
+    $inMode = Read-Host "AD Mode (Ldaps=636 TLS, LdapKerberos=389 Kerberos encrypted, or Local) [$AdMode]"; if ($inMode) { $AdMode = $inMode.Trim() }
+    if ($AdMode -ieq 'LdapKerberos' -and $LdapsPort -eq 636) { $LdapsPort = 389 }
 }
 
 # Optional Step 1b: Provision dedicated AD gMSA
@@ -304,10 +309,21 @@ if ($ProvisionGmsa -and $ServiceAccount.EndsWith('$')) {
     $gmsaName = $sam.TrimEnd('$')
     $hostComp = "$($env:COMPUTERNAME)$"
     if ($DryRun) {
-        Write-Host "[Dry-Run] Would ensure AD gMSA '$gmsaName' exists, authorize '$hostComp', and run Install-ADServiceAccount."
+        Write-Host "[Dry-Run] Would ensure AD KDS Root Key + gMSA '$gmsaName' exist, authorize '$hostComp', and run Install-ADServiceAccount."
     } else {
+        $ProgressPreference = 'SilentlyContinue'
         Import-Module ActiveDirectory
         if (-not (Get-ADServiceAccount -Filter "Name -eq '$gmsaName'" -ErrorAction SilentlyContinue)) {
+            $activeKds = @(Get-KdsRootKey -ErrorAction SilentlyContinue | Where-Object { $_.EffectiveTime -le (Get-Date) })
+            if ($activeKds.Count -eq 0) {
+                $dcCount = @(Get-ADDomainController -Filter *).Count
+                if ($dcCount -le 1) {
+                    Write-Host 'No active KDS Root Key found in this single-DC forest; initializing KDS Root Key for immediate gMSA use...' -ForegroundColor Yellow
+                    Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10)) | Out-Null
+                } else {
+                    throw "No active AD KDS Root Key exists in this multi-DC forest. Run 'Add-KdsRootKey -EffectiveImmediately' (10h replication) or 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))' in a lab, or use -ServiceAccount 'NT SERVICE\DomainGateAuthServer'."
+                }
+            }
             New-ADServiceAccount -Name $gmsaName -DNSHostName $ListenFqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null
         }
         Install-ADServiceAccount -Identity $gmsaName

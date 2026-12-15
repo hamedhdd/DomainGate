@@ -72,7 +72,8 @@ public static class InfrastructureServiceCollectionExtensions
         };
         services.AddSingleton(adOptions);
 
-        if (adOptions.Mode.Equals("Ldaps", StringComparison.OrdinalIgnoreCase))
+        if (adOptions.Mode.Equals("Ldaps", StringComparison.OrdinalIgnoreCase)
+            || adOptions.Mode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase))
         {
             services.AddScoped<IActiveDirectoryService, LdapActiveDirectoryService>();
         }
@@ -82,7 +83,7 @@ public static class InfrastructureServiceCollectionExtensions
         }
         else
         {
-            throw new InvalidOperationException($"Unsupported ActiveDirectory:Mode '{adOptions.Mode}'. Use 'Ldaps' or 'Local'.");
+            throw new InvalidOperationException($"Unsupported ActiveDirectory:Mode '{adOptions.Mode}'. Use 'Ldaps', 'LdapKerberos', or 'Local'.");
         }
 
         services.AddScoped<IUserRepository, UserRepository>();

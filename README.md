@@ -2,7 +2,7 @@
 
 **DomainGate** is an on-premises, domain-wide multi-factor authentication (MFA) platform for **Windows and Active Directory**, inspired by **REINER SCT Login**.
 
-- **Phase 1 (Shipped in v1.2.2):** Enterprise **Password + 2FA** across Interactive Windows Logon, Workstation Unlock, non-NLA Remote Desktop (RDP), and UAC Elevation (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI` covering `CREDUIWIN_ENUMERATE_ADMINS`, `CREDUIWIN_SECURE_PROMPT`, and `consent.exe`) with **TOTP (RFC 6238)**, **Push Approval with 2-Digit Number Matching**, and **Single-Use Recovery Codes**.
+- **Phase 1 (Shipped in v1.3.0):** Enterprise **Password + 2FA** across Interactive Windows Logon, Workstation Unlock, non-NLA Remote Desktop (RDP), and UAC Elevation (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI` covering `CREDUIWIN_ENUMERATE_ADMINS`, `CREDUIWIN_SECURE_PROMPT`, and `consent.exe`) with **TOTP (RFC 6238)**, **Push Approval with 2-Digit Number Matching**, **Single-Use Recovery Codes**, and an automated **Domain Controller / Active Directory Setup Wizard** (native WPF GUI + Server Core PowerShell CLI).
 - **Phase 2 (Architected Upgrade Seam):** Clean `IPkinitCertificateIssuer` and `AuthCompletionMode.PkinitCertificateIssued` interfaces ready for AD CS Enrollment Agent short-lived smartcard certificates (`SMARTCARD_REQUIRED` + Kerberos PKINIT) to transition to true domain-wide passwordless authentication.
 
 > **Step-by-Step Deployment & Operations Guide:** See [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) for the complete walkthrough from a 5-minute local lab setup to a production Active Directory GPO/MSI rollout.
@@ -26,6 +26,11 @@ Protected by mandatory Admin TOTP MFA, per-account lockout, and `SuperAdmin` / `
 
 ![DomainGate Admin Console Overview Dashboard](docs/screenshots/admin-console-overview.jpg)
 
+### 4. Domain Controller & AD Setup Wizard (`DomainGate.SetupWizard.exe`)
+Native WPF setup wizard (with Server Core PowerShell parity in `deploy/scripts/Install-DomainGateDC.ps1`) that auto-detects your Active Directory domain and Tier-0 DC role, tests LDAPS (`636`), audits `LocalMachine\My` TLS certificates, hardens NTFS ACLs and Domain-only Firewall rules, deploys GPO ADMX/ADML templates into SYSVOL, creates an unlinked Fail-Closed GPO and AD security groups, and stages the endpoint MSI.
+
+![DomainGate Domain Controller Setup Wizard](docs/screenshots/dc-setup-wizard.png)
+
 ---
 
 ## Architecture Overview
@@ -41,7 +46,8 @@ Windows Endpoint (LogonUI / ConsentUI)
 DomainGate Central Auth Server (.NET 9 / Windows Service / Kestrel)
   ├─ DomainGate.Core           (SOLID interfaces, TOTP, Argon2id, ECDSA P-256, Rate Limiter, Policy Engine)
   ├─ DomainGate.Infrastructure (EF Core SQLite/SQL Server/PostgreSQL, AES-256-GCM+DPAPI vault, LDAPS AD)
-  └─ DomainGate.Server         (Auth API, Mobile Push API, Admin Console, Web Crypto Companion Push PWA)
+  ├─ DomainGate.Server         (Auth API, Mobile Push API, Admin Console, Web Crypto Companion Push PWA)
+  └─ DomainGate.SetupWizard    (WPF GUI + Server Core PowerShell wizard for DC / AD service, TLS, SYSVOL & GPO)
 ```
 
 ---
@@ -81,9 +87,24 @@ Outputs:
 powershell -ExecutionPolicy Bypass -File deploy\msi\build-msi.ps1
 ```
 Output:
-- `dist\DomainGateEndpoint-1.2.2-x64.msi`
+- `dist\DomainGateEndpoint-1.3.0-x64.msi`
 
-### 4. Run `DomainGate.Server` Locally
+### 4. Automated Domain Controller & Active Directory Setup Wizard (GUI or Server Core)
+Run the native WPF setup wizard on a Windows Server (member server recommended for large forests; direct Domain Controller install supported with Tier-0 advisory):
+```powershell
+# Interactive GUI wizard (run from extracted DomainGateSetupWizard-1.3.0-win-x64.zip or built output)
+.\DomainGate.SetupWizard.exe
+```
+Or run the headless **Server Core PowerShell CLI wizard** (supports interactive prompts, `-NonInteractive`, `-DryRun`, and `-Uninstall`):
+```powershell
+# Safe simulation (makes zero system modifications)
+powershell -ExecutionPolicy Bypass -File deploy\scripts\Install-DomainGateDC.ps1 -NonInteractive -DryRun
+
+# Live installation on a Domain Controller / AD member server (elevated Administrator)
+powershell -ExecutionPolicy Bypass -File deploy\scripts\Install-DomainGateDC.ps1
+```
+
+### 5. Run `DomainGate.Server` Locally (Dev / Evaluation)
 ```powershell
 $env:DomainGate__BootstrapAdminUser = "admin"
 $env:DomainGate__BootstrapAdminPassword = "<choose-a-strong-password>"
@@ -118,7 +139,7 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
    - **Failure Mode:** Keep **Fail-Closed** (`FailOpenOnServerError = 0`) in production.
 3. **Deploy MSI Silently:**
    ```powershell
-   msiexec /i DomainGateEndpoint-1.2.2-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
+   msiexec /i DomainGateEndpoint-1.3.0-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
    ```
 4. **Register Machine Key & Mandatory HMAC Signing Key (if not using mTLS):**
    ```powershell

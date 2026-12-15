@@ -2,6 +2,14 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.0] - 2026-12-15
+
+### Added
+- **Domain Controller & Active Directory Setup Engine (`src/DomainGate.Setup.Core`):** SOLID modular provisioning engine (`IEnvironmentDetector`, `ICertificateInspector`, `ILdapsPreflightTester`, `IProcessRunner`, `SetupOrchestrator`, and 9 SRP `ISetupStep` implementations) with full `-DryRun` simulation mode.
+- **Native Windows WPF Setup Wizard (`src/DomainGate.SetupWizard` -> `DomainGate.SetupWizard.exe`):** 6-step Graphite Operate-mode installer wizard with live AD/Tier-0 DC detection and advisory banner, one-click LDAPS (`636`, strict TLS) pre-flight testing, cryptographic `LocalMachine\My` TLS certificate audit (RSA >= 2048 / ECDSA >= P-256, SHA-256+, SAN match, expiry, self-signed warning + lab ECDSA P-256 generator), `DomainGateAuthServer` Windows Service & service-scoped HA master key provisioning, NTFS ACL hardening (`SYSTEM` + `Administrators` + service account), Domain-profile-only firewall rule (`TCP 8443`), SYSVOL Central Store ADMX/ADML deployment, unlinked Fail-Closed GPO creation (`DomainGate MFA Policy`), idempotent AD security group creation (`DomainGate-MFA-Users`, `DomainGate-BreakGlass`), MSI share staging, and live HTTPS `/api/v1/health` verification.
+- **Windows Server Core / Headless PowerShell Wizard (`deploy/scripts/Install-DomainGateDC.ps1`):** Full interactive, `-NonInteractive`, `-DryRun`, and `-Uninstall` CLI parity for Server Core Domain Controllers and automated infrastructure pipelines.
+- **Setup Regression Tests & Live Wizard Screenshot (`tests/DomainGate.Setup.Tests`, `docs/screenshots/dc-setup-wizard.png`):** 6 automated xUnit tests verifying TLS certificate audit rules, hardened Kestrel/LDAPS config generation, NTFS ACL protection, SYSVOL ADMX & MSI staging, Dry-Run zero side effects, Domain-only firewall & safe `sc.exe` argument handling, and injection payload rejection; plus a 2x DPI live WPF screenshot embedded in `README.md`.
+
 ## [1.2.2] - 2026-12-14
 
 ### Fixed

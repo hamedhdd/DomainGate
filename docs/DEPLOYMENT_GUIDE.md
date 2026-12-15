@@ -1,4 +1,4 @@
-# DomainGate v1.2.2 — Step-by-Step Deployment & Usage Guide
+# DomainGate v1.3.0 — Step-by-Step Deployment & Usage Guide
 
 This guide walks you from a **5-minute local lab test** all the way to a **production Active Directory domain-wide rollout**, including TLS/LDAPS hardening, Break-Glass safety, GPO/MSI deployment, and emergency rollback.
 
@@ -6,7 +6,7 @@ This guide walks you from a **5-minute local lab test** all the way to a **produ
 
 ## Before You Start: Safety Rules
 
-1. **Never install `DomainGateEndpoint-1.2.2-x64.msi` directly on your primary workstation first.** Always validate on a domain-joined test VM with **WinRM enabled** (`Enable-PSRemoting -Force`) so you can roll back remotely if anything is misconfigured.
+1. **Never install `DomainGateEndpoint-1.3.0-x64.msi` directly on your primary workstation first.** Always validate on a domain-joined test VM with **WinRM enabled** (`Enable-PSRemoting -Force`) so you can roll back remotely if anything is misconfigured.
 2. **Always create at least one Break-Glass account** (marked `Break-Glass` in DomainGate) before enabling MFA policies on Domain Admins.
 3. **Production endpoints must use HTTPS (TLS 1.2/1.3).** The production `DomainGateCP.dll` refuses plain HTTP unconditionally.
 4. **Know the Phase 1 security boundary:** Phase 1 enforces 2FA on interactive UI logons (Console, Lock Screen, UAC elevation, non-NLA RDP). Non-interactive protocols (SMB, WinRM, LDAP) and CredSSP/NLA RDP require firewall/RD Gateway controls until Phase 2 PKINIT (`SMARTCARD_REQUIRED`) is enabled.
@@ -15,13 +15,14 @@ This guide walks you from a **5-minute local lab test** all the way to a **produ
 
 ## Part 1 — Download or Build the Release
 
-### Option A: Use Prebuilt Artifacts from GitHub Release (`v1.2.2`)
-Download from [GitHub Releases (`v1.2.2`)](https://github.com/hamedhdd/DomainGate/releases/tag/v1.2.2):
-- `DomainGateServer-1.2.2-win-x64.zip` — Central Auth Server + Admin Console + Companion Push PWA
-- `DomainGateEndpoint-1.2.2-x64.msi` — Windows x64 Credential Provider v2 installer (GPO-ready)
-- `SHA256SUMS-1.2.2.txt` — Verify integrity before deploying:
+### Option A: Use Prebuilt Artifacts from GitHub Release (`v1.3.0`)
+Download from [GitHub Releases (`v1.3.0`)](https://github.com/hamedhdd/DomainGate/releases/tag/v1.3.0):
+- `DomainGateSetupWizard-1.3.0-win-x64.zip` — All-in-one Domain Controller / AD Setup Wizard (`DomainGate.SetupWizard.exe` WPF GUI + `Install-DomainGateDC.ps1` Server Core CLI + bundled server, GPO ADMX/ADML, and endpoint MSI)
+- `DomainGateServer-1.3.0-win-x64.zip` — Standalone Central Auth Server + Admin Console + Companion Push PWA
+- `DomainGateEndpoint-1.3.0-x64.msi` — Windows x64 Credential Provider v2 installer (GPO-ready)
+- `SHA256SUMS-1.3.0.txt` — Verify integrity before deploying:
   ```powershell
-  Get-FileHash .\DomainGateEndpoint-1.2.2-x64.msi, .\DomainGateServer-1.2.2-win-x64.zip -Algorithm SHA256
+  Get-FileHash .\DomainGateSetupWizard-1.3.0-win-x64.zip, .\DomainGateEndpoint-1.3.0-x64.msi, .\DomainGateServer-1.3.0-win-x64.zip -Algorithm SHA256
   ```
 
 ### Option B: Build from Source
@@ -31,7 +32,7 @@ Prerequisites: **.NET 9 SDK**, **Visual Studio 2022 (MSVC C++20 x64 + Windows 10
 git clone https://github.com/hamedhdd/DomainGate.git
 cd DomainGate
 
-# 1. Build and run all 18 .NET unit & API security tests
+# 1. Build and run all 24 .NET unit, setup & API security tests
 dotnet test DomainGate.sln --nologo
 
 # 2. Build hardened native Production DLL, Test DLL, and safe COM Harness
@@ -98,12 +99,40 @@ Invoke-RestMethod http://127.0.0.1:8443/api/v1/health
 
 ## Part 3 — Production Active Directory Deployment
 
-### Step 1: Provision the Central Auth Server (Windows Server)
+### Option A (Recommended): Automated Domain Controller / AD Setup Wizard
+
+Download and extract `DomainGateSetupWizard-1.3.0-win-x64.zip` from the latest GitHub Release onto your target Windows Server (dedicated domain-joined member server recommended for Tier-0 isolation in large forests; direct Domain Controller installation is supported for lab/small-domain deployments and displays a Tier-0 advisory).
+
+1. **Windows Server with Desktop Experience (GUI Wizard):**
+   - Launch `DomainGate.SetupWizard.exe` (starts unprivileged for safe inspection and Dry-Run; click **Restart as Administrator** before live execution).
+   - Step through **1. Environment & Pre-flight** -> **2. Active Directory & LDAPS** (run live `Test LDAPS 636`) -> **3. TLS Certificate & Database** (select a valid AD CS Enterprise PKI certificate from `LocalMachine\My` or generate a lab-only ECDSA P-256 cert) -> **4. Service, GPO & Staging** -> **5. Review & Install** (run **Dry-Run** first, then uncheck Dry-Run and click **Install DomainGate**).
+   - The wizard automatically copies binaries, locks `data\` NTFS ACLs to `SYSTEM` + `Administrators` + service account, installs & starts `DomainGateAuthServer`, creates a Domain-profile-only firewall rule on TCP `8443`, deploys `DomainGate.admx`/`adml` to SYSVOL Central Store, creates an **unlinked** Fail-Closed `DomainGate MFA Policy` GPO, creates AD security groups (`DomainGate-MFA-Users`, `DomainGate-BreakGlass`), stages the endpoint MSI, and verifies `https://<fqdn>:8443/api/v1/health`.
+2. **Windows Server Core / Automated CI (PowerShell CLI Wizard):**
+   ```powershell
+   # Preview every action with zero system modifications
+   powershell -ExecutionPolicy Bypass -File deploy\scripts\Install-DomainGateDC.ps1 -NonInteractive -DryRun
+
+   # Interactive Server Core wizard (elevated Administrator)
+   powershell -ExecutionPolicy Bypass -File deploy\scripts\Install-DomainGateDC.ps1
+
+   # Unattended deployment with enterprise cert & MSI share staging
+   powershell -ExecutionPolicy Bypass -File deploy\scripts\Install-DomainGateDC.ps1 `
+     -NonInteractive -ListenFqdn "mfa.corp.local" -Port 8443 `
+     -DomainControllerFqdn "dc01.corp.local" -MsiStagingDir "\\files01.corp.local\Deploy\DomainGate"
+
+   # Clean rollback (removes service + firewall rule, preserves data\ directory)
+   powershell -ExecutionPolicy Bypass -File deploy\scripts\Install-DomainGateDC.ps1 -Uninstall
+   ```
+3. Retrieve the bootstrap password from `C:\Services\DomainGateServer\data\initial-admin-password.txt`, sign in at `https://<fqdn>:8443/`, enroll your Admin TOTP MFA, delete `initial-admin-password.txt`, and skip directly to **Step 2: Configure Break-Glass Accounts & Domain Policies** below.
+
+---
+
+### Option B: Manual Server Provisioning (Step 1)
 
 1. **Publish & extract the server** to `C:\Services\DomainGateServer`:
    ```powershell
    dotnet publish src\DomainGate.Server\DomainGate.Server.csproj -c Release -o C:\Services\DomainGateServer
-   # Or extract DomainGateServer-1.2.2-win-x64.zip to C:\Services\DomainGateServer
+   # Or extract DomainGateServer-1.3.0-win-x64.zip to C:\Services\DomainGateServer
    ```
 
 2. **Issue an Enterprise PKI TLS Certificate (AD CS):**
@@ -183,7 +212,7 @@ Invoke-RestMethod http://127.0.0.1:8443/api/v1/health
 2. Register `LAB-VM01` in the Admin Console (**Endpoints -> Register endpoint**) and copy the **API Key** and **HMAC Key (Base64)** (or enter the VM's AD CS Computer certificate SHA-1 thumbprint for mTLS!).
 3. Install the MSI on `LAB-VM01`:
    ```powershell
-   msiexec /i DomainGateEndpoint-1.2.2-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
+   msiexec /i DomainGateEndpoint-1.3.0-x64.msi /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
    ```
 4. Apply the machine credentials securely (DPAPI `LocalMachine` + `SYSTEM`/`Administrators`-only registry ACL):
    ```powershell
@@ -229,10 +258,10 @@ Invoke-RestMethod http://127.0.0.1:8443/api/v1/health
    - **Failure Mode and Safe Mode Recovery:**
      - Keep **Pilot only: allow login if Auth Server is unreachable** **UNCHECKED** (`Fail-Closed`) in production!
 
-3. **Deploy `DomainGateEndpoint-1.2.2-x64.msi` Across the Domain:**
-   - Via **GPO Software Installation** (*Computer Configuration -> Policies -> Software Settings -> Software installation -> New -> Package* pointing to a DFS/UNC share holding `DomainGateEndpoint-1.2.2-x64.msi`), OR via **Intune / SCCM / PDQ**:
+3. **Deploy `DomainGateEndpoint-1.3.0-x64.msi` Across the Domain:**
+   - Via **GPO Software Installation** (*Computer Configuration -> Policies -> Software Settings -> Software installation -> New -> Package* pointing to a DFS/UNC share holding `DomainGateEndpoint-1.3.0-x64.msi`), OR via **Intune / SCCM / PDQ**:
      ```powershell
-     msiexec /i "\\fileserver\deploy$\DomainGateEndpoint-1.2.2-x64.msi" /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
+     msiexec /i "\\fileserver\deploy$\DomainGateEndpoint-1.3.0-x64.msi" /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"
      ```
    - For fleets, **AD CS Machine mTLS certificates** eliminate per-machine API/HMAC key distribution; otherwise automate `Register-DomainGateMachine` during workstation onboarding.
 

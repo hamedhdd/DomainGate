@@ -1,0 +1,36 @@
+using System.Security.Cryptography.X509Certificates;
+using DomainGate.Setup.Core.Models;
+
+namespace DomainGate.Setup.Core.Interfaces;
+
+public interface IEnvironmentDetector
+{
+    EnvironmentDiscoveryResult Detect();
+}
+
+public interface ICertificateInspector
+{
+    TlsCertificateCandidate Inspect(X509Certificate2 cert, string? expectedFqdn = null);
+    IReadOnlyList<TlsCertificateCandidate> ListLocalMachineCertificates(string? expectedFqdn = null);
+    TlsCertificateCandidate CreateLabSelfSignedCertificate(string dnsFqdn, StoreLocation storeLocation = StoreLocation.LocalMachine);
+}
+
+public interface ILdapsPreflightTester
+{
+    Task<LdapsPreflightResult> TestConnectionAsync(string dcFqdn, int port, string baseDn, CancellationToken ct = default);
+}
+
+public sealed record ProcessRunResult(int ExitCode, string StandardOutput, string StandardError);
+
+public interface IProcessRunner
+{
+    Task<ProcessRunResult> RunAsync(string fileName, IReadOnlyList<string> arguments, CancellationToken ct = default);
+}
+
+public interface ISetupStep
+{
+    string StepId { get; }
+    string StepName { get; }
+    bool ShouldRun(WizardInstallOptions options);
+    Task<InstallStepResult> ExecuteAsync(WizardInstallOptions options, CancellationToken ct = default);
+}

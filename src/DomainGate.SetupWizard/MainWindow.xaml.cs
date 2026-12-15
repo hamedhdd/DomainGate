@@ -1,0 +1,377 @@
+﻿using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using DomainGate.Setup.Core;
+using DomainGate.Setup.Core.Interfaces;
+using DomainGate.Setup.Core.Models;
+using DomainGate.Setup.Core.Services;
+
+namespace DomainGate.SetupWizard;
+
+public partial class MainWindow : Window
+{
+    private readonly ICertificateInspector _certInspector = new CertificateInspector();
+    private readonly IEnvironmentDetector _envDetector;
+    private readonly ILdapsPreflightTester _ldapsTester = new LdapsPreflightTester();
+    private readonly bool _demoDcMode;
+    private readonly string? _capturePath;
+
+    private EnvironmentDiscoveryResult _discovery = null!;
+    private int _currentStep;
+    private SetupExecutionSummary? _lastSummary;
+
+    public MainWindow(bool demoDcMode = false, int startStep = 0, string? captureScreenshotPath = null)
+    {
+        InitializeComponent();
+        _demoDcMode = demoDcMode;
+        _capturePath = captureScreenshotPath;
+        _envDetector = new WindowsEnvironmentDetector(_certInspector);
+
+        LoadEnvironment();
+        NavigateToStep(Math.Clamp(startStep, 0, 5));
+
+        if (!string.IsNullOrWhiteSpace(_capturePath))
+        {
+            Loaded += (_, _) => Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, CaptureAndClose);
+        }
+    }
+
+    private void CaptureAndClose()
+    {
+        try
+        {
+            UpdateLayout();
+            double dpi = 192.0; // crisp 2x capture
+            int width = (int)Math.Ceiling(ActualWidth * dpi / 96.0);
+            int height = (int)Math.Ceiling(ActualHeight * dpi / 96.0);
+            var rtb = new RenderTargetBitmap(width, height, dpi, dpi, PixelFormats.Pbgra32);
+            rtb.Render(this);
+
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_capturePath!))!);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(rtb));
+            using var fs = File.Create(_capturePath!);
+            encoder.Save(fs);
+        }
+        finally
+        {
+            Close();
+        }
+    }
+
+    private void LoadEnvironment()
+    {
+        if (_demoDcMode)
+        {
+            var demoCert = new TlsCertificateCandidate(
+                "A4C91F80E3B2771D9C04E6B152A8F4D01E7C9A21",
+                "CN=dc01.corp.local",
+                "CN=CORP-Enterprise-CA, DC=corp, DC=local",
+                DateTimeOffset.UtcNow.AddDays(-30),
+                DateTimeOffset.UtcNow.AddDays(335),
+                "RSA", 2048, "sha256RSA",
+                ["dc01.corp.local", "mfa.corp.local"],
+                HasPrivateKey: true, IsSelfSigned: false, IsExpired: false, IsNotYetValid: false, HasWeakKey: false, HasWeakSignature: false,
+                ValidationIssues: []);
+
+            _discovery = new EnvironmentDiscoveryResult(
+                IsElevatedAdmin: true,
+                IsDomainJoined: true,
+                IsDomainController: true,
+                DomainRole: 5,
+                ComputerName: "DC01",
+                DnsHostName: "dc01.corp.local",
+                NetBiosDomain: "CORP",
+                DnsDomainName: "corp.local",
+                DefaultBaseDn: "DC=corp,DC=local",
+                SysvolPolicyDefinitionsPath: @"\\corp.local\SYSVOL\corp.local\Policies\PolicyDefinitions",
+                SysvolReachable: true,
+                HasActiveDirectoryModule: true,
+                HasGroupPolicyModule: true,
+                LocalMachineCertificates: [demoCert]);
+        }
+        else
+        {
+            _discovery = _envDetector.Detect();
+        }
+
+        // Populate Environment & Rail
+        RailHostText.Text = _discovery.DnsHostName;
+        RailElevationText.Text = _discovery.IsElevatedAdmin ? "Elevated Administrator" : "Standard user (Dry-Run only)";
+        RestartAdminBtn.Visibility = _discovery.IsElevatedAdmin ? Visibility.Collapsed : Visibility.Visible;
+        DcAdvisoryBanner.Visibility = _discovery.IsDomainController ? Visibility.Visible : Visibility.Collapsed;
+
+        EnvHostFqdn.Text = _discovery.DnsHostName;
+        EnvRole.Text = _discovery.IsDomainController
+            ? "Active Directory Domain Controller (Tier-0)"
+            : (_discovery.IsDomainJoined ? "Domain-joined Server / Workstation" : "Workgroup host (non-domain)");
+        EnvDomain.Text = _discovery.IsDomainJoined
+            ? $"{_discovery.NetBiosDomain} ({_discovery.DnsDomainName}) — {_discovery.DefaultBaseDn}"
+            : "Not domain-joined";
+        EnvElevation.Text = _discovery.IsElevatedAdmin ? "Elevated (Ready)" : "Not elevated (Dry-Run available)";
+        EnvElevation.Foreground = (Brush)FindResource(_discovery.IsElevatedAdmin ? "OkText" : "WarnText");
+        EnvSysvol.Text = _discovery.SysvolReachable
+            ? $"{_discovery.SysvolPolicyDefinitionsPath} (Reachable)"
+            : (string.IsNullOrWhiteSpace(_discovery.SysvolPolicyDefinitionsPath) ? "Not detected" : $"{_discovery.SysvolPolicyDefinitionsPath} (Not reachable)");
+        EnvRsat.Text = $"ActiveDirectory: {(_discovery.HasActiveDirectoryModule ? "Installed" : "Missing")} | GroupPolicy: {(_discovery.HasGroupPolicyModule ? "Installed" : "Missing")}";
+
+        // Auto-populate defaults (sanitized path when rendering --demo-dc screenshot)
+        string baseDir = AppContext.BaseDirectory;
+        ServerSourceBox.Text = _demoDcMode
+            ? @"C:\Deploy\DomainGate\server"
+            : DiscoverSiblingFolder(baseDir, ["server", @"out\publish\server-1.3.0", @"out\publish\server-1.2.2", @"src\DomainGate.Server\bin\Release\net9.0"]);
+        NetBiosDomainBox.Text = _discovery.NetBiosDomain;
+        DnsDomainBox.Text = string.IsNullOrWhiteSpace(_discovery.DnsDomainName) ? "corp.local" : _discovery.DnsDomainName;
+        BaseDnBox.Text = _discovery.DefaultBaseDn;
+        DcFqdnBox.Text = _discovery.DnsHostName;
+        ListenFqdnBox.Text = _discovery.DnsHostName;
+        AdModeCombo.SelectedIndex = _discovery.IsDomainJoined ? 0 : 1;
+
+        CertCombo.ItemsSource = _discovery.LocalMachineCertificates;
+        if (_discovery.LocalMachineCertificates.Count > 0)
+            CertCombo.SelectedIndex = 0;
+        else
+            CreateLabCertCheck.IsChecked = true;
+
+        SysvolTargetBox.Text = _discovery.SysvolPolicyDefinitionsPath;
+        DeploySysvolCheck.IsChecked = _discovery.SysvolReachable;
+        CreateGpoCheck.IsChecked = _discovery.HasGroupPolicyModule;
+        CreateAdGroupsCheck.IsChecked = _discovery.HasActiveDirectoryModule;
+        DryRunCheck.IsChecked = !_discovery.IsElevatedAdmin;
+    }
+
+    private static string DiscoverSiblingFolder(string startDir, IReadOnlyList<string> candidates)
+    {
+        var dir = new DirectoryInfo(startDir);
+        for (int depth = 0; depth < 6 && dir is not null; depth++, dir = dir.Parent)
+        {
+            foreach (var rel in candidates)
+            {
+                string full = Path.Combine(dir.FullName, rel);
+                if (Directory.Exists(full)) return full;
+            }
+        }
+        return Path.Combine(startDir, "server");
+    }
+
+    private static string DiscoverMsiSource(string startDir)
+    {
+        var dir = new DirectoryInfo(startDir);
+        for (int depth = 0; depth < 6 && dir is not null; depth++, dir = dir.Parent)
+        {
+            string dist = Path.Combine(dir.FullName, "dist");
+            if (Directory.Exists(dist))
+            {
+                var msi = Directory.GetFiles(dist, "DomainGateEndpoint-*.msi").OrderByDescending(f => f).FirstOrDefault();
+                if (msi is not null) return msi;
+            }
+        }
+        return string.Empty;
+    }
+
+    private void NavigateToStep(int step)
+    {
+        _currentStep = Math.Clamp(step, 0, 5);
+        StackPanel[] pages = [Page0, Page1, Page2, Page3, Page4, Page5];
+        Border[] navs = [StepNav0, StepNav1, StepNav2, StepNav3, StepNav4, StepNav5];
+        TextBlock[] navTexts = [StepNavText0, StepNavText1, StepNavText2, StepNavText3, StepNavText4, StepNavText5];
+
+        for (int i = 0; i < pages.Length; i++)
+        {
+            pages[i].Visibility = (i == _currentStep) ? Visibility.Visible : Visibility.Collapsed;
+            if (i == _currentStep)
+            {
+                navs[i].Background = (Brush)FindResource("BgSurface");
+                navs[i].BorderBrush = (Brush)FindResource("BorderHairline");
+                navTexts[i].FontWeight = FontWeights.SemiBold;
+                navTexts[i].Foreground = (Brush)FindResource("AccentBrush");
+            }
+            else if (i < _currentStep)
+            {
+                navs[i].Background = Brushes.Transparent;
+                navs[i].BorderBrush = Brushes.Transparent;
+                navTexts[i].FontWeight = FontWeights.Normal;
+                navTexts[i].Foreground = (Brush)FindResource("TextPrimary");
+            }
+            else
+            {
+                navs[i].Background = Brushes.Transparent;
+                navs[i].BorderBrush = Brushes.Transparent;
+                navTexts[i].FontWeight = FontWeights.Normal;
+                navTexts[i].Foreground = (Brush)FindResource("TextMuted");
+            }
+        }
+
+        BackBtn.IsEnabled = _currentStep > 0 && _currentStep < 5;
+        NextBtn.Content = _currentStep == 5 ? "Close" : "Next";
+        NextBtn.Visibility = _currentStep == 4 ? Visibility.Collapsed : Visibility.Visible;
+
+        if (_currentStep == 4)
+        {
+            PopulateReviewSummary();
+        }
+    }
+
+    private WizardInstallOptions BuildOptions()
+    {
+        var selectedCert = CertCombo.SelectedItem as TlsCertificateCandidate;
+        string admxDir = DiscoverSiblingFolder(AppContext.BaseDirectory, [@"deploy\gpo", "gpo"]);
+
+        return new WizardInstallOptions
+        {
+            InstallDirectory = InstallDirBox.Text.Trim(),
+            ServerSourceDirectory = ServerSourceBox.Text.Trim(),
+            AdmxSourceDirectory = admxDir,
+            MsiSourcePath = DiscoverMsiSource(AppContext.BaseDirectory),
+            ListenFqdn = ListenFqdnBox.Text.Trim(),
+            Port = int.TryParse(HttpsPortBox.Text.Trim(), out int port) ? port : 8443,
+            TlsCertThumbprint = selectedCert?.Thumbprint ?? string.Empty,
+            CreateLabSelfSignedCert = CreateLabCertCheck.IsChecked == true,
+            DatabaseProvider = (DbProviderCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Sqlite",
+            DatabaseConnectionString = DbConnStrBox.Text.Trim(),
+            HaMasterKeyBase64 = HaKeyBox.Text.Trim(),
+            AdMode = (AdModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Ldaps",
+            DomainControllerFqdn = DcFqdnBox.Text.Trim(),
+            LdapsPort = int.TryParse(LdapsPortBox.Text.Trim(), out int lp) ? lp : 636,
+            BaseDn = BaseDnBox.Text.Trim(),
+            NetBiosDomain = NetBiosDomainBox.Text.Trim(),
+            DnsDomainName = DnsDomainBox.Text.Trim(),
+            BootstrapAdminUser = BootstrapAdminBox.Text.Trim(),
+            InstallWindowsService = InstallServiceCheck.IsChecked == true,
+            ServiceAccount = ServiceAccountBox.Text.Trim(),
+            ConfigureFirewall = ConfigureFirewallCheck.IsChecked == true,
+            DeploySysvolAdmx = DeploySysvolCheck.IsChecked == true,
+            SysvolPolicyDefinitionsPath = SysvolTargetBox.Text.Trim(),
+            CreateDomainGpo = CreateGpoCheck.IsChecked == true,
+            GpoName = GpoNameBox.Text.Trim(),
+            CreateAdSecurityGroups = CreateAdGroupsCheck.IsChecked == true,
+            StageEndpointMsi = StageMsiCheck.IsChecked == true,
+            MsiStagingDirectory = MsiStagingDirBox.Text.Trim(),
+            DryRun = DryRunCheck.IsChecked == true
+        };
+    }
+
+    private void PopulateReviewSummary()
+    {
+        var opt = BuildOptions();
+        var sb = new StringBuilder();
+        sb.AppendLine($"Auth Server URL   : https://{opt.ListenFqdn}:{opt.Port}");
+        sb.AppendLine($"Install Directory : {opt.InstallDirectory}");
+        sb.AppendLine($"AD Integration    : {opt.AdMode} ({opt.DomainControllerFqdn}:{opt.LdapsPort}, {opt.NetBiosDomain} / {opt.BaseDn})");
+        sb.AppendLine($"TLS Certificate   : {(string.IsNullOrWhiteSpace(opt.TlsCertThumbprint) ? (opt.CreateLabSelfSignedCert ? "Generate Lab ECDSA P-256" : "MISSING") : opt.TlsCertThumbprint)}");
+        sb.AppendLine($"Database          : {opt.DatabaseProvider}");
+        sb.AppendLine($"Windows Service   : {(opt.InstallWindowsService ? $"{opt.ServiceName} ({opt.ServiceAccount})" : "Skipped")}");
+        sb.AppendLine($"Firewall (Domain) : {(opt.ConfigureFirewall ? $"Allow TCP {opt.Port} (Domain profile only)" : "Skipped")}");
+        sb.AppendLine($"SYSVOL ADMX/ADML  : {(opt.DeploySysvolAdmx ? opt.SysvolPolicyDefinitionsPath : "Skipped")}");
+        sb.AppendLine($"Unlinked GPO      : {(opt.CreateDomainGpo ? opt.GpoName : "Skipped")}");
+        sb.AppendLine($"AD Security Groups: {(opt.CreateAdSecurityGroups ? $"{opt.MfaUsersGroupName}, {opt.BreakGlassGroupName}" : "Skipped")}");
+        ReviewSummaryText.Text = sb.ToString().TrimEnd();
+    }
+
+    private void BackBtn_Click(object sender, RoutedEventArgs e) => NavigateToStep(_currentStep - 1);
+
+    private void NextBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentStep == 5)
+        {
+            Close();
+            return;
+        }
+        NavigateToStep(_currentStep + 1);
+    }
+
+    private void RescanBtn_Click(object sender, RoutedEventArgs e) => LoadEnvironment();
+
+    private void RestartAdminBtn_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string? exe = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(exe))
+            {
+                Process.Start(new ProcessStartInfo { FileName = exe, UseShellExecute = true, Verb = "runas" });
+                Close();
+            }
+        }
+        catch { }
+    }
+
+    private async void TestLdapsBtn_Click(object sender, RoutedEventArgs e)
+    {
+        TestLdapsBtn.IsEnabled = false;
+        LdapsStatusText.Text = "Testing LDAPS TLS connection...";
+        LdapsStatusText.Foreground = (Brush)FindResource("TextSecondary");
+
+        int port = int.TryParse(LdapsPortBox.Text.Trim(), out int p) ? p : 636;
+        var res = await _ldapsTester.TestConnectionAsync(DcFqdnBox.Text.Trim(), port, BaseDnBox.Text.Trim());
+
+        LdapsStatusText.Text = res.Message;
+        LdapsStatusText.Foreground = (Brush)FindResource(res.Succeeded ? "OkText" : "ErrText");
+        TestLdapsBtn.IsEnabled = true;
+    }
+
+    private void DbProviderCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (DbConnStrBox is null) return;
+        string provider = (DbProviderCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Sqlite";
+        DbConnStrBox.IsEnabled = !provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void GenHaKeyBtn_Click(object sender, RoutedEventArgs e)
+    {
+        HaKeyBox.Text = SetupOrchestrator.GenerateHaMasterKeyBase64();
+    }
+
+    private async void RunInstallBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var opt = BuildOptions();
+        if (!opt.DryRun && !_discovery.IsElevatedAdmin)
+        {
+            MessageBox.Show(this, "Live installation requires Administrator privileges. Enable Dry-Run mode to preview or click Restart as Administrator.", "Elevation required", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        RunInstallBtn.IsEnabled = false;
+        BackBtn.IsEnabled = false;
+        ExecutionLogBox.Clear();
+        InstallProgress.Value = 0;
+
+        var orchestrator = SetupOrchestrator.CreateDefault(_certInspector);
+        var progress = new Progress<SetupProgressEvent>(ev =>
+        {
+            InstallProgress.Maximum = ev.TotalSteps;
+            InstallProgress.Value = ev.StepIndex;
+            ExecutionLogBox.AppendText($"[{DateTime.Now:HH:mm:ss}] [{ev.Status.ToUpperInvariant()}] ({ev.StepIndex}/{ev.TotalSteps}) {ev.StepName}: {ev.Message}{Environment.NewLine}");
+            ExecutionLogBox.ScrollToEnd();
+        });
+
+        _lastSummary = await orchestrator.ExecuteAsync(opt, progress);
+
+        RunInstallBtn.IsEnabled = true;
+        BackBtn.IsEnabled = true;
+
+        if (_lastSummary.AllSucceeded)
+        {
+            CompleteTitle.Text = _lastSummary.WasDryRun ? "Dry-Run preview complete" : "Installation complete";
+            CompleteSubtitle.Text = _lastSummary.WasDryRun
+                ? "No changes were written to this host. Uncheck Dry-Run mode on Step 5 to execute live deployment."
+                : "DomainGate Auth Server and Active Directory artifacts were provisioned successfully.";
+            CompleteConsoleUrl.Text = _lastSummary.AdminConsoleUrl;
+            CompletePasswordPath.Text = _lastSummary.InitialPasswordFilePath;
+            NavigateToStep(5);
+        }
+    }
+
+    private void OpenConsoleBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastSummary is null) return;
+        if (Uri.TryCreate(_lastSummary.AdminConsoleUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
+        {
+            Process.Start(new ProcessStartInfo { FileName = uri.AbsoluteUri, UseShellExecute = true });
+        }
+    }
+}

@@ -4,13 +4,13 @@
 
 ```text
 DomainGate/
-├── DomainGate.sln                                  # .NET 9 solution (Core, Infrastructure, Server, Tests)
-├── README.md                                       # Setup, visual walkthrough previews, GPO deployment & security guide
+├── DomainGate.sln                                  # .NET 9 solution (Core, Infrastructure, Server, Setup.Core, SetupWizard, Tests)
+├── README.md                                       # Setup, visual walkthrough previews, wizard quick-start, GPO deployment & security guide
 ├── CHANGELOG.md                                    # Semantic version release history
 ├── PROJECT_MAP.md                                  # Living architecture & codebase reference (this file)
 ├── docs/
-│   ├── DEPLOYMENT_GUIDE.md                         # Complete step-by-step lab and production AD GPO/MSI rollout guide
-│   └── screenshots/                                # Visual preview screenshots embedded in README.md (windows11-logon, companion-push-pwa, admin-console-overview)
+│   ├── DEPLOYMENT_GUIDE.md                         # Complete step-by-step lab, setup wizard & production AD GPO/MSI rollout guide
+│   └── screenshots/                                # Visual previews & live wizard capture (windows11-logon, companion-push-pwa, admin-console-overview, dc-setup-wizard)
 ├── src/
 │   ├── DomainGate.Core/
 │   │   ├── Models/Enums.cs                         # LogonScenario, MfaFactorType, PolicyDecision, AuthCompletionMode, PushChallengeStatus
@@ -62,16 +62,29 @@ DomainGate/
 │   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + ICredentialProviderSetUserArray tile builder
 │   │   ├── DllMain.cpp / DomainGateCP.def          # COM class factory & DllRegisterServer / DllUnregisterServer
 │   │   └── build-native.ps1                        # Hardened MSVC x64 build script (/W4 /WX /GS /guard:cf /sdl)
+│   ├── DomainGate.Setup.Core/
+│   │   ├── Models/WizardModels.cs                  # Discovery, TLS cert audit, LDAPS pre-flight, options & step execution DTOs
+│   │   ├── Interfaces/ISetupServices.cs            # SOLID abstractions (IEnvironmentDetector, ICertificateInspector, ILdapsPreflightTester, IProcessRunner, ISetupStep)
+│   │   ├── Services/CertificateInspector.cs        # LocalMachine\My cryptographic TLS cert auditor & lab ECDSA P-256 generator
+│   │   ├── Services/EnvironmentAndPreflightServices.cs # AD/DC Tier-0 detector, strict LDAPS 636 pre-flight tester, safe ArgumentList process runner
+│   │   ├── Steps/SetupSteps.cs                     # 9 SRP installation steps (copy/ACL, Kestrel/LDAPS JSON, sc.exe service, Domain firewall, SYSVOL ADMX, unlinked GPO, AD groups, MSI staging, HTTPS health)
+│   │   └── SetupOrchestrator.cs                    # Ordered step execution with Dry-Run simulation & HA 32-byte master key generator
+│   ├── DomainGate.SetupWizard/
+│   │   ├── App.xaml / App.xaml.cs                  # WPF entry point supporting --demo-dc, --step, --capture-screenshot
+│   │   └── MainWindow.xaml / MainWindow.xaml.cs    # 6-step Graphite Operate-mode Domain Controller & AD installation wizard GUI
 │   └── DomainGate.Management/
 │       ├── DomainGate.psm1 / DomainGate.psd1       # PowerShell endpoint registration (DPAPI + ACL) & diagnostics module
 ├── tests/
 │   ├── DomainGate.Core.Tests/SecurityCryptoTests.cs # RFC 6238, Argon2id, AES-GCM, ECDSA, HMAC, LDAP escape, log sanitizer tests
 │   ├── DomainGate.Server.Tests/EndToEndAuthApiTests.cs # Full WebApplicationFactory API, CSRF, anti-replay & Push tests
+│   ├── DomainGate.Setup.Tests/SetupEngineTests.cs  # Setup engine TLS audit, config, NTFS ACL, SYSVOL, Dry-Run, firewall & sc.exe tests
 │   └── DomainGate.CpTestHarness/main.cpp           # User-mode C++ COM test harness for DomainGateCP.dll
 └── deploy/
     ├── gpo/DomainGate.admx & en-US/DomainGate.adml # Active Directory Group Policy Administrative Templates
     ├── msi/DomainGateEndpoint.wxs & build-msi.ps1  # WiX v5 silent GPO/Intune x64 MSI installer
-    └── scripts/Uninstall-DomainGateLab.ps1         # Safe Mode / WinRM emergency rollback script
+    └── scripts/
+        ├── Install-DomainGateDC.ps1                # Windows Server Core / headless PowerShell DC setup wizard (-NonInteractive, -DryRun, -Uninstall)
+        └── Uninstall-DomainGateLab.ps1             # Safe Mode / WinRM emergency rollback script
 ```
 
 ---

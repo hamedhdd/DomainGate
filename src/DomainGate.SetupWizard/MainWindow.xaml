@@ -1,0 +1,401 @@
+﻿<Window x:Class="DomainGate.SetupWizard.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DomainGate — Domain Controller &amp; AD Setup Wizard"
+        Width="980" Height="720"
+        MinWidth="900" MinHeight="640"
+        WindowStartupLocation="CenterScreen"
+        Foreground="{StaticResource TextPrimary}"
+        Background="{StaticResource BgCanvas}">
+  <Grid>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="244"/>
+      <ColumnDefinition Width="*"/>
+    </Grid.ColumnDefinitions>
+
+    <!-- Left Step Rail -->
+    <Border Grid.Column="0" Background="{StaticResource BgSidebar}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="0,0,1,0" Padding="18,20">
+      <DockPanel LastChildFill="True">
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,24">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Border Width="26" Height="26" CornerRadius="6" Background="#111827" Margin="0,0,10,0">
+              <Path Data="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"
+                    Stroke="#FFFFFF" StrokeThickness="1.8" Stretch="Uniform" Margin="5"/>
+            </Border>
+            <StackPanel>
+              <TextBlock Text="DomainGate" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+              <TextBlock Text="AD setup wizard v1.3.0" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+            </StackPanel>
+          </StackPanel>
+        </StackPanel>
+
+        <!-- Footer status -->
+        <StackPanel DockPanel.Dock="Bottom" Margin="0,16,0,0">
+          <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" CornerRadius="8" Padding="10,8">
+            <StackPanel>
+              <TextBlock Text="Target host" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+              <TextBlock x:Name="RailHostText" Text="-" FontFamily="Cascadia Mono, Consolas" FontSize="12" FontWeight="Medium" Margin="0,2,0,4"/>
+              <TextBlock x:Name="RailElevationText" Text="Checking permissions..." FontSize="11" Foreground="{StaticResource TextSecondary}"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
+        <!-- Step Indicators -->
+        <StackPanel>
+          <TextBlock Text="Installation steps" FontSize="12" FontWeight="Medium" Foreground="{StaticResource TextMuted}" Margin="6,0,0,8"/>
+          <Border x:Name="StepNav0" CornerRadius="8" Padding="10,9" Margin="0,0,0,4" BorderThickness="1" BorderBrush="Transparent">
+            <TextBlock x:Name="StepNavText0" Text="1. Environment and preflight" FontSize="13"/>
+          </Border>
+          <Border x:Name="StepNav1" CornerRadius="8" Padding="10,9" Margin="0,0,0,4" BorderThickness="1" BorderBrush="Transparent">
+            <TextBlock x:Name="StepNavText1" Text="2. Active Directory and LDAPS" FontSize="13"/>
+          </Border>
+          <Border x:Name="StepNav2" CornerRadius="8" Padding="10,9" Margin="0,0,0,4" BorderThickness="1" BorderBrush="Transparent">
+            <TextBlock x:Name="StepNavText2" Text="3. TLS certificate and database" FontSize="13"/>
+          </Border>
+          <Border x:Name="StepNav3" CornerRadius="8" Padding="10,9" Margin="0,0,0,4" BorderThickness="1" BorderBrush="Transparent">
+            <TextBlock x:Name="StepNavText3" Text="4. Service, GPO, and staging" FontSize="13"/>
+          </Border>
+          <Border x:Name="StepNav4" CornerRadius="8" Padding="10,9" Margin="0,0,0,4" BorderThickness="1" BorderBrush="Transparent">
+            <TextBlock x:Name="StepNavText4" Text="5. Review and install" FontSize="13"/>
+          </Border>
+          <Border x:Name="StepNav5" CornerRadius="8" Padding="10,9" Margin="0,0,0,4" BorderThickness="1" BorderBrush="Transparent">
+            <TextBlock x:Name="StepNavText5" Text="6. Complete and next steps" FontSize="13"/>
+          </Border>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <!-- Right Content & Footer Navigation -->
+    <DockPanel Grid.Column="1" LastChildFill="True">
+      <!-- Bottom Action Bar -->
+      <Border DockPanel.Dock="Bottom" Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="0,1,0,0" Padding="24,14">
+        <DockPanel>
+          <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+            <Button x:Name="RestartAdminBtn" Content="Restart as Administrator" Style="{StaticResource BtnSecondary}" Visibility="Collapsed" Click="RestartAdminBtn_Click"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+            <Button x:Name="BackBtn" Content="Back" Style="{StaticResource BtnSecondary}" Margin="0,0,8,0" Click="BackBtn_Click"/>
+            <Button x:Name="NextBtn" Content="Next" Style="{StaticResource BtnPrimary}" Click="NextBtn_Click"/>
+          </StackPanel>
+        </DockPanel>
+      </Border>
+
+      <!-- Wizard Pages Container -->
+      <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="28,24,28,20">
+        <Grid>
+          <!-- PAGE 0: Environment & Preflight -->
+          <StackPanel x:Name="Page0" Visibility="Visible">
+            <TextBlock Text="Environment and preflight" Style="{StaticResource PageTitle}"/>
+            <TextBlock Text="Auto-detected Windows Server, Active Directory, SYSVOL Central Store, and RSAT readiness on this host" Style="{StaticResource PageSubtitle}"/>
+
+            <Border x:Name="DcAdvisoryBanner" Background="{StaticResource WarnBg}" BorderBrush="{StaticResource WarnBorder}" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,14" Visibility="Collapsed">
+              <StackPanel>
+                <TextBlock Text="Tier-0 Domain Controller advisory" FontWeight="SemiBold" Foreground="{StaticResource WarnText}"/>
+                <TextBlock Text="This host is an Active Directory Domain Controller. Deploying DomainGate here is supported for small domains and labs; for larger enterprise forests, consider hosting DomainGateAuthServer on a dedicated member server while using this wizard to push SYSVOL ADMX, GPO, and AD groups." TextWrapping="Wrap" Foreground="{StaticResource WarnText}" FontSize="12" Margin="0,4,0,0"/>
+              </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CardPanel}">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,12,12">
+                  <TextBlock Text="Host FQDN" Style="{StaticResource FieldLabel}"/>
+                  <TextBlock x:Name="EnvHostFqdn" FontFamily="Cascadia Mono, Consolas" FontWeight="Medium"/>
+                </StackPanel>
+                <StackPanel Grid.Row="0" Grid.Column="1" Margin="0,0,0,12">
+                  <TextBlock Text="Server role" Style="{StaticResource FieldLabel}"/>
+                  <TextBlock x:Name="EnvRole" FontWeight="Medium"/>
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,12,12">
+                  <TextBlock Text="Detected AD domain" Style="{StaticResource FieldLabel}"/>
+                  <TextBlock x:Name="EnvDomain" FontFamily="Cascadia Mono, Consolas"/>
+                </StackPanel>
+                <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,0,0,12">
+                  <TextBlock Text="Administrator elevation" Style="{StaticResource FieldLabel}"/>
+                  <TextBlock x:Name="EnvElevation" FontWeight="Medium"/>
+                </StackPanel>
+
+                <StackPanel Grid.Row="2" Grid.Column="0" Margin="0,0,12,0">
+                  <TextBlock Text="SYSVOL Central Store" Style="{StaticResource FieldLabel}"/>
+                  <TextBlock x:Name="EnvSysvol" FontFamily="Cascadia Mono, Consolas" TextWrapping="Wrap"/>
+                </StackPanel>
+                <StackPanel Grid.Row="2" Grid.Column="1">
+                  <TextBlock Text="RSAT AD / GroupPolicy modules" Style="{StaticResource FieldLabel}"/>
+                  <TextBlock x:Name="EnvRsat"/>
+                </StackPanel>
+              </Grid>
+            </Border>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <TextBlock Text="Deployment paths" FontWeight="Medium" Margin="0,0,0,10"/>
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0">
+                    <TextBlock Text="Target server install directory" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="InstallDirBox" Text="C:\Services\DomainGateServer" FontFamily="Cascadia Mono, Consolas"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="Published server package source" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="ServerSourceBox" FontFamily="Cascadia Mono, Consolas"/>
+                  </StackPanel>
+                </Grid>
+                <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                  <Button Content="Re-scan environment" Style="{StaticResource BtnSecondary}" Click="RescanBtn_Click"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- PAGE 1: Active Directory & LDAPS -->
+          <StackPanel x:Name="Page1" Visibility="Collapsed">
+            <TextBlock Text="Active Directory and LDAPS" Style="{StaticResource PageTitle}"/>
+            <TextBlock Text="Configure domain boundaries, LDAPS (port 636) verification, and DomainGate security groups" Style="{StaticResource PageSubtitle}"/>
+
+            <Border Style="{StaticResource CardPanel}">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="12"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,12">
+                  <TextBlock Text="Directory mode" Style="{StaticResource FieldLabel}"/>
+                  <ComboBox x:Name="AdModeCombo" SelectedIndex="0">
+                    <ComboBoxItem Content="Ldaps"/>
+                    <ComboBoxItem Content="Local"/>
+                  </ComboBox>
+                </StackPanel>
+                <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,12">
+                  <TextBlock Text="Domain Controller FQDN" Style="{StaticResource FieldLabel}"/>
+                  <TextBox x:Name="DcFqdnBox" FontFamily="Cascadia Mono, Consolas"/>
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,0,12">
+                  <TextBlock Text="NetBIOS domain (e.g. CORP)" Style="{StaticResource FieldLabel}"/>
+                  <TextBox x:Name="NetBiosDomainBox" FontFamily="Cascadia Mono, Consolas"/>
+                </StackPanel>
+                <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,12">
+                  <TextBlock Text="DNS domain name (e.g. corp.local)" Style="{StaticResource FieldLabel}"/>
+                  <TextBox x:Name="DnsDomainBox" FontFamily="Cascadia Mono, Consolas"/>
+                </StackPanel>
+
+                <StackPanel Grid.Row="2" Grid.Column="0">
+                  <TextBlock Text="LDAP Base DN" Style="{StaticResource FieldLabel}"/>
+                  <TextBox x:Name="BaseDnBox" FontFamily="Cascadia Mono, Consolas"/>
+                </StackPanel>
+                <StackPanel Grid.Row="2" Grid.Column="2">
+                  <TextBlock Text="LDAPS port" Style="{StaticResource FieldLabel}"/>
+                  <TextBox x:Name="LdapsPortBox" Text="636" FontFamily="Cascadia Mono, Consolas"/>
+                </StackPanel>
+              </Grid>
+            </Border>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                  <Button x:Name="TestLdapsBtn" Content="Test LDAPS connection" Style="{StaticResource BtnSecondary}" Click="TestLdapsBtn_Click"/>
+                  <TextBlock x:Name="LdapsStatusText" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <CheckBox x:Name="CreateAdGroupsCheck" Content="Create AD security groups (DomainGate-MFA-Users and DomainGate-BreakGlass)" IsChecked="True" Margin="0,14,0,4"/>
+                <TextBlock Text="Creates global security groups idempotently so Domain Policies and Break-Glass exemptions can be managed in ADUC." FontSize="12" Foreground="{StaticResource TextMuted}" Margin="22,0,0,0"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- PAGE 2: TLS Certificate & Database -->
+          <StackPanel x:Name="Page2" Visibility="Collapsed">
+            <TextBlock Text="TLS certificate and database" Style="{StaticResource PageTitle}"/>
+            <TextBlock Text="Production DomainGateCP.dll enforces strict TLS 1.2/1.3. Select an audited certificate from LocalMachine\My and choose your storage backend." Style="{StaticResource PageSubtitle}"/>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <Grid Margin="0,0,0,12">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="2*"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0">
+                    <TextBlock Text="Auth Server HTTPS FQDN (must match certificate SAN)" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="ListenFqdnBox" FontFamily="Cascadia Mono, Consolas"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="HTTPS port" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="HttpsPortBox" Text="8443" FontFamily="Cascadia Mono, Consolas"/>
+                  </StackPanel>
+                </Grid>
+
+                <TextBlock Text="Discovered LocalMachine\My TLS certificates (RSA >= 2048 or ECDSA P-256+, SHA-256+)" Style="{StaticResource FieldLabel}"/>
+                <ComboBox x:Name="CertCombo" DisplayMemberPath="DisplaySummary" Margin="0,0,0,10"/>
+
+                <CheckBox x:Name="CreateLabCertCheck" Content="Generate a lab-only self-signed ECDSA P-256 certificate (dev/test environments only)"/>
+                <TextBlock Text="Production forests should enroll a Web Server certificate from Active Directory Certificate Services (AD CS)." FontSize="12" Foreground="{StaticResource TextMuted}" Margin="22,0,0,0"/>
+              </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="2*"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0">
+                    <TextBlock Text="Database provider" Style="{StaticResource FieldLabel}"/>
+                    <ComboBox x:Name="DbProviderCombo" SelectedIndex="0" SelectionChanged="DbProviderCombo_SelectionChanged">
+                      <ComboBoxItem Content="Sqlite"/>
+                      <ComboBoxItem Content="SqlServer"/>
+                      <ComboBoxItem Content="Postgres"/>
+                    </ComboBox>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="Connection string (blank uses local data\domaingate.db for SQLite)" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="DbConnStrBox" FontFamily="Cascadia Mono, Consolas"/>
+                  </StackPanel>
+                </Grid>
+
+                <Grid Margin="0,12,0,0">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0">
+                    <TextBlock Text="HA cluster master key Base64 (optional for multi-node HA; leave blank for single-node DPAPI)" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="HaKeyBox" FontFamily="Cascadia Mono, Consolas"/>
+                  </StackPanel>
+                  <Button Grid.Column="2" Content="Generate 32-byte key" Style="{StaticResource BtnSecondary}" VerticalAlignment="Bottom" Click="GenHaKeyBtn_Click"/>
+                </Grid>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- PAGE 3: Service, GPO & MSI Staging -->
+          <StackPanel x:Name="Page3" Visibility="Collapsed">
+            <TextBlock Text="Service, Group Policy, and MSI staging" Style="{StaticResource PageTitle}"/>
+            <TextBlock Text="Choose which Windows Server and Active Directory artifacts this wizard provisions automatically" Style="{StaticResource PageSubtitle}"/>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <CheckBox x:Name="InstallServiceCheck" Content="Install and start DomainGateAuthServer Windows Service (auto-restart recovery + NTFS ACL hardening)" IsChecked="True"/>
+                <Grid Margin="22,4,0,12">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0">
+                    <TextBlock Text="Service account (or gMSA)" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="ServiceAccountBox" Text="NT AUTHORITY\NetworkService" FontFamily="Cascadia Mono, Consolas"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="Initial Admin Console username" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="BootstrapAdminBox" Text="secadmin" FontFamily="Cascadia Mono, Consolas"/>
+                  </StackPanel>
+                </Grid>
+
+                <CheckBox x:Name="ConfigureFirewallCheck" Content="Add Windows Firewall inbound TCP rule scoped strictly to Domain profile" IsChecked="True"/>
+              </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <CheckBox x:Name="DeploySysvolCheck" Content="Deploy DomainGate.admx and en-US\DomainGate.adml to SYSVOL Central Store" IsChecked="True"/>
+                <StackPanel Margin="22,2,0,10">
+                  <TextBlock Text="SYSVOL PolicyDefinitions target" Style="{StaticResource FieldLabel}"/>
+                  <TextBox x:Name="SysvolTargetBox" FontFamily="Cascadia Mono, Consolas"/>
+                </StackPanel>
+
+                <CheckBox x:Name="CreateGpoCheck" Content="Create unlinked DomainGate MFA Group Policy Object (Fail-Closed defaults; link to Pilot OU manually)" IsChecked="True"/>
+                <StackPanel Margin="22,2,0,10">
+                  <TextBlock Text="GPO name" Style="{StaticResource FieldLabel}"/>
+                  <TextBox x:Name="GpoNameBox" Text="DomainGate MFA Policy"/>
+                </StackPanel>
+
+                <CheckBox x:Name="StageMsiCheck" Content="Stage DomainGateEndpoint x64 MSI installer to a network deployment share" IsChecked="False"/>
+                <StackPanel Margin="22,2,0,0">
+                  <TextBlock Text="MSI staging folder / UNC path" Style="{StaticResource FieldLabel}"/>
+                  <TextBox x:Name="MsiStagingDirBox" FontFamily="Cascadia Mono, Consolas"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- PAGE 4: Review & Install -->
+          <StackPanel x:Name="Page4" Visibility="Collapsed">
+            <TextBlock Text="Review and install" Style="{StaticResource PageTitle}"/>
+            <TextBlock Text="Verify your configuration below. Use Dry-Run mode first to preview every action without modifying the server or Active Directory." Style="{StaticResource PageSubtitle}"/>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <TextBlock x:Name="ReviewSummaryText" FontFamily="Cascadia Mono, Consolas" FontSize="12" TextWrapping="Wrap"/>
+                <CheckBox x:Name="DryRunCheck" Content="Dry-Run preview mode (simulate all steps without modifying files, services, or AD)" Margin="0,12,0,0"/>
+              </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                  <TextBlock Text="Execution log" FontWeight="Medium" VerticalAlignment="Center"/>
+                  <Button x:Name="RunInstallBtn" DockPanel.Dock="Right" Content="Run installation" Style="{StaticResource BtnPrimary}" Click="RunInstallBtn_Click"/>
+                </DockPanel>
+                <ProgressBar x:Name="InstallProgress" Height="6" Minimum="0" Maximum="9" Value="0" Margin="0,0,0,10" Foreground="{StaticResource AccentBrush}" Background="#E5E7EB" BorderThickness="0"/>
+                <TextBox x:Name="ExecutionLogBox" Height="180" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" FontFamily="Cascadia Mono, Consolas" FontSize="12" Padding="10"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- PAGE 5: Complete -->
+          <StackPanel x:Name="Page5" Visibility="Collapsed">
+            <TextBlock x:Name="CompleteTitle" Text="Installation complete" Style="{StaticResource PageTitle}"/>
+            <TextBlock x:Name="CompleteSubtitle" Text="DomainGate Auth Server and Active Directory artifacts are ready for pilot rollout." Style="{StaticResource PageSubtitle}"/>
+
+            <Border Style="{StaticResource CardPanel}">
+              <StackPanel>
+                <TextBlock Text="Admin Console URL" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="CompleteConsoleUrl" FontFamily="Cascadia Mono, Consolas" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,12"/>
+
+                <TextBlock Text="One-time bootstrap admin password location" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="CompletePasswordPath" FontFamily="Cascadia Mono, Consolas" FontSize="12" Margin="0,0,0,12"/>
+
+                <Border Background="{StaticResource OkBg}" BorderBrush="{StaticResource OkBorder}" BorderThickness="1" CornerRadius="8" Padding="12,10">
+                  <StackPanel>
+                    <TextBlock Text="Required post-install checklist" FontWeight="SemiBold" Foreground="{StaticResource OkText}"/>
+                    <TextBlock Text="1. Sign in to the Admin Console, enroll mandatory Admin TOTP MFA, and delete initial-admin-password.txt.&#x0a;2. Create your Break-Glass AD account and enroll pilot users' TOTP / Companion Push devices.&#x0a;3. Link the unlinked GPO to a Pilot Workstation OU first and verify Logon, Unlock, and UAC before expanding domain-wide." TextWrapping="Wrap" Foreground="{StaticResource OkText}" FontSize="12" Margin="0,4,0,0"/>
+                  </StackPanel>
+                </Border>
+
+                <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                  <Button x:Name="OpenConsoleBtn" Content="Open Admin Console" Style="{StaticResource BtnPrimary}" Click="OpenConsoleBtn_Click"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Grid>
+      </ScrollViewer>
+    </DockPanel>
+  </Grid>
+</Window>

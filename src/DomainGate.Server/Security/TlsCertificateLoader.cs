@@ -12,7 +12,7 @@ public static class TlsCertificateLoader
     public sealed record TlsEndpointOptions(
         string Thumbprint,
         int ListenPort,
-        IPAddress ListenAddress,
+        IPAddress? ListenAddress,
         StoreName StoreName,
         StoreLocation StoreLocation,
         bool AllowInvalid);
@@ -29,10 +29,14 @@ public static class TlsCertificateLoader
         if (port is < 0 or > 65535)
             throw new InvalidOperationException($"Invalid DomainGate:Tls:ListenPort '{port}'. Must be 0..65535.");
 
-        IPAddress listenAddr = IPAddress.Any;
+        IPAddress? listenAddr = null; // null => dual-stack ListenAnyIP (IPv4 + IPv6)
         string? rawAddr = section["ListenAddress"];
-        if (!string.IsNullOrWhiteSpace(rawAddr))
+        if (!string.IsNullOrWhiteSpace(rawAddr) &&
+            !rawAddr.Trim().Equals("*", StringComparison.Ordinal) &&
+            !rawAddr.Trim().Equals("any", StringComparison.OrdinalIgnoreCase))
+        {
             listenAddr = IPAddress.Parse(rawAddr.Trim());
+        }
 
         var storeName = Enum.TryParse<StoreName>(section["StoreName"], ignoreCase: true, out var sn)
             ? sn : StoreName.My;

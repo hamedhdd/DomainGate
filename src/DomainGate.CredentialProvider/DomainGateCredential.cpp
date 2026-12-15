@@ -476,7 +476,10 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             if (_cfg.failOpenOnServerError) {
                 mfaSatisfied = true;
             } else {
-                if (ppszOptionalStatusText) AllocCoTaskString(L"DomainGate MFA server unreachable (fail-closed).", ppszOptionalStatusText);
+                std::wstring errMsg = policy.winHttpError != 0
+                    ? (L"DomainGate MFA server unreachable (fail-closed, WinHTTP " + std::to_wstring(policy.winHttpError) + L").")
+                    : L"DomainGate MFA server unreachable (fail-closed).";
+                if (ppszOptionalStatusText) AllocCoTaskString(errMsg, ppszOptionalStatusText);
                 if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
                 return S_OK;
             }

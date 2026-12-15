@@ -2,6 +2,15 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.3.9] - 2026-12-15
+
+### Fixed
+- **WinHTTP Optional-mTLS Client Certificate Handshake (`ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED` 12044) in `DomainGateCP.dll` (`src/DomainGate.CredentialProvider/AuthHttpClient.cpp`, `AuthHttpClient.h`, `DomainGateCredential.cpp`):** Kestrel configures `ClientCertificateMode.AllowCertificate` to support optional AD CS machine mTLS, which causes WinHTTP to fail `WinHttpSendRequest` with Win32 error `12044` (`"DomainGate MFA server unreachable (fail-closed)."`) whenever no client certificate thumbprint is configured. `AuthHttpClient::SendJsonRequest` now explicitly sets `WINHTTP_OPTION_CLIENT_CERT_CONTEXT` to `WINHTTP_NO_CLIENT_CERT_CONTEXT` when no mTLS client cert is bound, adds auth/HMAC headers once via `WinHttpAddRequestHeaders` (scrubbed immediately via `SecureZeroMemory`), retries once on `ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED` without duplicating headers, and surfaces the WinHTTP error code in fail-closed status text for rapid operator diagnostics—while preserving strict TLS 1.2/1.3 server certificate validation.
+- **Dual-Stack IPv4 + IPv6 Kestrel HTTPS Binding (`src/DomainGate.Server/Security/TlsCertificateLoader.cs`, `src/DomainGate.Server/Program.cs`):** Defaulted unspecified `DomainGate:Tls:ListenAddress` to `kestrel.ListenAnyIP(...)` (binding dual-stack `[::]:8443` + `0.0.0.0:8443`) instead of IPv4-only `IPAddress.Any`, eliminating IPv6-first DNS fallback delays on Active Directory Domain Controllers and supporting IPv6-only endpoints.
+
+### Verified Live
+- Verified BEFORE vs. AFTER live on **Windows Server 2025 Standard Evaluation (`26100`) AD DC**: old `v1.3.7` `DomainGateCP.dll` reproduced `DomainGate MFA server unreachable (fail-closed).` (WinHTTP `12044`), and immediately after upgrading to `DomainGateEndpoint-1.3.9-x64.msi` and `DomainGateServer-1.3.9`, production `DomainGateCP.dll` completed strict TLS 1.2/1.3 + CNG HMAC-SHA256 policy evaluation (`HTTP 200`, `DllCanUnloadNow=S_OK`, zero reboot required) with `38/38` `.NET` tests and all native COM harness checks passing.
+
 ## [1.3.8] - 2026-12-15
 
 ### Fixed

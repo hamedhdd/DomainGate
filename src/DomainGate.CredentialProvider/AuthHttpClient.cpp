@@ -215,10 +215,12 @@ bool AuthHttpClient::SendJsonRequest(
     const std::wstring& path,
     const std::string& jsonBodyUtf8,
     DWORD& outHttpStatus,
-    std::string& outResponseUtf8) const noexcept
+    std::string& outResponseUtf8,
+    DWORD* outWinHttpError) const noexcept
 {
     outHttpStatus = 0;
     outResponseUtf8.clear();
+    if (outWinHttpError) *outWinHttpError = 0;
 
     try {
         URL_COMPONENTS uc{};
@@ -231,6 +233,7 @@ bool AuthHttpClient::SendJsonRequest(
         uc.dwUrlPathLength = _countof(pathBuf);
 
         if (!WinHttpCrackUrl(_cfg.serverUrl.c_str(), static_cast<DWORD>(_cfg.serverUrl.size()), 0, &uc)) {
+            if (outWinHttpError) *outWinHttpError = GetLastError();
             return false;
         }
 
@@ -248,7 +251,10 @@ bool AuthHttpClient::SendJsonRequest(
         }
 
         HINTERNET hSession = WinHttpOpen(L"DomainGateCP/1.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!hSession) return false;
+        if (!hSession) {
+            if (outWinHttpError) *outWinHttpError = GetLastError();
+            return false;
+        }
 
         DWORD tlsProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsProtocols, sizeof(tlsProtocols));
@@ -256,6 +262,7 @@ bool AuthHttpClient::SendJsonRequest(
 
         HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
         if (!hConnect) {
+            if (outWinHttpError) *outWinHttpError = GetLastError();
             WinHttpCloseHandle(hSession);
             return false;
         }
@@ -263,6 +270,7 @@ bool AuthHttpClient::SendJsonRequest(
         DWORD flags = isHttps ? WINHTTP_FLAG_SECURE : 0;
         HINTERNET hRequest = WinHttpOpenRequest(hConnect, method, path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
         if (!hRequest) {
+            if (outWinHttpError) *outWinHttpError = GetLastError();
             WinHttpCloseHandle(hConnect);
             WinHttpCloseHandle(hSession);
             return false;
@@ -286,6 +294,12 @@ bool AuthHttpClient::SendJsonRequest(
                     }
                 }
             }
+        }
+        if (isHttps && !pCert) {
+            // Explicitly inform WinHTTP we are not presenting an mTLS client certificate so servers
+            // configured with ClientCertificateMode.AllowCertificate complete the TLS handshake
+            // instead of failing WinHttpSendRequest with ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED (12044).
+            WinHttpSetOption(hRequest, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, WINHTTP_NO_CLIENT_CERT_CONTEXT, 0);
         }
 
         std::wstring headers = L"Content-Type: application/json\r\nAccept: application/json\r\n";
@@ -316,21 +330,39 @@ bool AuthHttpClient::SendJsonRequest(
             }
         }
 
-        BOOL sent = WinHttpSendRequest(
+        // Attach headers once and scrub immediately so a client-cert retry never duplicates headers.
+        BOOL headersAdded = WinHttpAddRequestHeaders(
             hRequest,
             headers.c_str(),
             static_cast<DWORD>(headers.size()),
-            jsonBodyUtf8.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(jsonBodyUtf8.data()),
-            static_cast<DWORD>(jsonBodyUtf8.size()),
-            static_cast<DWORD>(jsonBodyUtf8.size()),
-            0);
-
+            WINHTTP_ADDREQ_FLAG_ADD);
         if (!headers.empty()) {
             SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
         }
 
+        auto sendAndReceive = [&]() -> bool {
+            BOOL sent = WinHttpSendRequest(
+                hRequest,
+                WINHTTP_NO_ADDITIONAL_HEADERS,
+                0,
+                jsonBodyUtf8.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(jsonBodyUtf8.data()),
+                static_cast<DWORD>(jsonBodyUtf8.size()),
+                static_cast<DWORD>(jsonBodyUtf8.size()),
+                0);
+            if (!sent) return false;
+            return WinHttpReceiveResponse(hRequest, nullptr) != FALSE;
+        };
+
+        bool received = headersAdded && sendAndReceive();
+        DWORD lastErr = received ? ERROR_SUCCESS : GetLastError();
+        if (!received && headersAdded && isHttps && !pCert && lastErr == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED) {
+            WinHttpSetOption(hRequest, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, WINHTTP_NO_CLIENT_CERT_CONTEXT, 0);
+            received = sendAndReceive();
+            lastErr = received ? ERROR_SUCCESS : GetLastError();
+        }
+
         bool transportReachedServer = false;
-        if (sent && WinHttpReceiveResponse(hRequest, nullptr)) {
+        if (received) {
             DWORD statusCode = 0;
             DWORD statusSize = sizeof(statusCode);
             if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
@@ -347,12 +379,19 @@ bool AuthHttpClient::SendJsonRequest(
                     std::string chunk(avail, '\0');
                     DWORD readBytes = 0;
                     if (!WinHttpReadData(hRequest, chunk.data(), avail, &readBytes)) {
+                        lastErr = GetLastError();
                         transportReachedServer = false;
                         break;
                     }
                     outResponseUtf8.append(chunk.data(), readBytes);
                 }
+            } else {
+                lastErr = GetLastError();
             }
+        }
+
+        if (!transportReachedServer && outWinHttpError) {
+            *outWinHttpError = lastErr;
         }
 
         if (pCert) CertFreeCertificateContext(pCert);
@@ -378,10 +417,14 @@ PolicyResponse AuthHttpClient::EvaluatePolicy(
             "\",\"scenario\":\"" + JsonEscape(WideToUtf8(scenario)) + "\"}";
 
         DWORD status = 0;
+        DWORD winHttpErr = 0;
         std::string raw;
-        if (!SendJsonRequest(L"POST", L"/api/v1/auth/policy", body, status, raw)) {
+        if (!SendJsonRequest(L"POST", L"/api/v1/auth/policy", body, status, raw, &winHttpErr)) {
             resp.networkUnreachable = true;
-            resp.message = L"Unable to contact DomainGate Authentication Server.";
+            resp.winHttpError = winHttpErr;
+            resp.message = winHttpErr != 0
+                ? (L"Unable to contact DomainGate Authentication Server (WinHTTP " + std::to_wstring(winHttpErr) + L").")
+                : L"Unable to contact DomainGate Authentication Server.";
             return resp;
         }
 

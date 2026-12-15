@@ -39,7 +39,7 @@ DomainGate/
 │   │   ├── Program.cs                              # Kestrel TLS 1.2/1.3 + mTLS host, Windows Service setup, route wiring
 │   │   ├── appsettings.json                        # Default server, DB, and AD configuration
 │   │   ├── Security/SecurityHeadersMiddleware.cs   # Strict CSP, HSTS, X-Frame-Options, no-store API headers, Correlation ID
-│   │   ├── Security/TlsCertificateLoader.cs        # Exact SHA-1 thumbprint Kestrel HTTPS cert loader (prevents Subject substring drift)
+│   │   ├── Security/TlsCertificateLoader.cs        # Exact SHA-1 thumbprint Kestrel HTTPS cert loader + dual-stack ListenAnyIP binding
 │   │   ├── Security/AdminSessionStore.cs           # Opaque SHA-256 session store + CSRF header/origin endpoint filter
 │   │   ├── Security/MachineAuthEndpointFilter.cs   # Endpoint auth filter (mTLS thumbprint or machine key/HMAC)
 │   │   ├── Endpoints/EndpointAuthRoutes.cs         # /api/v1/health & /api/v1/auth/* routes
@@ -57,7 +57,7 @@ DomainGate/
 │   │   ├── ScenarioPolicy.h                        # Shared Logon/RDP/Unlock/UAC (CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT | consent.exe) policy
 │   │   ├── SecureMemory.h                          # RAII SecureWString, CoTaskMemBuffer, checked KERB_INTERACTIVE_UNLOCK_LOGON serializer
 │   │   ├── Config.h / Config.cpp                   # GPO > Local HKLM registry reader with DPAPI decryption
-│   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + optional mTLS JSON client
+│   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + WINHTTP_NO_CLIENT_CERT_CONTEXT / optional mTLS JSON client
 │   │   ├── DomainGateFilter.h / .cpp               # ICredentialProviderFilter hiding built-in Password Provider
 │   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile, password pre-check, async Push polling
 │   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + ICredentialProviderSetUserArray tile builder

@@ -118,7 +118,7 @@ public sealed class KestrelTlsThumbprintTests
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(certA.Thumbprint.ToUpperInvariant(), observedThumbprint);
             Assert.Contains("\"healthy\"", body);
-            Assert.Contains("\"1.3.8\"", body);
+            Assert.Contains("\"1.3.9\"", body);
         }
         finally
         {
@@ -169,5 +169,36 @@ public sealed class KestrelTlsThumbprintTests
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void TryReadOptions_Defaults_To_DualStack_ListenAnyIP_And_Honors_Explicit_Address()
+    {
+        const string thumb = "993A6BD434B27A137885651187A1F85E4C8886AC";
+
+        var dualStackCfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DomainGate:Tls:CertificateThumbprint"] = thumb,
+                ["DomainGate:Tls:ListenPort"] = "8443"
+            })
+            .Build();
+        var dualOpts = TlsCertificateLoader.TryReadOptions(dualStackCfg);
+        Assert.NotNull(dualOpts);
+        Assert.Null(dualOpts!.ListenAddress);
+        Assert.Equal(8443, dualOpts.ListenPort);
+
+        var explicitCfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DomainGate:Tls:CertificateThumbprint"] = thumb,
+                ["DomainGate:Tls:ListenAddress"] = "127.0.0.1",
+                ["DomainGate:Tls:ListenPort"] = "9443"
+            })
+            .Build();
+        var explicitOpts = TlsCertificateLoader.TryReadOptions(explicitCfg);
+        Assert.NotNull(explicitOpts);
+        Assert.Equal(IPAddress.Loopback, explicitOpts!.ListenAddress);
+        Assert.Equal(9443, explicitOpts.ListenPort);
     }
 }

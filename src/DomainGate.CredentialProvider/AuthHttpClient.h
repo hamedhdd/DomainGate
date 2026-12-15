@@ -8,6 +8,7 @@ namespace DomainGate {
 struct PolicyResponse {
     bool networkUnreachable = true; // True ONLY on WinHTTP network/transport failure (never on HTTP 4xx/5xx)
     DWORD httpStatus = 0;
+    DWORD winHttpError = 0;
     std::wstring decision;          // "RequireMfa", "Bypass", "EnrollRequired", "Deny"
     std::wstring message;
     bool supportsTotp = false;
@@ -83,7 +84,8 @@ private:
         const std::wstring& path,
         const std::string& jsonBodyUtf8,
         DWORD& outHttpStatus,
-        std::string& outResponseUtf8) const noexcept;
+        std::string& outResponseUtf8,
+        DWORD* outWinHttpError = nullptr) const noexcept;
 
     const ProviderConfig& _cfg;
 };

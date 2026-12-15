@@ -29,7 +29,7 @@ builder.WebHost.ConfigureKestrel(kestrel =>
     if (tlsOptions is not null)
     {
         var cert = TlsCertificateLoader.LoadByThumbprint(tlsOptions);
-        kestrel.Listen(tlsOptions.ListenAddress, tlsOptions.ListenPort, listen =>
+        void ConfigureHttpsListen(Microsoft.AspNetCore.Server.Kestrel.Core.ListenOptions listen)
         {
             listen.UseHttps(https =>
             {
@@ -37,7 +37,17 @@ builder.WebHost.ConfigureKestrel(kestrel =>
                 https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
                 https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
             });
-        });
+        }
+
+        if (tlsOptions.ListenAddress is null)
+        {
+            // Dual-stack bind (IPv6 [::] + IPv4 0.0.0.0) prevents IPv6-first DNS fallback delays on Windows DCs.
+            kestrel.ListenAnyIP(tlsOptions.ListenPort, ConfigureHttpsListen);
+        }
+        else
+        {
+            kestrel.Listen(tlsOptions.ListenAddress, tlsOptions.ListenPort, ConfigureHttpsListen);
+        }
     }
 });
 

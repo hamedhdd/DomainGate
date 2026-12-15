@@ -53,7 +53,9 @@ public:
         const ProviderConfig& cfg,
         const std::wstring& userSid,
         const std::wstring& qualifiedUserName,
-        const std::wstring& displayName) noexcept;
+        const std::wstring& displayName,
+        const std::wstring& preAuthPassword = L"",
+        bool remotePreAuthOnly = false) noexcept;
 
     ~DomainGateCredential() noexcept;
 
@@ -106,6 +108,7 @@ private:
     ProviderConfig _cfg;
     std::wstring _userSid;
     std::wstring _displayName;
+    bool _remotePreAuthOnly = false;
 
     mutable std::mutex _mutex;
     std::wstring _username;

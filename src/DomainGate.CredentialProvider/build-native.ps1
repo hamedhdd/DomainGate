@@ -35,7 +35,7 @@ $exeOut     = Join-Path $testDir "DomainGate.CpTestHarness.exe"
 $harnessSrc = Join-Path $harnessDir "main.cpp"
 
 $optFlag = if ($Configuration -eq "Debug") { "/Od /Zi /MDd" } else { "/O2 /MD" }
-$libs = "ole32.lib shlwapi.lib secur32.lib winhttp.lib crypt32.lib bcrypt.lib advapi32.lib user32.lib propsys.lib"
+$libs = "ole32.lib shlwapi.lib secur32.lib winhttp.lib crypt32.lib bcrypt.lib advapi32.lib user32.lib propsys.lib credui.lib"
 
 $cmd = @"
 call "$vcvars" >nul
@@ -48,7 +48,7 @@ cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE 
 if errorlevel 1 exit /b 1
 
 echo [3/3] Building DomainGate.CpTestHarness.exe...
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$testDir\\" "$harnessSrc" /Fe"$exeOut" /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF ole32.lib advapi32.lib
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$testDir\\" "$harnessSrc" /Fe"$exeOut" /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF ole32.lib advapi32.lib credui.lib
 if errorlevel 1 exit /b 1
 "@
 

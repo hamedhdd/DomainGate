@@ -190,6 +190,84 @@ int wmain(int argc, wchar_t* argv[]) {
             return Fail("Admin self-elevation UAC (CREDUIWIN_SECURE_PROMPT) did not enforce strict allowlist!", hr);
         }
         Pass("Admin self-elevation UAC (CREDUIWIN_SECURE_PROMPT) enforces strict DomainGate allowlist");
+
+        // RDP NLA UpdateRemoteCredential MUST redirect CredSSP password credentials to DomainGateProvider
+        {
+            wchar_t packUser[] = L"CORP\\jdoe";
+            wchar_t packPass[] = L"LabTestPass!2026";
+            DWORD cbPacked = 0;
+            CredPackAuthenticationBufferW(0, packUser, packPass, nullptr, &cbPacked);
+            if (cbPacked == 0) {
+                filter->Release();
+                return Fail("CredPackAuthenticationBufferW size query failed");
+            }
+            std::vector<BYTE> packed(cbPacked);
+            if (!CredPackAuthenticationBufferW(0, packUser, packPass, packed.data(), &cbPacked)) {
+                filter->Release();
+                return Fail("CredPackAuthenticationBufferW failed");
+            }
+
+            CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION inSerial{};
+            inSerial.ulAuthenticationPackage = 1;
+            inSerial.clsidCredentialProvider = CLSID_WindowsPasswordCredentialProvider;
+            inSerial.rgbSerialization = packed.data();
+            inSerial.cbSerialization = cbPacked;
+
+            CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION outSerial{};
+            hr = filter->UpdateRemoteCredential(&inSerial, &outSerial);
+            if (FAILED(hr) ||
+                !IsEqualGUID(outSerial.clsidCredentialProvider, CLSID_DomainGateCredentialProvider) ||
+                !outSerial.rgbSerialization ||
+                outSerial.cbSerialization != cbPacked) {
+                if (outSerial.rgbSerialization) CoTaskMemFree(outSerial.rgbSerialization);
+                filter->Release();
+                return Fail("UpdateRemoteCredential did not redirect RDP NLA credential to DomainGateProvider", hr);
+            }
+
+            // Pass redirected NLA credential into Provider::SetSerialization -> verify 2FA-only tile (user/pass hidden, MFA focused, autoLogon=FALSE)
+            IClassFactory* pFac = nullptr;
+            hr = getClassObject(CLSID_DomainGateCredentialProvider, IID_IClassFactory, reinterpret_cast<void**>(&pFac));
+            ICredentialProvider* nlaProv = nullptr;
+            if (SUCCEEDED(hr) && pFac) {
+                hr = pFac->CreateInstance(nullptr, IID_ICredentialProvider, reinterpret_cast<void**>(&nlaProv));
+                pFac->Release();
+            }
+            if (FAILED(hr) || !nlaProv) {
+                CoTaskMemFree(outSerial.rgbSerialization);
+                filter->Release();
+                return Fail("CreateInstance(Provider) failed during NLA test", hr);
+            }
+
+            nlaProv->SetUsageScenario(CPUS_LOGON, 0);
+            nlaProv->SetSerialization(&outSerial);
+            SecureZeroMemory(outSerial.rgbSerialization, outSerial.cbSerialization);
+            CoTaskMemFree(outSerial.rgbSerialization);
+
+            DWORD nlaCount = 0, nlaDef = 0; BOOL nlaAuto = TRUE;
+            nlaProv->GetCredentialCount(&nlaCount, &nlaDef, &nlaAuto);
+            if (nlaCount < 1 || nlaDef != 0 || nlaAuto != FALSE) {
+                nlaProv->Release();
+                filter->Release();
+                return Fail("NLA 2FA-only provider tile must be default index 0 with autoLogon=FALSE");
+            }
+
+            ICredentialProviderCredential* nlaCred = nullptr;
+            nlaProv->GetCredentialAt(0, &nlaCred);
+            CREDENTIAL_PROVIDER_FIELD_STATE fsUser{}, fsPass{}, fsMfa{};
+            CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE fisUser{}, fisPass{}, fisMfa{};
+            nlaCred->GetFieldState(2, &fsUser, &fisUser);
+            nlaCred->GetFieldState(3, &fsPass, &fisPass);
+            nlaCred->GetFieldState(4, &fsMfa, &fisMfa);
+            nlaCred->Release();
+            nlaProv->Release();
+
+            if (fsUser != CPFS_HIDDEN || fsPass != CPFS_HIDDEN || fsMfa != CPFS_DISPLAY_IN_SELECTED_TILE || fisMfa != CPFIS_FOCUSED) {
+                filter->Release();
+                return Fail("NLA 2FA-only tile must hide username/password and focus FID_MFA_CODE");
+            }
+            Pass("RDP NLA UpdateRemoteCredential -> SetSerialization presents 2FA-only tile (username/password hidden, TOTP focused, autoLogon=FALSE)");
+        }
+
         filter->Release();
     }
 

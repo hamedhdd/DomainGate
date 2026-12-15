@@ -41,12 +41,18 @@ public:
 private:
     void ReleaseCredentials() noexcept;
     void BuildCredentials() noexcept;
+    void ClearRemoteCredentials() noexcept;
 
     std::atomic<LONG> _refCount{ 1 };
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus = CPUS_INVALID;
     ProviderConfig _cfg;
     ICredentialProviderUserArray* _userArray = nullptr;
     std::vector<DomainGateCredential*> _credentials;
+
+    // Remote RDP (NLA / CredSSP or mstsc pre-supplied) credentials unpacked in SetSerialization
+    bool _hasRemotePreAuthCreds = false;
+    std::wstring _remoteQualifiedUser;
+    SecureWString _remotePassword;
 };
 
 } // namespace DomainGate

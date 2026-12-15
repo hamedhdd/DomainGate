@@ -2,6 +2,12 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.4.0] - 2026-12-15
+
+### Added
+- **RDP Network Level Authentication (NLA) Single-Password 2FA-Only Logon (`DomainGateFilter.cpp`, `DomainGateProvider.cpp`, `DomainGateCredential.cpp`):** Implemented `ICredentialProviderFilter::UpdateRemoteCredential` and `ICredentialProvider::SetSerialization` with `CredUnPackAuthenticationBufferW` (`CRED_PACK_PROTECTED_CREDENTIALS` + plain fallback + `CredUnprotectW` support, scrubbing all temporary buffers with `SecureZeroMemory`). Administrators can now keep **RDP NLA enabled (`UserAuthentication = 1`)**—users enter their AD username and password **only once** at the initial RDP/NLA prompt, and Windows LogonUI presents a focused **2FA-only tile** (username and password fields hidden, cursor focused directly on the 6-digit TOTP code field, with one-click **Send Push Approval** and `*pbAutoLogonWithDefault = FALSE`).
+- **Native COM Harness Verification (`tests/DomainGate.CpTestHarness/main.cpp`):** Added end-to-end `CredPackAuthenticationBufferW` -> `UpdateRemoteCredential` -> `SetSerialization` -> `GetFieldState` test asserting `FID_USERNAME`/`FID_PASSWORD` are `CPFS_HIDDEN`, `FID_MFA_CODE` is `CPFIS_FOCUSED`, and `autoLogon` is `FALSE`.
+
 ## [1.3.12] - 2026-12-15
 
 ### Fixed

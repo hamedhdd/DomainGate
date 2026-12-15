@@ -58,9 +58,9 @@ DomainGate/
 │   │   ├── SecureMemory.h                          # RAII SecureWString, CoTaskMemBuffer, checked KERB_INTERACTIVE_UNLOCK_LOGON serializer
 │   │   ├── Config.h / Config.cpp                   # GPO > Local HKLM registry reader with DPAPI decryption
 │   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + WINHTTP_NO_CLIENT_CERT_CONTEXT / optional mTLS JSON client
-│   │   ├── DomainGateFilter.h / .cpp               # ICredentialProviderFilter hiding built-in Password Provider
-│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile, password pre-check, async Push polling
-│   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + ICredentialProviderSetUserArray tile builder
+│   │   ├── DomainGateFilter.h / .cpp               # ICredentialProviderFilter strict allowlist + RDP NLA UpdateRemoteCredential redirector
+│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile (standard + NLA 2FA-only mode), password pre-check, async Push polling
+│   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + SetSerialization (NLA CredUnPack) + ICredentialProviderSetUserArray tile builder
 │   │   ├── DllMain.cpp / DomainGateCP.def          # COM class factory & DllRegisterServer / DllUnregisterServer
 │   │   └── build-native.ps1                        # Hardened MSVC x64 build script (/W4 /WX /GS /guard:cf /sdl)
 │   ├── DomainGate.Setup.Core/

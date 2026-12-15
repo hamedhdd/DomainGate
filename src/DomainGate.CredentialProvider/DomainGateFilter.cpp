@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "Guids.h"
 #include "ScenarioPolicy.h"
+#include <cstring>
 
 namespace DomainGate {
 
@@ -78,12 +79,48 @@ IFACEMETHODIMP DomainGateFilter::Filter(
 }
 
 IFACEMETHODIMP DomainGateFilter::UpdateRemoteCredential(
-    const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* /*pcpcsIn*/,
-    CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* /*pcpcsOut*/) noexcept
+    const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcsIn,
+    CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcsOut) noexcept
 {
-    // Note: RDP with Network Level Authentication (CredSSP) authenticates before LogonUI runs on the RDS host.
-    // Enforce MFA for NLA RDP via RD Gateway / NPS RADIUS or Phase 2 PKINIT (SMARTCARD_REQUIRED).
-    return E_NOTIMPL;
+    if (!pcpcsIn || !pcpcsOut) return E_INVALIDARG;
+    ZeroMemory(pcpcsOut, sizeof(*pcpcsOut));
+
+    try {
+        ProviderConfig cfg = ConfigLoader::Load();
+
+        if (cfg.allowSafeModeBypass && GetSystemMetrics(SM_CLEANBOOT) != 0) {
+            return E_NOTIMPL;
+        }
+        if (!cfg.enableForRdp) {
+            return E_NOTIMPL;
+        }
+
+        // Do not hijack explicitly allowlisted third-party/smartcard providers (e.g. Phase 2 PKINIT)
+        for (const GUID& extra : cfg.allowedExtraProviders) {
+            if (IsEqualGUID(pcpcsIn->clsidCredentialProvider, extra)) {
+                return E_NOTIMPL;
+            }
+        }
+
+        constexpr DWORD kMaxSerializedBytes = 64u * 1024u;
+        if (!pcpcsIn->rgbSerialization || pcpcsIn->cbSerialization == 0 || pcpcsIn->cbSerialization > kMaxSerializedBytes) {
+            return E_INVALIDARG;
+        }
+
+        auto* copy = static_cast<BYTE*>(CoTaskMemAlloc(pcpcsIn->cbSerialization));
+        if (!copy) {
+            return E_OUTOFMEMORY;
+        }
+
+        std::memcpy(copy, pcpcsIn->rgbSerialization, pcpcsIn->cbSerialization);
+        pcpcsOut->ulAuthenticationPackage = pcpcsIn->ulAuthenticationPackage;
+        pcpcsOut->clsidCredentialProvider = CLSID_DomainGateCredentialProvider;
+        pcpcsOut->rgbSerialization = copy;
+        pcpcsOut->cbSerialization = pcpcsIn->cbSerialization;
+        return S_OK;
+    } catch (...) {
+        return E_FAIL;
+    }
 }
 
 } // namespace DomainGate

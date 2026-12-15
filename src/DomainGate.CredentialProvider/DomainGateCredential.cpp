@@ -27,14 +27,22 @@ DomainGateCredential::DomainGateCredential(
     const ProviderConfig& cfg,
     const std::wstring& userSid,
     const std::wstring& qualifiedUserName,
-    const std::wstring& displayName) noexcept
+    const std::wstring& displayName,
+    const std::wstring& preAuthPassword,
+    bool remotePreAuthOnly) noexcept
     : _cpus(cpus),
       _cfg(cfg.Clone()),
       _userSid(userSid),
       _displayName(displayName.empty() ? L"DomainGate MFA" : displayName),
+      _remotePreAuthOnly(remotePreAuthOnly),
       _username(qualifiedUserName),
-      _statusText(L"Enter your password and 6-digit TOTP code, or choose Send Push Approval.")
+      _statusText(remotePreAuthOnly
+          ? L"Signed in via RDP. Enter your 6-digit TOTP code, click Send Push Approval, or press Enter if exempt."
+          : L"Enter your password and 6-digit TOTP code, or choose Send Push Approval.")
 {
+    if (!preAuthPassword.empty()) {
+        _password.assign(preAuthPassword);
+    }
     DllAddRef();
 }
 
@@ -127,14 +135,17 @@ IFACEMETHODIMP DomainGateCredential::GetFieldState(
             *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
             return S_OK;
         case FID_USERNAME:
-            *pcpfs = _userSid.empty() ? CPFS_DISPLAY_IN_SELECTED_TILE : CPFS_HIDDEN;
-            *pcpfis = _userSid.empty() ? CPFIS_FOCUSED : CPFIS_NONE;
+            *pcpfs = (_remotePreAuthOnly || !_userSid.empty()) ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
+            *pcpfis = (!_remotePreAuthOnly && _userSid.empty()) ? CPFIS_FOCUSED : CPFIS_NONE;
             return S_OK;
         case FID_PASSWORD:
-            *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
-            *pcpfis = _userSid.empty() ? CPFIS_NONE : CPFIS_FOCUSED;
+            *pcpfs = _remotePreAuthOnly ? CPFS_HIDDEN : CPFS_DISPLAY_IN_SELECTED_TILE;
+            *pcpfis = (!_remotePreAuthOnly && !_userSid.empty()) ? CPFIS_FOCUSED : CPFIS_NONE;
             return S_OK;
         case FID_MFA_CODE:
+            *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
+            *pcpfis = _remotePreAuthOnly ? CPFIS_FOCUSED : CPFIS_NONE;
+            return S_OK;
         case FID_SEND_PUSH_LINK:
         case FID_SUBMIT:
             *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;

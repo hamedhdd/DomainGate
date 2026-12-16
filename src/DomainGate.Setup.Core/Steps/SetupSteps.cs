@@ -636,6 +636,37 @@ public sealed class WriteServerConfigStep(
                 warnings.Add(aclRes.Message);
         }
 
+        var domainGateSection = new Dictionary<string, object?>
+        {
+            ["BootstrapAdminUser"] = string.IsNullOrWhiteSpace(options.BootstrapAdminUser) ? "secadmin" : options.BootstrapAdminUser.Trim().ToLowerInvariant(),
+            ["Tls"] = new Dictionary<string, object?>
+            {
+                ["ListenPort"] = options.Port,
+                ["CertificateThumbprint"] = thumbprint,
+                ["StoreName"] = "My",
+                ["StoreLocation"] = "LocalMachine",
+                ["AllowInvalid"] = false
+            }
+        };
+
+        if (!string.IsNullOrWhiteSpace(options.AdminAllowedCidrs))
+        {
+            var cidrs = options.AdminAllowedCidrs
+                .Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            foreach (var c in cidrs)
+            {
+                if (!System.Net.IPNetwork.TryParse(c, out _) && !System.Net.IPAddress.TryParse(c, out _))
+                {
+                    return new InstallStepResult(StepId, StepName, false, false,
+                        $"Invalid CIDR/IP entry '{c}' in AdminAllowedCidrs. Use valid IPv4/IPv6 CIDR syntax (e.g. 127.0.0.1/32,::1/128,10.0.10.0/24).", warnings);
+                }
+            }
+            if (cidrs.Length > 0)
+            {
+                domainGateSection["AdminAllowedCidrs"] = cidrs;
+            }
+        }
+
         var configObj = new Dictionary<string, object?>
         {
             ["Logging"] = new Dictionary<string, object?>
@@ -664,18 +695,7 @@ public sealed class WriteServerConfigStep(
                 ["DnsDomainName"] = options.DnsDomainName.Trim().ToLowerInvariant(),
                 ["UseKerberosServiceAccount"] = options.UseKerberosServiceAccount
             },
-            ["DomainGate"] = new Dictionary<string, object?>
-            {
-                ["BootstrapAdminUser"] = string.IsNullOrWhiteSpace(options.BootstrapAdminUser) ? "secadmin" : options.BootstrapAdminUser.Trim().ToLowerInvariant(),
-                ["Tls"] = new Dictionary<string, object?>
-                {
-                    ["ListenPort"] = options.Port,
-                    ["CertificateThumbprint"] = thumbprint,
-                    ["StoreName"] = "My",
-                    ["StoreLocation"] = "LocalMachine",
-                    ["AllowInvalid"] = false
-                }
-            }
+            ["DomainGate"] = domainGateSection
         };
 
         string configPath = Path.Combine(options.InstallDirectory, "appsettings.Production.json");

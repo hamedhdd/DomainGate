@@ -127,13 +127,13 @@ public sealed class AdminAuthEndpointFilter : IEndpointFilter
         if (session is null)
             return Results.Unauthorized();
 
-        // Live database check: immediately reject disabled, locked-out, role-changed, or MFA-reset admins
+        // Live database check: immediately reject disabled, role-changed, or MFA-reset admins.
+        // Note: LockoutUntilUtc intentionally blocks NEW password logins without terminating an already-authenticated live session
+        // (prevents unauthenticated remote lockout DoS against an active admin session).
         var dbAdmin = await db.AdminAccounts.AsNoTracking()
             .FirstOrDefaultAsync(a => a.Id == session.AdminId, http.RequestAborted);
-        var now = DateTimeOffset.UtcNow;
         if (dbAdmin is null ||
             !dbAdmin.IsActive ||
-            (dbAdmin.LockoutUntilUtc is not null && dbAdmin.LockoutUntilUtc > now) ||
             !dbAdmin.Role.Equals(session.Role, StringComparison.OrdinalIgnoreCase) ||
             (session.MfaVerified && !dbAdmin.IsMfaEnrolled))
         {
@@ -179,6 +179,7 @@ public sealed class AdminNetworkAllowlistMiddleware
         var raw = configuration.GetSection("DomainGate:AdminAllowedCidrs").Get<string[]>();
         if (raw is { Length: > 0 })
         {
+            var invalidEntries = new List<string>();
             foreach (var entry in raw)
             {
                 if (string.IsNullOrWhiteSpace(entry)) continue;
@@ -194,8 +195,14 @@ public sealed class AdminNetworkAllowlistMiddleware
                 }
                 else
                 {
-                    logger.LogWarning("Ignoring invalid CIDR entry '{Entry}' in DomainGate:AdminAllowedCidrs.", trimmed);
+                    invalidEntries.Add(trimmed);
                 }
+            }
+
+            if (invalidEntries.Count > 0 || _allowedNetworks.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid DomainGate:AdminAllowedCidrs configuration (bad entries: {string.Join(", ", invalidEntries)}). Refusing to start fail-open; fix CIDR syntax or remove the setting.");
             }
         }
     }

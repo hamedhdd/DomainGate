@@ -748,5 +748,69 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         using var blockedClient = restrictedFactory.CreateClient();
         var res = await blockedClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "secadmin", password = "WrongPassword!" });
         Assert.Equal(HttpStatusCode.Forbidden, res.StatusCode);
+
+        // Malformed CIDR entry MUST fail closed at startup (never silently fall back to open!)
+        await using var badCidrFactory = _factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, cfg) =>
+            {
+                cfg.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["DomainGate:AdminAllowedCidrs:0"] = "not-a-valid-cidr/999"
+                });
+            });
+        });
+        Assert.ThrowsAny<Exception>(() => badCidrFactory.CreateClient());
+    }
+
+    [Fact]
+    public async Task External_Lockout_Does_Not_Kill_Live_Admin_Session_And_Expanded_Tier0_Groups_Blocked_For_Operator()
+    {
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        // 1. External unauthenticated attacker guesses 5 wrong passwords for 'secadmin' -> locks new logins (423),
+        //    but MUST NOT terminate secadmin's already-authenticated live session!
+        using var attackerClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        for (int i = 0; i < 5; i++)
+        {
+            var bad = await attackerClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "secadmin", password = "WrongPassword!" });
+            Assert.Equal(HttpStatusCode.Unauthorized, bad.StatusCode);
+        }
+        var lockedLogin = await attackerClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "secadmin", password = "StrongTestAdmin!2026" });
+        Assert.Equal(HttpStatusCode.Locked, lockedLogin.StatusCode);
+
+        // Live authenticated session MUST still work!
+        Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync("/api/v1/admin/users")).StatusCode);
+
+        // 2. Expanded Tier-0 groups (DnsAdmins, Print Operators S-1-5-32-550) MUST be blocked (403) for Operator
+        using (var createOp = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/accounts")
+        {
+            Content = JsonContent.Create(new { username = "op_tier0", password = "Operator-Strong-Password!26", role = "Operator" })
+        })
+        {
+            createOp.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Created, (await _client.SendAsync(createOp)).StatusCode);
+        }
+
+        Guid dnsOpId, printOpId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            dnsOpId = (await enroll.EnsureUserAsync("CORP", "dnsop", "DNS Admin")).Id;
+            printOpId = (await enroll.EnsureUserAsync("CORP", "printop", "Print Operator")).Id;
+        }
+
+        using var opClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        await CompleteAdminLoginAndMfaEnrollAsync(opClient, "op_tier0", "Operator-Strong-Password!26");
+
+        foreach (var targetId in new[] { dnsOpId, printOpId })
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{targetId}/totp")
+            {
+                Content = JsonContent.Create(new { label = "Phone" })
+            };
+            req.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await opClient.SendAsync(req)).StatusCode);
+        }
     }
 }

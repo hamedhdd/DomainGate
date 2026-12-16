@@ -25,6 +25,11 @@ public sealed class ActiveDirectoryOptions
     public string? BindUsername { get; set; }
     public string? BindPassword { get; set; }
     public bool UseKerberosServiceAccount { get; set; } = true;
+    /// <summary>
+    /// Optional additional Tier-0 / privileged AD group SIDs or full DNs whose members
+    /// may only be managed by SuperAdmin (never by Operator).
+    /// </summary>
+    public string[] ExtraPrivilegedGroups { get; set; } = [];
 
     public bool IsManagedDomain(string? domain)
     {
@@ -209,7 +214,7 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             _options.BaseDn,
             filter,
             SearchScope.Subtree,
-            "sAMAccountName", "userPrincipalName", "displayName", "distinguishedName", "memberOf", "userAccountControl");
+            "sAMAccountName", "userPrincipalName", "displayName", "distinguishedName", "memberOf", "userAccountControl", "adminCount");
 
         var response = (SearchResponse)connection.SendRequest(searchRequest);
         if (response.Entries.Count == 0)
@@ -220,6 +225,7 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
         string? upn = GetSingleAttr(entry, "userPrincipalName");
         string display = GetSingleAttr(entry, "displayName") ?? sam;
         string? dn = entry.DistinguishedName;
+        int adminCount = int.TryParse(GetSingleAttr(entry, "adminCount"), out int ac) ? ac : 0;
 
         bool isEnabled = true;
         if (int.TryParse(GetSingleAttr(entry, "userAccountControl"), out int uac))
@@ -290,7 +296,8 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             dn,
             groups.ToList(),
             isEnabled,
-            tokenGroupsResolved);
+            tokenGroupsResolved,
+            adminCount);
     }
 
     /// <summary>
@@ -398,10 +405,20 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
             $"CN=DomainGate-MFA-Users,CN=Users,{baseDn}",
             "S-1-5-21-0-0-0-513"
         };
+        int localAdminCount = 0;
         if (normUser.Contains("admin", StringComparison.OrdinalIgnoreCase))
         {
             groups.Add($"CN=Domain Admins,CN=Users,{baseDn}");
             groups.Add("S-1-5-21-0-0-0-512");
+            localAdminCount = 1;
+        }
+        if (normUser.Equals("dnsop", StringComparison.OrdinalIgnoreCase))
+        {
+            groups.Add($"CN=DnsAdmins,CN=Users,{baseDn}");
+        }
+        if (normUser.Equals("printop", StringComparison.OrdinalIgnoreCase))
+        {
+            groups.Add("S-1-5-32-550");
         }
 
         var info = new AdUserInfo(
@@ -411,7 +428,9 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
             normUser,
             $"CN={normUser},OU=Users,{baseDn}",
             groups,
-            IsEnabled: true);
+            IsEnabled: true,
+            TokenGroupsResolved: true,
+            AdminCount: localAdminCount);
 
         return Task.FromResult<AdUserInfo?>(info);
     }

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.5.2 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.5.3 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -25,6 +25,7 @@ param(
     [ValidateSet('Sqlite', 'SqlServer', 'Postgres')][string]$DatabaseProvider = 'Sqlite',
     [string]$DatabaseConnectionString = '',
     [string]$HaMasterKeyBase64 = '',
+    [string]$AdminAllowedCidrs = '',
     [switch]$ForceOverwriteMasterKey,
     [ValidateSet('Ldaps', 'LdapKerberos', 'Local')][string]$AdMode = 'Ldaps',
     [string]$DomainControllerFqdn = '',
@@ -269,7 +270,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
-        (Join-Path $repoRoot 'out\publish\server-1.5.2'),
+        (Join-Path $repoRoot 'out\publish\server-1.5.3'),
         (Join-Path $repoRoot 'out\publish\server-1.3.12'),
         (Join-Path $repoRoot 'out\publish\server-1.3.11'),
         (Join-Path $repoRoot 'out\publish\server-1.3.10'),
@@ -463,6 +464,20 @@ $configObj = @{
             AllowInvalid = $false
         }
     }
+}
+if (-not [string]::IsNullOrWhiteSpace($AdminAllowedCidrs)) {
+    $cidrList = @($AdminAllowedCidrs -split '[,;\s]+' | Where-Object { $_ })
+    foreach ($c in $cidrList) {
+        $parts = $c -split '/'
+        $ipObj = $null
+        if (-not [System.Net.IPAddress]::TryParse($parts[0], [ref]$ipObj)) { throw "Invalid IP/CIDR entry '$c' in -AdminAllowedCidrs." }
+        if ($parts.Count -eq 2) {
+            $plen = 0
+            $maxP = if ($ipObj.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) { 32 } else { 128 }
+            if (-not [int]::TryParse($parts[1], [ref]$plen) -or $plen -lt 0 -or $plen -gt $maxP) { throw "Invalid CIDR prefix in '$c' in -AdminAllowedCidrs." }
+        } elseif ($parts.Count -gt 2) { throw "Invalid CIDR entry '$c' in -AdminAllowedCidrs." }
+    }
+    if ($cidrList.Count -gt 0) { $configObj.DomainGate['AdminAllowedCidrs'] = $cidrList }
 }
 
 function Test-FixedTimeBytesEqual([byte[]]$A, [byte[]]$B) {

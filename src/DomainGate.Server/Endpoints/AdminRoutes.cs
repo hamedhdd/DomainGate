@@ -451,6 +451,7 @@ public static class AdminRoutes
             HttpContext http,
             IUserRepository users,
             IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             EnrollmentService enrollment,
             CancellationToken ct) =>
         {
@@ -458,7 +459,7 @@ public static class AdminRoutes
             var user = await users.FindByIdAsync(id, ct);
             if (user is null) return Results.NotFound();
 
-            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
             if (deny is not null) return deny;
 
             var prov = await enrollment.BeginTotpEnrollmentAsync(id, body.Label ?? "Authenticator", "DomainGate", autoConfirm: false, ct, session.Username);
@@ -483,6 +484,7 @@ public static class AdminRoutes
             HttpContext http,
             IUserRepository users,
             IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             EnrollmentService enrollment,
             CancellationToken ct) =>
         {
@@ -490,7 +492,7 @@ public static class AdminRoutes
             var user = await users.FindByIdAsync(id, ct);
             if (user is null) return Results.NotFound();
 
-            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
             if (deny is not null) return deny;
 
             bool ok = await enrollment.ConfirmTotpEnrollmentAsync(id, enrollmentId, body.Code ?? string.Empty, ct, session.Username);
@@ -527,6 +529,7 @@ public static class AdminRoutes
             HttpContext http,
             IUserRepository users,
             IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             EnrollmentService enrollment,
             CancellationToken ct) =>
         {
@@ -534,7 +537,7 @@ public static class AdminRoutes
             var user = await users.FindByIdAsync(id, ct);
             if (user is null) return Results.NotFound();
 
-            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
             if (deny is not null) return deny;
 
             try
@@ -558,6 +561,7 @@ public static class AdminRoutes
             HttpContext http,
             IUserRepository users,
             IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             EnrollmentService enrollment,
             CancellationToken ct) =>
         {
@@ -565,7 +569,7 @@ public static class AdminRoutes
             var user = await users.FindByIdAsync(id, ct);
             if (user is null) return Results.NotFound();
 
-            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
             if (deny is not null) return deny;
 
             var codes = await enrollment.GenerateRecoveryCodesAsync(id, 10, ct, session.Username);
@@ -578,6 +582,7 @@ public static class AdminRoutes
             HttpContext http,
             IUserRepository users,
             IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             EnrollmentService enrollment,
             CancellationToken ct) =>
         {
@@ -585,7 +590,7 @@ public static class AdminRoutes
             var user = await users.FindByIdAsync(id, ct);
             if (user is null) return Results.NotFound();
 
-            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
             if (deny is not null) return deny;
 
             try
@@ -913,7 +918,13 @@ public static class AdminRoutes
         "CN=Administrators,",
         "CN=Account Operators,",
         "CN=Backup Operators,",
-        "CN=Server Operators,"
+        "CN=Server Operators,",
+        "CN=Print Operators,",
+        "CN=Group Policy Creator Owners,",
+        "CN=Key Admins,",
+        "CN=Enterprise Key Admins,",
+        "CN=DnsAdmins,",
+        "CN=Cert Publishers,"
     ];
 
     private static readonly string[] PrivilegedWellKnownSids =
@@ -921,18 +932,32 @@ public static class AdminRoutes
         "S-1-5-32-544", // Administrators
         "S-1-5-32-548", // Account Operators
         "S-1-5-32-549", // Server Operators
+        "S-1-5-32-550", // Print Operators
         "S-1-5-32-551"  // Backup Operators
     ];
 
     private static readonly string[] PrivilegedDomainRidSuffixes =
     [
         "-512", // Domain Admins
+        "-517", // Cert Publishers
         "-518", // Schema Admins
-        "-519"  // Enterprise Admins
+        "-519", // Enterprise Admins
+        "-520", // Group Policy Creator Owners
+        "-526", // Key Admins
+        "-527"  // Enterprise Key Admins
     ];
 
-    private static bool IsPrivilegedAdUser(AdUserInfo adUser)
+    private static bool IsPrivilegedAdUser(AdUserInfo adUser, DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions)
     {
+        // AD SDProp marks all protected/Tier-0 accounts with adminCount=1.
+        if (adUser.AdminCount >= 1)
+            return true;
+
+        var extraGroups = (adOptions.ExtraPrivilegedGroups ?? [])
+            .Where(g => !string.IsNullOrWhiteSpace(g))
+            .Select(g => PolicyEngine.IsSidGroupTarget(g) ? g.Trim() : PolicyEngine.NormalizeDistinguishedName(g))
+            .ToArray();
+
         foreach (var g in adUser.MemberOfGroups)
         {
             if (string.IsNullOrWhiteSpace(g)) continue;
@@ -944,6 +969,12 @@ public static class AdminRoutes
                 return true;
             if (PrivilegedGroupCnPrefixes.Any(p => t.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
                 return true;
+            if (extraGroups.Length > 0)
+            {
+                string norm = PolicyEngine.IsSidGroupTarget(t) ? t : PolicyEngine.NormalizeDistinguishedName(t);
+                if (extraGroups.Any(eg => norm.Equals(eg, StringComparison.OrdinalIgnoreCase)))
+                    return true;
+            }
         }
         return false;
     }
@@ -951,12 +982,13 @@ public static class AdminRoutes
     /// <summary>
     /// Enforces least-privilege RBAC for MFA factor management:
     /// - SuperAdmin may manage any user.
-    /// - Operator may ONLY onboard unenrolled, non-break-glass, non-Tier-0 users (cannot touch already-enrolled or privileged AD accounts).
+    /// - Operator may ONLY onboard unenrolled, non-break-glass, non-Tier-0 users (cannot touch already-enrolled, adminCount=1, or privileged AD accounts).
     /// </summary>
     private static async Task<IResult?> EnforceFactorModificationRbacAsync(
         AdminSessionInfo session,
         UserAccount user,
         IActiveDirectoryService adService,
+        DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
         CancellationToken ct)
     {
         if (session.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase))
@@ -974,7 +1006,7 @@ public static class AdminRoutes
             return Results.Problem("Only SuperAdmin may manage MFA factors for break-glass accounts.", statusCode: StatusCodes.Status403Forbidden);
 
         var adUser = await adService.ResolveUserAsync(user.Domain, user.SamAccountName, ct);
-        if (adUser is null || !adUser.TokenGroupsResolved || IsPrivilegedAdUser(adUser))
+        if (adUser is null || !adUser.TokenGroupsResolved || IsPrivilegedAdUser(adUser, adOptions))
             return Results.Problem("Only SuperAdmin may manage MFA factors for privileged or unresolved AD accounts.", statusCode: StatusCodes.Status403Forbidden);
 
         return null;

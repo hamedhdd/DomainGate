@@ -66,6 +66,11 @@ public sealed class WizardInstallOptions
     public int Port { get; set; } = 8443;
     public string TlsCertThumbprint { get; set; } = string.Empty;
     public bool CreateLabSelfSignedCert { get; set; }
+    /// <summary>
+    /// Optional comma-separated IPv4/IPv6 CIDR subnets permitted to access /api/v1/admin/*
+    /// (e.g. "127.0.0.1/32,::1/128,10.0.10.0/24"). Recommended for production to block remote admin lockout DoS.
+    /// </summary>
+    public string AdminAllowedCidrs { get; set; } = string.Empty;
 
     // Database
     public string DatabaseProvider { get; set; } = "Sqlite"; // Sqlite | SqlServer | Postgres

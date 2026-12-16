@@ -2,6 +2,18 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.5.3] - 2026-12-16
+
+### Security
+- **Comprehensive Tier-0 Privileged Account Detection (`Contracts.cs`, `LdapActiveDirectoryService.cs`, `AdminRoutes.cs`):**
+  - Queried AD `adminCount` (`adminCount >= 1` immediately flags all SDProp-protected accounts as SuperAdmin-only).
+  - Expanded built-in Tier-0 groups blocked from `Operator` modification to include `Print Operators` (`S-1-5-32-550`), `Group Policy Creator Owners` (`-520`), `Key Admins` (`-526`), `Enterprise Key Admins` (`-527`), `Cert Publishers` (`-517`), and `DnsAdmins`, plus configurable `ActiveDirectory:ExtraPrivilegedGroups` (SIDs or full DNs) for custom Tier-0 / DomainGate admin groups.
+- **Fail-Closed `DomainGate:AdminAllowedCidrs` & Setup Integration (`AdminSessionStore.cs`, `WizardModels.cs`, `SetupSteps.cs`, `MainWindow.xaml`, `Install-DomainGateDC.ps1`, `README.md`, `DEPLOYMENT_GUIDE.md`):**
+  - Server now refuses to start (`InvalidOperationException`) if `DomainGate:AdminAllowedCidrs` is configured with any invalid entry or zero valid CIDRs—preventing typos from silently leaving `/api/v1/admin/*` open.
+  - Added `AdminAllowedCidrs` configuration and validation to both the WPF Setup Wizard and `Install-DomainGateDC.ps1` (`-AdminAllowedCidrs`) and documented it in the README and Deployment Guide.
+- **Preserved Live Admin Sessions During External Login Lockout (`AdminSessionStore.cs`):** Removed `LockoutUntilUtc` from per-request session invalidation in `AdminAuthEndpointFilter` so 5 external wrong-password guesses lock out new logins (`423`) without terminating an already-authenticated admin's live session (while keeping instant revocation on disable, role change, and MFA reset).
+- Added regression tests covering malformed CIDR startup fail-closed, live session survival under external lockout, and `DnsAdmins`/`Print Operators` Operator blocking (`50/50` `.NET` tests passing).
+
 ## [1.5.2] - 2026-12-16
 
 ### Security

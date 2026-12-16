@@ -252,7 +252,10 @@
                 <ComboBox x:Name="CertCombo" DisplayMemberPath="DisplaySummary" Margin="0,0,0,10"/>
 
                 <CheckBox x:Name="CreateLabCertCheck" Content="Generate a lab-only self-signed ECDSA P-256 certificate (dev/test environments only)"/>
-                <TextBlock Text="Production forests should enroll a Web Server certificate from Active Directory Certificate Services (AD CS)." FontSize="12" Foreground="{StaticResource TextMuted}" Margin="22,0,0,0"/>
+                <TextBlock Text="Production forests should enroll a Web Server certificate from Active Directory Certificate Services (AD CS)." FontSize="12" Foreground="{StaticResource TextMuted}" Margin="22,0,0,10"/>
+
+                <TextBlock Text="Admin Console allowed management CIDRs (recommended; e.g. 127.0.0.1/32,::1/128,10.0.10.0/24 — blank allows all)" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="AdminAllowedCidrsBox" FontFamily="Cascadia Mono, Consolas"/>
               </StackPanel>
             </Border>
 

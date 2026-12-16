@@ -237,6 +237,7 @@ public partial class MainWindow : Window
             Port = int.TryParse(HttpsPortBox.Text.Trim(), out int port) ? port : 8443,
             TlsCertThumbprint = generateLabCert ? string.Empty : (selectedCert?.Thumbprint ?? string.Empty),
             CreateLabSelfSignedCert = generateLabCert,
+            AdminAllowedCidrs = AdminAllowedCidrsBox.Text.Trim(),
             DatabaseProvider = (DbProviderCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Sqlite",
             DatabaseConnectionString = DbConnStrBox.Text.Trim(),
             HaMasterKeyBase64 = haKey,
@@ -272,6 +273,7 @@ public partial class MainWindow : Window
         sb.AppendLine($"Install Directory : {opt.InstallDirectory}");
         sb.AppendLine($"AD Integration    : {opt.AdMode} ({opt.DomainControllerFqdn}:{opt.LdapsPort}, {opt.NetBiosDomain} / {opt.BaseDn})");
         sb.AppendLine($"TLS Certificate   : {(string.IsNullOrWhiteSpace(opt.TlsCertThumbprint) ? (opt.CreateLabSelfSignedCert ? "Generate Lab ECDSA P-256" : "MISSING") : opt.TlsCertThumbprint)}");
+        sb.AppendLine($"Admin Allowlist   : {(string.IsNullOrWhiteSpace(opt.AdminAllowedCidrs) ? "Unrestricted (set DomainGate:AdminAllowedCidrs for production)" : opt.AdminAllowedCidrs)}");
         sb.AppendLine($"Database          : {opt.DatabaseProvider}");
         sb.AppendLine($"HA Cluster Key    : {(string.IsNullOrWhiteSpace(opt.HaMasterKeyBase64) ? "Single-node auto-generated DPAPI (data\\master.key.dpapi)" : "Supplied 32-byte key -> DPAPI sealed in data\\master.key.dpapi")}");
         sb.AppendLine($"Windows Service   : {(opt.InstallWindowsService ? $"{opt.ServiceName} ({opt.ServiceAccount})" : "Skipped")}");

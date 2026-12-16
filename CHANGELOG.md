@@ -2,6 +2,14 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.5.6] - 2026-12-16
+
+### Fixed
+- **XAML LogonUI Owner Window Resolution for QR Modal (`QrModalWindow.h`, `QrModalWindow.cpp`, `DomainGateCredential.cpp`):**
+  - On Windows 10/11/Server 2025 XAML `LogonUI.exe`, `ICredentialProviderCredentialEvents::OnCreatingWindow(&hwndOwner)` frequently returns `E_NOTIMPL` or `NULL`, which previously prevented `ShowQrEnrollmentModal` from opening.
+  - Added `ResolveLogonOwnerWindow(hwndFromEvents)` to fall back to enumerating the visible top-level window belonging to the current `LogonUI.exe` / `CredentialUIBroker.exe` / `consent.exe` process (never in headless test hosts) so the owned QR dialog reliably inherits LogonUI's secure Winlogon Z-order band.
+  - Raised the validated QR matrix size ceiling from `65` to `177` (full QR v1–v40 range) and tightened extra quiet-zone padding since QRCoder already emits a 4-module quiet zone.
+
 ## [1.5.5] - 2026-12-16
 
 ### Fixed

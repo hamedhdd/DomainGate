@@ -19,6 +19,14 @@ namespace DomainGate {
 ///
 /// Returns true if the modal window was created and shown to the user; false if hwndOwner is null
 /// or window creation failed (caller should fall back to text-only status prompt).
+/// Resolves the best owner HWND for displaying a QR enrollment dialog above LogonUI / CredUI.
+/// Prefers the HWND from ICredentialProviderCredentialEvents::OnCreatingWindow when non-null;
+/// on Windows 10/11/Server 2025 XAML LogonUI (where OnCreatingWindow often returns E_NOTIMPL or NULL),
+/// locates the visible top-level window belonging to the current LogonUI/CredUI host process so the
+/// owned popup inherits LogonUI's secure Winlogon Z-order band.
+/// Returns nullptr in headless/test hosts so automated COM tests never block on UI.
+HWND ResolveLogonOwnerWindow(HWND hwndFromEvents) noexcept;
+
 bool ShowQrEnrollmentModal(
     HWND hwndOwner,
     const std::wstring& accountLabel,

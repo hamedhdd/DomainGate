@@ -81,8 +81,44 @@ int QueryEffectiveDpi(HWND hwnd) noexcept {
     return dpi;
 }
 
+bool IsInteractiveLogonHostProcess() noexcept {
+    wchar_t path[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? (base + 1) : path;
+    return _wcsicmp(base, L"LogonUI.exe") == 0
+        || _wcsicmp(base, L"CredentialUIBroker.exe") == 0
+        || _wcsicmp(base, L"consent.exe") == 0;
+}
+
+struct EnumOwnerSearch {
+    DWORD pid = 0;
+    HWND bestVisible = nullptr;
+    HWND bestAny = nullptr;
+};
+
+BOOL CALLBACK EnumProcessWindowsProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<EnumOwnerSearch*>(lParam);
+    if (!ctx) return FALSE;
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid != ctx->pid) return TRUE;
+
+    RECT rc{};
+    const bool hasSize = GetWindowRect(hwnd, &rc) && ((rc.right - rc.left) >= 200) && ((rc.bottom - rc.top) >= 200);
+    if (IsWindowVisible(hwnd) && hasSize) {
+        ctx->bestVisible = hwnd;
+        return FALSE; // Found primary LogonUI/CoreWindow
+    }
+    if (!ctx->bestAny && hasSize) {
+        ctx->bestAny = hwnd;
+    }
+    return TRUE;
+}
+
 bool ValidateQrMatrix(int qrSize, const std::string& qrModules) noexcept {
-    if (qrSize < 21 || qrSize > 65) return false;
+    if (qrSize < 21 || qrSize > 177) return false;
     const size_t expected = static_cast<size_t>(qrSize) * static_cast<size_t>(qrSize);
     if (qrModules.size() != expected) return false;
     for (char c : qrModules) {
@@ -141,9 +177,9 @@ void PaintQrModal(HWND hwnd, const QrModalState& st) noexcept {
     RECT rcQrCard{ cardLeft, y, cardLeft + cardSize, y + cardSize };
     FillRect(hdc, &rcQrCard, st.hWhiteBrush);
 
-    // Draw razor-sharp integer-scaled QR modules with 4-module quiet zone on all sides
-    constexpr int kQuietModules = 4;
-    const int totalModules = st.qrSize + (kQuietModules * 2);
+    // Draw razor-sharp integer-scaled QR modules (QRCoder ModuleMatrix already includes a 4-module quiet zone)
+    constexpr int kExtraPaddingModules = 1;
+    const int totalModules = st.qrSize + (kExtraPaddingModules * 2);
     const int cellPx = (std::max)(2, cardSize / totalModules);
     const int qrPx = cellPx * st.qrSize;
     const int qrLeft = cardLeft + (cardSize - qrPx) / 2;
@@ -245,6 +281,29 @@ LRESULT CALLBACK QrModalWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 } // namespace
 
+HWND ResolveLogonOwnerWindow(HWND hwndFromEvents) noexcept {
+    if (hwndFromEvents && IsWindow(hwndFromEvents)) {
+        return hwndFromEvents;
+    }
+    if (!IsInteractiveLogonHostProcess()) {
+        return nullptr;
+    }
+    EnumOwnerSearch search{};
+    search.pid = GetCurrentProcessId();
+    EnumWindows(EnumProcessWindowsProc, reinterpret_cast<LPARAM>(&search));
+    if (search.bestVisible && IsWindow(search.bestVisible)) {
+        return search.bestVisible;
+    }
+    if (search.bestAny && IsWindow(search.bestAny)) {
+        return search.bestAny;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg && IsWindow(fg)) {
+        return fg;
+    }
+    return nullptr;
+}
+
 bool ShowQrEnrollmentModal(
     HWND hwndOwner,
     const std::wstring& accountLabel,
@@ -252,7 +311,11 @@ bool ShowQrEnrollmentModal(
     const std::string& qrModules,
     const std::wstring& groupedManualKey) noexcept
 {
-    if (!hwndOwner || !IsWindow(hwndOwner) || !ValidateQrMatrix(qrSize, qrModules)) {
+    if (!ValidateQrMatrix(qrSize, qrModules)) {
+        return false;
+    }
+    hwndOwner = ResolveLogonOwnerWindow(hwndOwner);
+    if (!hwndOwner && !IsInteractiveLogonHostProcess()) {
         return false;
     }
 

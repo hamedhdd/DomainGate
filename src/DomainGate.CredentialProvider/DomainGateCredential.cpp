@@ -26,7 +26,7 @@ struct PushPollContext {
 /// The QR matrix is centered inside a 176x176 inscribed square so all 3 finder patterns
 /// remain 100% intact even when Windows LogonUI applies a circular avatar crop to CPFT_TILE_IMAGE.
 HBITMAP CreateQrDibBitmap(int qrSize, const std::string& qrModules) noexcept {
-    if (qrSize < 21 || qrSize > 65) return nullptr;
+    if (qrSize < 21 || qrSize > 177) return nullptr;
     const size_t expected = static_cast<size_t>(qrSize) * static_cast<size_t>(qrSize);
     if (qrModules.size() != expected) return nullptr;
     for (char c : qrModules) {
@@ -663,10 +663,9 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             bool modalShown = false;
             if (ev) {
                 HWND hwndOwner = nullptr;
-                if (SUCCEEDED(ev->OnCreatingWindow(&hwndOwner)) && hwndOwner) {
-                    std::wstring accountLabel = domain.empty() ? user : (domain + L"\\" + user);
-                    modalShown = ShowQrEnrollmentModal(hwndOwner, accountLabel, pendingQrSize, pendingQrModules, pendingGroupedKey.str());
-                }
+                (void)ev->OnCreatingWindow(&hwndOwner);
+                std::wstring accountLabel = domain.empty() ? user : (domain + L"\\" + user);
+                modalShown = ShowQrEnrollmentModal(hwndOwner, accountLabel, pendingQrSize, pendingQrModules, pendingGroupedKey.str());
                 ev->SetFieldInteractiveState(this, FID_MFA_CODE, CPFIS_FOCUSED);
                 ev->Release();
             }
@@ -798,12 +797,12 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
                     ev->SetFieldString(this, FID_MFA_CODE, L"");
 
                     // Windows 10/11/Server 2025 LogonUI ignores CPFT_TILE_IMAGE on user-bound tiles,
-                    // so display a crisp, uncropped square QR modal owned by LogonUI's Winlogon window.
+                    // and OnCreatingWindow often returns E_NOTIMPL or NULL on XAML LogonUI;
+                    // ShowQrEnrollmentModal resolves LogonUI's own top-level HWND automatically.
                     HWND hwndOwner = nullptr;
-                    if (SUCCEEDED(ev->OnCreatingWindow(&hwndOwner)) && hwndOwner) {
-                        std::wstring accountLabel = domain.empty() ? user : (domain + L"\\" + user);
-                        modalShown = ShowQrEnrollmentModal(hwndOwner, accountLabel, eb.qrSize, eb.qrModules, groupedKey);
-                    }
+                    (void)ev->OnCreatingWindow(&hwndOwner);
+                    std::wstring accountLabel = domain.empty() ? user : (domain + L"\\" + user);
+                    modalShown = ShowQrEnrollmentModal(hwndOwner, accountLabel, eb.qrSize, eb.qrModules, groupedKey);
 
                     ev->SetFieldInteractiveState(this, FID_MFA_CODE, CPFIS_FOCUSED);
                     ev->Release();

@@ -31,6 +31,9 @@ struct PendingEnrollmentState {
     std::wstring domain;
     std::wstring username;
     std::wstring scenario;
+    int qrSize = 0;
+    std::string qrModules;
+    SecureWString groupedManualKey;
     HBITMAP qrBitmap = nullptr;
 
     void Clear() noexcept {
@@ -38,6 +41,12 @@ struct PendingEnrollmentState {
         domain.clear();
         username.clear();
         scenario.clear();
+        qrSize = 0;
+        if (!qrModules.empty()) {
+            SecureZeroMemory(qrModules.data(), qrModules.size());
+            qrModules.clear();
+        }
+        groupedManualKey.scrub();
         if (qrBitmap) {
             DeleteObject(qrBitmap);
             qrBitmap = nullptr;

@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.5.5] - 2026-12-16
+
+### Fixed
+- **Visible First-Login QR Code on Windows 10/11/Server 2025 LogonUI (`QrModalWindow.h`, `QrModalWindow.cpp`, `DomainGateCredential.h`, `DomainGateCredential.cpp`, `build-native.ps1`):**
+  - Windows 10/11/Server 2025 XAML LogonUI ignores `CPFT_TILE_IMAGE` on user-bound credential tiles (`ICredentialProviderCredential2::GetUserSid`), causing the top circular user silhouette to remain unchanged during first-time enrollment.
+  - Added a dedicated, DPI-aware native Win32 QR enrollment dialog (`ShowQrEnrollmentModal`) owned by LogonUI's `ICredentialProviderCredentialEvents::OnCreatingWindow` handle so it inherits LogonUI's secure Winlogon Z-order band and renders an uncropped, high-contrast square QR code with a 4-module white quiet zone, manual Base32 setup key, and a **Continue** button.
+  - Skipped the redundant intermediate LogonUI `OK` screen once the QR modal closes, returning focus directly to the 6-digit code box.
+  - Added instant QR re-open: pressing Enter with an empty code box while enrollment is pending re-displays the QR modal.
+  - Hardened the modal with a 5-minute auto-close timer, a 500ms owner-window watchdog (closes automatically if LogonUI exits or RDP disconnects), and `SecureZeroMemory` scrubbing of the QR matrix and manual key on close.
+
 ## [1.5.4] - 2026-12-16
 
 ### Fixed

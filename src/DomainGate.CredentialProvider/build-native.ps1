@@ -22,6 +22,7 @@ $harnessDir = Join-Path $repoRoot "tests\DomainGate.CpTestHarness"
 $cpSources = @(
     "Config.cpp",
     "AuthHttpClient.cpp",
+    "QrModalWindow.cpp",
     "DomainGateFilter.cpp",
     "DomainGateCredential.cpp",
     "DomainGateProvider.cpp",

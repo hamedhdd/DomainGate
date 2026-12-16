@@ -1,6 +1,7 @@
 #include "DomainGateCredential.h"
 #include "DomainGateFilter.h"
 #include "AuthHttpClient.h"
+#include "QrModalWindow.h"
 #include "Guids.h"
 #include <algorithm>
 #include <chrono>
@@ -602,6 +603,9 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
         std::wstring scenario = ScenarioToApiString();
         SecureWString password, mfaCode, pushDecisionToken;
         std::wstring pendingEnrollId;
+        int pendingQrSize = 0;
+        std::string pendingQrModules;
+        SecureWString pendingGroupedKey;
         bool hasMatchingPush = false;
         bool hasMatchingPendingEnroll = false;
         {
@@ -615,6 +619,9 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             }
             if (_pendingEnrollment.Matches(domain, user, scenario)) {
                 pendingEnrollId = _pendingEnrollment.enrollmentId;
+                pendingQrSize = _pendingEnrollment.qrSize;
+                pendingQrModules = _pendingEnrollment.qrModules;
+                pendingGroupedKey.assign(_pendingEnrollment.groupedManualKey.str());
                 hasMatchingPendingEnroll = true;
             }
         }
@@ -645,7 +652,32 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
         AuthHttpClient client(_cfg);
         bool mfaSatisfied = false;
 
-        if (hasMatchingPendingEnroll && !mfaCode.empty()) {
+        if (hasMatchingPendingEnroll && mfaCode.empty()) {
+            // Re-open the QR modal if the user pressed Enter with an empty code box
+            ICredentialProviderCredentialEvents* ev = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                ev = _events;
+                if (ev) ev->AddRef();
+            }
+            bool modalShown = false;
+            if (ev) {
+                HWND hwndOwner = nullptr;
+                if (SUCCEEDED(ev->OnCreatingWindow(&hwndOwner)) && hwndOwner) {
+                    std::wstring accountLabel = domain.empty() ? user : (domain + L"\\" + user);
+                    modalShown = ShowQrEnrollmentModal(hwndOwner, accountLabel, pendingQrSize, pendingQrModules, pendingGroupedKey.str());
+                }
+                ev->SetFieldInteractiveState(this, FID_MFA_CODE, CPFIS_FOCUSED);
+                ev->Release();
+            }
+            if (!pendingQrModules.empty()) SecureZeroMemory(pendingQrModules.data(), pendingQrModules.size());
+            if (!modalShown) {
+                if (ppszOptionalStatusText) AllocCoTaskString(L"Enter the 6-digit code from your authenticator app to finish 2FA setup.", ppszOptionalStatusText);
+                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_WARNING;
+            }
+            return S_OK;
+        } else if (hasMatchingPendingEnroll && !mfaCode.empty()) {
+            if (!pendingQrModules.empty()) SecureZeroMemory(pendingQrModules.data(), pendingQrModules.size());
             EnrollConfirmResponse conf = client.ConfirmTotpEnrollment(domain, user, pendingEnrollId, mfaCode, scenario);
             if (!conf.networkUnreachable && conf.succeeded && !conf.decisionToken.empty()) {
                 SecureWString enrollToken(conf.decisionToken);
@@ -728,12 +760,11 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
 
                 HBITMAP qrBmp = CreateQrDibBitmap(eb.qrSize, eb.qrModules);
                 std::wstring groupedKey = FormatBase32Groups(eb.base32Secret.str());
-                std::wstring prompt = L"First-time 2FA setup: Scan the QR code above with your Authenticator app";
+                std::wstring prompt = L"Enter the 6-digit code from your Authenticator app and press Enter. (Leave blank + Enter to re-open QR";
                 if (!groupedKey.empty()) {
-                    prompt += L" (or enter key: " + groupedKey + L")";
+                    prompt += L" | Key: " + groupedKey;
                 }
-                prompt += L", then type the 6-digit code and press Enter.";
-                if (!groupedKey.empty()) SecureZeroMemory(groupedKey.data(), groupedKey.size() * sizeof(wchar_t));
+                prompt += L")";
 
                 ICredentialProviderCredentialEvents* ev = nullptr;
                 HBITMAP bmpForEvent = nullptr;
@@ -744,6 +775,9 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
                     _pendingEnrollment.domain = domain;
                     _pendingEnrollment.username = user;
                     _pendingEnrollment.scenario = scenario;
+                    _pendingEnrollment.qrSize = eb.qrSize;
+                    _pendingEnrollment.qrModules = eb.qrModules;
+                    _pendingEnrollment.groupedManualKey.assign(groupedKey);
                     _pendingEnrollment.qrBitmap = qrBmp;
                     _statusText = prompt;
                     ev = _events;
@@ -752,6 +786,8 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
                         bmpForEvent = static_cast<HBITMAP>(CopyImage(qrBmp, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
                     }
                 }
+
+                bool modalShown = false;
                 if (ev) {
                     if (bmpForEvent) {
                         ev->SetFieldBitmap(this, FID_QR_BITMAP, bmpForEvent);
@@ -760,14 +796,31 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
                     }
                     ev->SetFieldString(this, FID_SMALL_TEXT, prompt.c_str());
                     ev->SetFieldString(this, FID_MFA_CODE, L"");
+
+                    // Windows 10/11/Server 2025 LogonUI ignores CPFT_TILE_IMAGE on user-bound tiles,
+                    // so display a crisp, uncropped square QR modal owned by LogonUI's Winlogon window.
+                    HWND hwndOwner = nullptr;
+                    if (SUCCEEDED(ev->OnCreatingWindow(&hwndOwner)) && hwndOwner) {
+                        std::wstring accountLabel = domain.empty() ? user : (domain + L"\\" + user);
+                        modalShown = ShowQrEnrollmentModal(hwndOwner, accountLabel, eb.qrSize, eb.qrModules, groupedKey);
+                    }
+
                     ev->SetFieldInteractiveState(this, FID_MFA_CODE, CPFIS_FOCUSED);
                     ev->Release();
                 } else if (bmpForEvent) {
                     DeleteObject(bmpForEvent);
                 }
 
-                if (ppszOptionalStatusText) AllocCoTaskString(L"Scan the QR code above and enter the 6-digit code to finish 2FA setup.", ppszOptionalStatusText);
-                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
+                if (!groupedKey.empty()) SecureZeroMemory(groupedKey.data(), groupedKey.size() * sizeof(wchar_t));
+                if (!eb.qrModules.empty()) SecureZeroMemory(eb.qrModules.data(), eb.qrModules.size());
+
+                // Only show LogonUI's intermediate OK screen when the QR modal could not be displayed
+                // (e.g., headless COM harness). When the user just closed the QR modal, return straight
+                // to the focused 6-digit code input box.
+                if (!modalShown) {
+                    if (ppszOptionalStatusText) AllocCoTaskString(L"Enter the setup key into your authenticator app and type the 6-digit code to finish 2FA setup.", ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
+                }
                 if (!prompt.empty()) SecureZeroMemory(prompt.data(), prompt.size() * sizeof(wchar_t));
                 return S_OK;
             } else if (policy.decision == L"Deny") {

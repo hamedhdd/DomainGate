@@ -35,7 +35,7 @@ $exeOut     = Join-Path $testDir "DomainGate.CpTestHarness.exe"
 $harnessSrc = Join-Path $harnessDir "main.cpp"
 
 $optFlag = if ($Configuration -eq "Debug") { "/Od /Zi /MDd" } else { "/O2 /MD" }
-$libs = "ole32.lib shlwapi.lib secur32.lib winhttp.lib crypt32.lib bcrypt.lib advapi32.lib user32.lib propsys.lib credui.lib"
+$libs = "ole32.lib shlwapi.lib secur32.lib winhttp.lib crypt32.lib bcrypt.lib advapi32.lib user32.lib gdi32.lib propsys.lib credui.lib"
 
 $cmd = @"
 call "$vcvars" >nul

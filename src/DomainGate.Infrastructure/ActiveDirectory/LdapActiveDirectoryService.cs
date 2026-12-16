@@ -79,15 +79,13 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
         return Task.Run(() => QueryLdaps(domain, username), ct);
     }
 
-    private AdUserInfo? QueryLdaps(string domain, string username)
+    public Task<IReadOnlyList<AdUserSummary>> SearchUsersAsync(string? query, int maxResults = 25, CancellationToken ct = default)
     {
-        // Reject local machine accounts or foreign/untrusted domains instead of matching them against our AD domain.
-        if (!_options.IsManagedDomain(domain))
-        {
-            _logger.LogWarning("Rejected AD lookup for unmanaged domain '{Domain}'.", LogSanitizer.NormalizeDomain(domain));
-            return null;
-        }
+        return Task.Run(() => SearchLdapUsers(query, maxResults), ct);
+    }
 
+    private LdapConnection CreateBoundConnection()
+    {
         bool useTls = !_options.Mode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase);
 
         if (string.IsNullOrWhiteSpace(_options.DomainController) || string.IsNullOrWhiteSpace(_options.BaseDn))
@@ -98,7 +96,7 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
 
         var authType = useTls ? AuthType.Negotiate : AuthType.Kerberos;
         var identifier = new LdapDirectoryIdentifier(_options.DomainController, _options.Port, fullyQualifiedDnsHostName: true, connectionless: false);
-        using var connection = _options.UseKerberosServiceAccount || string.IsNullOrWhiteSpace(_options.BindUsername)
+        var connection = _options.UseKerberosServiceAccount || string.IsNullOrWhiteSpace(_options.BindUsername)
             ? new LdapConnection(identifier) { AuthType = authType }
             : new LdapConnection(identifier, new NetworkCredential(_options.BindUsername, _options.BindPassword), authType);
 
@@ -119,6 +117,91 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
         connection.Timeout = TimeSpan.FromSeconds(5);
 
         connection.Bind();
+        return connection;
+    }
+
+    private IReadOnlyList<AdUserSummary> SearchLdapUsers(string? query, int maxResults)
+    {
+        int limit = Math.Clamp(maxResults, 1, 50);
+        string trimmed = (query ?? string.Empty).Trim();
+        if (trimmed.Length > 64)
+            trimmed = trimmed[..64];
+
+        using var connection = CreateBoundConnection();
+
+        string filter;
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            // Exclude computer accounts and built-in krbtgt service account
+            filter = "(&(objectCategory=person)(objectClass=user)(!(sAMAccountName=krbtgt)))";
+        }
+        else
+        {
+            string escaped = EscapeLdapFilterValue(trimmed);
+            filter = $"(&(objectCategory=person)(objectClass=user)(!(sAMAccountName=krbtgt))(|(sAMAccountName=*{escaped}*)(displayName=*{escaped}*)(userPrincipalName=*{escaped}*)))";
+        }
+
+        var searchRequest = new SearchRequest(
+            _options.BaseDn,
+            filter,
+            SearchScope.Subtree,
+            "sAMAccountName", "userPrincipalName", "displayName", "userAccountControl");
+        searchRequest.SizeLimit = limit;
+        searchRequest.TimeLimit = TimeSpan.FromSeconds(5);
+
+        SearchResponse response;
+        try
+        {
+            response = (SearchResponse)connection.SendRequest(searchRequest);
+        }
+        catch (DirectoryOperationException ex) when (ex.Response is SearchResponse partial)
+        {
+            // AD SizeLimitExceeded returns partial entries up to SizeLimit cleanly
+            response = partial;
+        }
+
+        string canonicalDomain = LogSanitizer.NormalizeDomain(_options.DefaultDomain);
+        var results = new List<AdUserSummary>(response.Entries.Count);
+        foreach (SearchResultEntry entry in response.Entries)
+        {
+            string? sam = GetSingleAttr(entry, "sAMAccountName");
+            if (string.IsNullOrWhiteSpace(sam) || sam.EndsWith('$'))
+                continue;
+
+            string? upn = GetSingleAttr(entry, "userPrincipalName");
+            string display = GetSingleAttr(entry, "displayName") ?? sam;
+            bool isEnabled = true;
+            if (int.TryParse(GetSingleAttr(entry, "userAccountControl"), out int uac))
+            {
+                const int ACCOUNTDISABLE = 0x0002;
+                isEnabled = (uac & ACCOUNTDISABLE) == 0;
+            }
+
+            results.Add(new AdUserSummary(
+                canonicalDomain,
+                sam.ToLowerInvariant(),
+                upn,
+                display,
+                isEnabled));
+        }
+
+        return results
+            .OrderByDescending(u => u.IsEnabled)
+            .ThenBy(u => u.SamAccountName, StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .ToList();
+    }
+
+    private AdUserInfo? QueryLdaps(string domain, string username)
+    {
+        // Reject local machine accounts or foreign/untrusted domains instead of matching them against our AD domain.
+        if (!_options.IsManagedDomain(domain))
+        {
+            _logger.LogWarning("Rejected AD lookup for unmanaged domain '{Domain}'.", LogSanitizer.NormalizeDomain(domain));
+            return null;
+        }
+
+        using var connection = CreateBoundConnection();
 
         string escapedUser = EscapeLdapFilterValue(username);
         string filter = $"(&(objectCategory=person)(objectClass=user)(|(sAMAccountName={escapedUser})(userPrincipalName={escapedUser})))";
@@ -331,5 +414,28 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
             IsEnabled: true);
 
         return Task.FromResult<AdUserInfo?>(info);
+    }
+
+    public Task<IReadOnlyList<AdUserSummary>> SearchUsersAsync(string? query, int maxResults = 25, CancellationToken ct = default)
+    {
+        string dom = LogSanitizer.NormalizeDomain(_options.DefaultDomain);
+        string dns = string.IsNullOrWhiteSpace(_options.DnsDomainName) ? $"{dom.ToLowerInvariant()}.local" : _options.DnsDomainName.ToLowerInvariant();
+        var sample = new[]
+        {
+            new AdUserSummary(dom, "administrator", $"administrator@{dns}", "Administrator", true),
+            new AdUserSummary(dom, "alice", $"alice@{dns}", "Alice Example", true),
+            new AdUserSummary(dom, "bob", $"bob@{dns}", "Bob Example", true),
+            new AdUserSummary(dom, "jdoe", $"jdoe@{dns}", "Jane Doe", true)
+        };
+
+        string q = (query ?? string.Empty).Trim();
+        var filtered = string.IsNullOrEmpty(q)
+            ? sample
+            : sample.Where(u =>
+                u.SamAccountName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                u.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                (u.UserPrincipalName?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false));
+
+        return Task.FromResult<IReadOnlyList<AdUserSummary>>(filtered.Take(Math.Clamp(maxResults, 1, 50)).ToList());
     }
 }

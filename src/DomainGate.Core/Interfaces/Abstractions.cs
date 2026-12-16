@@ -52,6 +52,8 @@ public interface IMfaFactorProvider
 public interface IActiveDirectoryService
 {
     Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default);
+    Task<IReadOnlyList<AdUserSummary>> SearchUsersAsync(string? query, int maxResults = 25, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<AdUserSummary>>([]);
 }
 
 /// <summary>

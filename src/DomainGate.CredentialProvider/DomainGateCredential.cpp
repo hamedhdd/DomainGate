@@ -20,6 +20,77 @@ struct PushPollContext {
     std::wstring scenario;
     uint64_t generation;
 };
+
+/// Renders a validated '0'/'1' QR module matrix into a 256x256 32-bit BGRA DIB.
+/// The QR matrix is centered inside a 176x176 inscribed square so all 3 finder patterns
+/// remain 100% intact even when Windows LogonUI applies a circular avatar crop to CPFT_TILE_IMAGE.
+HBITMAP CreateQrDibBitmap(int qrSize, const std::string& qrModules) noexcept {
+    if (qrSize < 21 || qrSize > 65) return nullptr;
+    const size_t expected = static_cast<size_t>(qrSize) * static_cast<size_t>(qrSize);
+    if (qrModules.size() != expected) return nullptr;
+    for (char c : qrModules) {
+        if (c != '0' && c != '1') return nullptr;
+    }
+
+    constexpr int kCanvas = 256;
+    constexpr int kSafeInner = 176; // 176 / sqrt(2) = 124.45 < 128 radius
+    const int cellPx = (std::max)(2, kSafeInner / qrSize);
+    const int qrPx = cellPx * qrSize;
+    if (qrPx > kCanvas) return nullptr;
+    const int offset = (kCanvas - qrPx) / 2;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kCanvas;
+    bmi.bmiHeader.biHeight = -kCanvas; // top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hBmp || !bits) {
+        if (hBmp) DeleteObject(hBmp);
+        return nullptr;
+    }
+
+    auto* pixels = static_cast<uint32_t*>(bits);
+    constexpr uint32_t kWhite = 0xFFFFFFFFu;
+    constexpr uint32_t kBlack = 0xFF000000u;
+    std::fill(pixels, pixels + (static_cast<size_t>(kCanvas) * static_cast<size_t>(kCanvas)), kWhite);
+
+    for (int my = 0; my < qrSize; ++my) {
+        for (int mx = 0; mx < qrSize; ++mx) {
+            if (qrModules[static_cast<size_t>(my) * static_cast<size_t>(qrSize) + static_cast<size_t>(mx)] != '1') {
+                continue;
+            }
+            const int baseY = offset + my * cellPx;
+            const int baseX = offset + mx * cellPx;
+            for (int dy = 0; dy < cellPx; ++dy) {
+                const int py = baseY + dy;
+                if (py < 0 || py >= kCanvas) continue;
+                uint32_t* row = pixels + (static_cast<size_t>(py) * static_cast<size_t>(kCanvas));
+                for (int dx = 0; dx < cellPx; ++dx) {
+                    const int px = baseX + dx;
+                    if (px >= 0 && px < kCanvas) {
+                        row[px] = kBlack;
+                    }
+                }
+            }
+        }
+    }
+    return hBmp;
+}
+
+std::wstring FormatBase32Groups(const std::wstring& secret) {
+    std::wstring out;
+    out.reserve(secret.size() + (secret.size() / 4));
+    for (size_t i = 0; i < secret.size(); ++i) {
+        if (i > 0 && (i % 4) == 0) out.push_back(L' ');
+        out.push_back(secret[i]);
+    }
+    return out;
+}
 } // namespace
 
 DomainGateCredential::DomainGateCredential(
@@ -39,8 +110,8 @@ DomainGateCredential::DomainGateCredential(
       _remotePasswordIsCredProtected(remotePreAuthOnly && remotePasswordIsCredProtected),
       _username(qualifiedUserName),
       _statusText(remotePreAuthOnly
-          ? L"Signed in via RDP. Enter your 6-digit TOTP code, click Send Push Approval, or press Enter if exempt."
-          : L"Enter your password and 6-digit TOTP code, or choose Send Push Approval.")
+          ? L"Signed in via RDP. Enter your 6-digit TOTP code, click Send Push Approval, or press Enter for first-time setup / if exempt."
+          : L"Enter your password and 6-digit TOTP code, or leave code blank for first-time QR setup.")
 {
     if (!preAuthPassword.empty()) {
         _password.assign(preAuthPassword);
@@ -58,6 +129,7 @@ DomainGateCredential::~DomainGateCredential() noexcept {
     _password.scrub();
     _mfaCode.scrub();
     _approvedPush.Clear();
+    _pendingEnrollment.Clear();
     DllRelease();
 }
 
@@ -118,6 +190,7 @@ IFACEMETHODIMP DomainGateCredential::SetDeselected() noexcept {
     CancelActivePushNonBlocking();
     std::lock_guard<std::mutex> lock(_mutex);
     _approvedPush.Clear();
+    _pendingEnrollment.Clear();
     return S_OK;
 }
 
@@ -131,10 +204,12 @@ IFACEMETHODIMP DomainGateCredential::GetFieldState(
 
     bool remotePreAuthOnly = false;
     bool hasUserSid = false;
+    bool hasQrBitmap = false;
     {
         std::lock_guard<std::mutex> lock(_mutex);
         remotePreAuthOnly = _remotePreAuthOnly;
         hasUserSid = !_userSid.empty();
+        hasQrBitmap = (_pendingEnrollment.qrBitmap != nullptr);
     }
 
     switch (dwFieldID) {
@@ -154,11 +229,14 @@ IFACEMETHODIMP DomainGateCredential::GetFieldState(
             return S_OK;
         case FID_MFA_CODE:
             *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
-            *pcpfis = remotePreAuthOnly ? CPFIS_FOCUSED : CPFIS_NONE;
+            *pcpfis = (remotePreAuthOnly || hasQrBitmap) ? CPFIS_FOCUSED : CPFIS_NONE;
             return S_OK;
         case FID_SEND_PUSH_LINK:
         case FID_SUBMIT:
             *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
+            return S_OK;
+        case FID_QR_BITMAP:
+            *pcpfs = hasQrBitmap ? CPFS_DISPLAY_IN_SELECTED_TILE : CPFS_HIDDEN;
             return S_OK;
         default:
             return E_INVALIDARG;
@@ -183,9 +261,20 @@ IFACEMETHODIMP DomainGateCredential::GetStringValue(DWORD dwFieldID, PWSTR* ppsz
     }
 }
 
-IFACEMETHODIMP DomainGateCredential::GetBitmapValue(DWORD /*dwFieldID*/, HBITMAP* phbmp) noexcept {
+IFACEMETHODIMP DomainGateCredential::GetBitmapValue(DWORD dwFieldID, HBITMAP* phbmp) noexcept {
     if (!phbmp) return E_POINTER;
     *phbmp = nullptr;
+    if (dwFieldID == FID_QR_BITMAP) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (_pendingEnrollment.qrBitmap) {
+            // Return an owned copy to LogonUI so DeleteObject in LogonUI cannot double-free our HBITMAP.
+            HBITMAP copy = static_cast<HBITMAP>(CopyImage(_pendingEnrollment.qrBitmap, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
+            if (copy) {
+                *phbmp = copy;
+                return S_OK;
+            }
+        }
+    }
     return E_NOTIMPL;
 }
 
@@ -225,11 +314,13 @@ IFACEMETHODIMP DomainGateCredential::SetStringValue(DWORD dwFieldID, PCWSTR psz)
         switch (dwFieldID) {
             case FID_USERNAME:
                 _approvedPush.Clear();
+                _pendingEnrollment.Clear();
                 _remotePasswordIsCredProtected = false;
                 _username = std::move(val);
                 return S_OK;
             case FID_PASSWORD:
                 _approvedPush.Clear();
+                _pendingEnrollment.Clear();
                 _remotePasswordIsCredProtected = false;
                 _password.assign(val);
                 if (!val.empty()) SecureZeroMemory(val.data(), val.size() * sizeof(wchar_t));
@@ -459,7 +550,9 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
         std::wstring domain, user;
         std::wstring scenario = ScenarioToApiString();
         SecureWString password, mfaCode, pushDecisionToken;
+        std::wstring pendingEnrollId;
         bool hasMatchingPush = false;
+        bool hasMatchingPendingEnroll = false;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             ParseDomainAndUser(_username, domain, user);
@@ -468,6 +561,10 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             if (_approvedPush.Matches(domain, user, scenario)) {
                 pushDecisionToken.assign(_approvedPush.token.str());
                 hasMatchingPush = true;
+            }
+            if (_pendingEnrollment.Matches(domain, user, scenario)) {
+                pendingEnrollId = _pendingEnrollment.enrollmentId;
+                hasMatchingPendingEnroll = true;
             }
         }
 
@@ -493,75 +590,148 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             return S_OK;
         }
 
-        // Step 2: Query Central Auth Server policy
+        // Step 2: Query Central Auth Server policy (or confirm an active first-login QR enrollment)
         AuthHttpClient client(_cfg);
-        PolicyResponse policy = client.EvaluatePolicy(domain, user, scenario);
-
         bool mfaSatisfied = false;
-        if (policy.networkUnreachable) {
-            // Pilot Fail-Open applies ONLY on genuine network unreachability — NEVER on HTTP 4xx/5xx errors.
-            if (_cfg.failOpenOnServerError) {
-                mfaSatisfied = true;
-            } else {
-                std::wstring errMsg = policy.winHttpError != 0
-                    ? (L"DomainGate MFA server unreachable (fail-closed, WinHTTP " + std::to_wstring(policy.winHttpError) + L").")
-                    : L"DomainGate MFA server unreachable (fail-closed).";
-                if (ppszOptionalStatusText) AllocCoTaskString(errMsg, ppszOptionalStatusText);
-                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
-                return S_OK;
-            }
-        } else if (policy.httpStatus != 200) {
-            // HTTP 401/403/500 (e.g. invalid machine key or LDAP error) ALWAYS fails closed even if FailOpenOnServerError=1.
-            if (ppszOptionalStatusText) AllocCoTaskString(policy.message.empty() ? L"DomainGate server error (fail-closed)." : policy.message, ppszOptionalStatusText);
-            if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
-            return S_OK;
-        } else if (policy.decision == L"Bypass") {
-            mfaSatisfied = true;
-        } else if (policy.decision == L"Deny" || policy.decision == L"EnrollRequired") {
-            if (ppszOptionalStatusText) AllocCoTaskString(policy.message.empty() ? L"Sign-in denied by DomainGate policy." : policy.message, ppszOptionalStatusText);
-            if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
-            return S_OK;
-        } else if (policy.decision == L"RequireMfa") {
-            SecureWString decisionTokenToConsume;
 
-            if (hasMatchingPush) {
-                decisionTokenToConsume.assign(pushDecisionToken.str());
-            } else if (!mfaCode.empty()) {
-                bool allDigits = (mfaCode.size() >= 6 && mfaCode.size() <= 8) &&
-                    std::all_of(mfaCode.str().begin(), mfaCode.str().end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
-                std::wstring factor = allDigits ? L"Totp" : L"RecoveryCode";
-
-                VerifyResponse vr = client.VerifyFactor(domain, user, factor, mfaCode, scenario);
-                if (!vr.networkUnreachable && vr.succeeded && !vr.decisionToken.empty()) {
-                    decisionTokenToConsume.assign(vr.decisionToken);
+        if (hasMatchingPendingEnroll && !mfaCode.empty()) {
+            EnrollConfirmResponse conf = client.ConfirmTotpEnrollment(domain, user, pendingEnrollId, mfaCode, scenario);
+            if (!conf.networkUnreachable && conf.succeeded && !conf.decisionToken.empty()) {
+                SecureWString enrollToken(conf.decisionToken);
+                ConsumeDecisionResponse consumed = client.ConsumeDecisionToken(domain, user, scenario, enrollToken);
+                if (!consumed.networkUnreachable && consumed.consumed) {
+                    mfaSatisfied = true;
                 } else {
-                    if (ppszOptionalStatusText) AllocCoTaskString(vr.message.empty() ? L"MFA verification failed." : vr.message, ppszOptionalStatusText);
+                    if (ppszOptionalStatusText) AllocCoTaskString(consumed.message.empty() ? L"MFA decision token verification failed." : consumed.message, ppszOptionalStatusText);
                     if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
                     return S_OK;
                 }
             } else {
-                if (ppszOptionalStatusText) AllocCoTaskString(L"Enter your 6-digit TOTP code or click Send Push Approval.", ppszOptionalStatusText);
-                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_WARNING;
-                return S_OK;
-            }
-
-            // Step 3: Server-side single-use verification & consumption bound to (domain, user, authenticatedMachine, scenario)
-            ConsumeDecisionResponse consumed = client.ConsumeDecisionToken(domain, user, scenario, decisionTokenToConsume);
-            if (!consumed.networkUnreachable && consumed.consumed) {
-                mfaSatisfied = true;
-            } else {
-                {
-                    std::lock_guard<std::mutex> lock(_mutex);
-                    _approvedPush.Clear();
-                }
-                if (ppszOptionalStatusText) AllocCoTaskString(consumed.message.empty() ? L"MFA decision token verification failed." : consumed.message, ppszOptionalStatusText);
+                if (ppszOptionalStatusText) AllocCoTaskString(conf.message.empty() ? L"Invalid 6-digit code. Scan the QR code above and try again." : conf.message, ppszOptionalStatusText);
                 if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
                 return S_OK;
             }
         } else {
-            if (ppszOptionalStatusText) AllocCoTaskString(L"Unexpected MFA policy response.", ppszOptionalStatusText);
-            if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
-            return S_OK;
+            PolicyResponse policy = client.EvaluatePolicy(domain, user, scenario);
+
+            if (policy.networkUnreachable) {
+                // Pilot Fail-Open applies ONLY on genuine network unreachability — NEVER on HTTP 4xx/5xx errors.
+                if (_cfg.failOpenOnServerError) {
+                    mfaSatisfied = true;
+                } else {
+                    std::wstring errMsg = policy.winHttpError != 0
+                        ? (L"DomainGate MFA server unreachable (fail-closed, WinHTTP " + std::to_wstring(policy.winHttpError) + L").")
+                        : L"DomainGate MFA server unreachable (fail-closed).";
+                    if (ppszOptionalStatusText) AllocCoTaskString(errMsg, ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                    return S_OK;
+                }
+            } else if (policy.httpStatus != 200) {
+                // HTTP 401/403/500 (e.g. invalid machine key or LDAP error) ALWAYS fails closed even if FailOpenOnServerError=1.
+                if (ppszOptionalStatusText) AllocCoTaskString(policy.message.empty() ? L"DomainGate server error (fail-closed)." : policy.message, ppszOptionalStatusText);
+                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                return S_OK;
+            } else if (policy.decision == L"Bypass") {
+                mfaSatisfied = true;
+            } else if (policy.decision == L"EnrollRequired") {
+                // First-time in-login-screen QR code enrollment: AD password is already verified (Step 1 / CredSSP).
+                EnrollBeginResponse eb = client.BeginTotpEnrollment(domain, user, scenario);
+                if (eb.networkUnreachable || !eb.succeeded || eb.enrollmentId.empty()) {
+                    if (ppszOptionalStatusText) AllocCoTaskString(eb.message.empty() ? L"MFA enrollment is required before login." : eb.message, ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                    return S_OK;
+                }
+
+                HBITMAP qrBmp = CreateQrDibBitmap(eb.qrSize, eb.qrModules);
+                std::wstring groupedKey = FormatBase32Groups(eb.base32Secret.str());
+                std::wstring prompt = L"First-time 2FA setup: Scan the QR code above with your Authenticator app";
+                if (!groupedKey.empty()) {
+                    prompt += L" (or enter key: " + groupedKey + L")";
+                }
+                prompt += L", then type the 6-digit code and press Enter.";
+                if (!groupedKey.empty()) SecureZeroMemory(groupedKey.data(), groupedKey.size() * sizeof(wchar_t));
+
+                ICredentialProviderCredentialEvents* ev = nullptr;
+                HBITMAP bmpForEvent = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    _pendingEnrollment.Clear();
+                    _pendingEnrollment.enrollmentId = eb.enrollmentId;
+                    _pendingEnrollment.domain = domain;
+                    _pendingEnrollment.username = user;
+                    _pendingEnrollment.scenario = scenario;
+                    _pendingEnrollment.qrBitmap = qrBmp;
+                    _statusText = prompt;
+                    ev = _events;
+                    if (ev) ev->AddRef();
+                    if (qrBmp) {
+                        bmpForEvent = static_cast<HBITMAP>(CopyImage(qrBmp, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
+                    }
+                }
+                if (ev) {
+                    if (bmpForEvent) {
+                        ev->SetFieldBitmap(this, FID_QR_BITMAP, bmpForEvent);
+                        ev->SetFieldState(this, FID_QR_BITMAP, CPFS_DISPLAY_IN_SELECTED_TILE);
+                        DeleteObject(bmpForEvent);
+                    }
+                    ev->SetFieldString(this, FID_SMALL_TEXT, prompt.c_str());
+                    ev->SetFieldString(this, FID_MFA_CODE, L"");
+                    ev->SetFieldInteractiveState(this, FID_MFA_CODE, CPFIS_FOCUSED);
+                    ev->Release();
+                } else if (bmpForEvent) {
+                    DeleteObject(bmpForEvent);
+                }
+
+                if (ppszOptionalStatusText) AllocCoTaskString(L"Scan the QR code above and enter the 6-digit code to finish 2FA setup.", ppszOptionalStatusText);
+                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
+                if (!prompt.empty()) SecureZeroMemory(prompt.data(), prompt.size() * sizeof(wchar_t));
+                return S_OK;
+            } else if (policy.decision == L"Deny") {
+                if (ppszOptionalStatusText) AllocCoTaskString(policy.message.empty() ? L"Sign-in denied by DomainGate policy." : policy.message, ppszOptionalStatusText);
+                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                return S_OK;
+            } else if (policy.decision == L"RequireMfa") {
+                SecureWString decisionTokenToConsume;
+
+                if (hasMatchingPush) {
+                    decisionTokenToConsume.assign(pushDecisionToken.str());
+                } else if (!mfaCode.empty()) {
+                    bool allDigits = (mfaCode.size() >= 6 && mfaCode.size() <= 8) &&
+                        std::all_of(mfaCode.str().begin(), mfaCode.str().end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+                    std::wstring factor = allDigits ? L"Totp" : L"RecoveryCode";
+
+                    VerifyResponse vr = client.VerifyFactor(domain, user, factor, mfaCode, scenario);
+                    if (!vr.networkUnreachable && vr.succeeded && !vr.decisionToken.empty()) {
+                        decisionTokenToConsume.assign(vr.decisionToken);
+                    } else {
+                        if (ppszOptionalStatusText) AllocCoTaskString(vr.message.empty() ? L"MFA verification failed." : vr.message, ppszOptionalStatusText);
+                        if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                        return S_OK;
+                    }
+                } else {
+                    if (ppszOptionalStatusText) AllocCoTaskString(L"Enter your 6-digit TOTP code or click Send Push Approval.", ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_WARNING;
+                    return S_OK;
+                }
+
+                // Step 3: Server-side single-use verification & consumption bound to (domain, user, authenticatedMachine, scenario)
+                ConsumeDecisionResponse consumed = client.ConsumeDecisionToken(domain, user, scenario, decisionTokenToConsume);
+                if (!consumed.networkUnreachable && consumed.consumed) {
+                    mfaSatisfied = true;
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lock(_mutex);
+                        _approvedPush.Clear();
+                    }
+                    if (ppszOptionalStatusText) AllocCoTaskString(consumed.message.empty() ? L"MFA decision token verification failed." : consumed.message, ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                    return S_OK;
+                }
+            } else {
+                if (ppszOptionalStatusText) AllocCoTaskString(L"Unexpected MFA policy response.", ppszOptionalStatusText);
+                if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                return S_OK;
+            }
         }
 
         if (!mfaSatisfied) {
@@ -594,6 +764,7 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             _password.scrub();
             _mfaCode.scrub();
             _approvedPush.Clear();
+            _pendingEnrollment.Clear();
         }
 
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;

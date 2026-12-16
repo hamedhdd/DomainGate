@@ -1,7 +1,10 @@
+using System.Text;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Core.Services;
+using DomainGate.Infrastructure.Services;
 using DomainGate.Server.Security;
+using QRCoder;
 
 namespace DomainGate.Server.Endpoints;
 
@@ -11,6 +14,8 @@ public static class EndpointAuthRoutes
     public sealed record VerifyHttpRequest(string Domain, string Username, MfaFactorType Factor, string Code, LogonScenario Scenario);
     public sealed record PushInitiateHttpRequest(string Domain, string Username, LogonScenario Scenario);
     public sealed record ConsumeDecisionHttpRequest(string Domain, string Username, LogonScenario Scenario, string DecisionToken);
+    public sealed record EnrollBeginHttpRequest(string Domain, string Username, LogonScenario Scenario);
+    public sealed record EnrollConfirmHttpRequest(string Domain, string Username, Guid EnrollmentId, string Code, LogonScenario Scenario);
     public sealed record PkinitHttpRequest(string Domain, string Username, string UserPrincipalName, string CsrDerBase64);
 
     public static void MapEndpointAuthRoutes(this WebApplication app)
@@ -19,7 +24,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "1.4.1",
+            version = "1.5.0",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -200,6 +205,154 @@ public static class EndpointAuthRoutes
             }
 
             return Results.Ok(new { consumed = true, correlationId });
+        });
+
+        // First-time in-login-screen TOTP QR enrollment (strictly gated on PolicyDecision.EnrollRequired + authenticated workstation)
+        auth.MapPost("/enroll/totp/begin", async (
+            EnrollBeginHttpRequest body,
+            HttpContext http,
+            IPolicyEngine policyEngine,
+            IActiveDirectoryService adService,
+            IDomainCanonicalizer canonicalizer,
+            EnrollmentService enrollmentService,
+            IRateLimiter rateLimiter,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(body.Username))
+                return Results.BadRequest(new { succeeded = false, message = "Username is required." });
+
+            var machine = (RegisteredMachine)http.Items["AuthenticatedMachine"]!;
+            var correlationId = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
+            var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var domain = canonicalizer.Canonicalize(body.Domain);
+            var normUser = LogSanitizer.NormalizeUsername(body.Username);
+
+            var rlUser = rateLimiter.CheckAndConsume($"login-enroll:{domain}:{normUser}", 5, TimeSpan.FromMinutes(15));
+            var rlMach = rateLimiter.CheckAndConsume($"login-enroll-mach:{machine.MachineName}", 20, TimeSpan.FromMinutes(15));
+            if (!rlUser.Allowed || !rlMach.Allowed)
+                return Results.Json(new { succeeded = false, message = "Too many enrollment attempts. Please wait and try again.", correlationId }, statusCode: StatusCodes.Status429TooManyRequests);
+
+            // Re-evaluate policy server-side: ONLY unenrolled users subject to EnrollRequired may enroll from the login screen.
+            var policy = await policyEngine.EvaluateAsync(new PolicyEvaluationRequest(
+                domain, normUser, machine.MachineName, clientIp, body.Scenario, correlationId), ct);
+
+            if (policy.Decision != PolicyDecision.EnrollRequired)
+            {
+                return Results.Json(new
+                {
+                    succeeded = false,
+                    message = "First-time enrollment is not permitted for this account.",
+                    correlationId
+                }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            var adUser = await adService.ResolveUserAsync(domain, normUser, ct);
+            if (adUser is null || !adUser.IsEnabled)
+            {
+                return Results.Json(new
+                {
+                    succeeded = false,
+                    message = "Account is not active in Active Directory.",
+                    correlationId
+                }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            try
+            {
+                var prov = await enrollmentService.BeginLoginScreenTotpEnrollmentAsync(
+                    domain, adUser.SamAccountName, adUser.DisplayName, adUser.UserPrincipalName,
+                    machine.MachineName, clientIp, body.Scenario, correlationId, ct);
+
+                using var qrGen = new QRCodeGenerator();
+                using var qrData = qrGen.CreateQrCode(prov.OtpAuthUri, QRCodeGenerator.ECCLevel.M);
+                var matrix = qrData.ModuleMatrix;
+                int qrSize = matrix.Count;
+                var sb = new StringBuilder(qrSize * qrSize);
+                for (int y = 0; y < qrSize; y++)
+                {
+                    var row = matrix[y];
+                    for (int x = 0; x < qrSize; x++)
+                        sb.Append(row[x] ? '1' : '0');
+                }
+
+                return Results.Ok(new
+                {
+                    succeeded = true,
+                    enrollmentId = prov.EnrollmentId,
+                    base32Secret = prov.Base32Secret,
+                    qrSize,
+                    qrModules = sb.ToString(),
+                    message = "Scan this QR code with your Authenticator app, then enter the 6-digit code.",
+                    correlationId
+                });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Json(new { succeeded = false, message = ex.Message, correlationId }, statusCode: StatusCodes.Status403Forbidden);
+            }
+        });
+
+        auth.MapPost("/enroll/totp/confirm", async (
+            EnrollConfirmHttpRequest body,
+            HttpContext http,
+            IPolicyEngine policyEngine,
+            IDomainCanonicalizer canonicalizer,
+            EnrollmentService enrollmentService,
+            IDecisionTokenService decisionTokens,
+            IRateLimiter rateLimiter,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(body.Username) || body.EnrollmentId == Guid.Empty || string.IsNullOrWhiteSpace(body.Code))
+                return Results.BadRequest(new { succeeded = false, message = "Username, enrollmentId, and 6-digit code are required." });
+
+            var machine = (RegisteredMachine)http.Items["AuthenticatedMachine"]!;
+            var correlationId = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
+            var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var domain = canonicalizer.Canonicalize(body.Domain);
+            var normUser = LogSanitizer.NormalizeUsername(body.Username);
+
+            var rl = rateLimiter.CheckAndConsume($"login-enroll-confirm:{domain}:{normUser}", 10, TimeSpan.FromMinutes(5));
+            if (!rl.Allowed)
+                return Results.Json(new { succeeded = false, message = "Too many confirmation attempts. Please wait and try again.", correlationId }, statusCode: StatusCodes.Status429TooManyRequests);
+
+            var policy = await policyEngine.EvaluateAsync(new PolicyEvaluationRequest(
+                domain, normUser, machine.MachineName, clientIp, body.Scenario, correlationId), ct);
+
+            if (policy.Decision != PolicyDecision.EnrollRequired)
+            {
+                return Results.Json(new
+                {
+                    succeeded = false,
+                    message = "Account is not eligible for first-time enrollment confirmation.",
+                    correlationId
+                }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            bool confirmed = await enrollmentService.ConfirmLoginScreenTotpEnrollmentAsync(
+                domain, normUser, body.EnrollmentId, body.Code.Trim(),
+                machine.MachineName, clientIp, body.Scenario, correlationId, ct);
+
+            if (!confirmed)
+            {
+                return Results.Json(new
+                {
+                    succeeded = false,
+                    message = "Invalid 6-digit code. Check your authenticator app and try again.",
+                    correlationId
+                }, statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            var (token, expiresUtc) = decisionTokens.IssueDecisionToken(
+                domain, normUser, machine.MachineName, body.Scenario, MfaFactorType.Totp);
+
+            return Results.Ok(new
+            {
+                succeeded = true,
+                decisionToken = token,
+                expiresAtUtc = expiresUtc,
+                message = "2FA enrolled and verified.",
+                correlationId
+            });
         });
 
         // Phase 2 Passwordless PKINIT seam

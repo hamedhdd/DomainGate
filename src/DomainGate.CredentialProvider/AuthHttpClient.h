@@ -48,6 +48,25 @@ struct ConsumeDecisionResponse {
     std::wstring message;
 };
 
+struct EnrollBeginResponse {
+    bool networkUnreachable = true;
+    DWORD httpStatus = 0;
+    bool succeeded = false;
+    std::wstring enrollmentId;
+    SecureWString base32Secret;
+    int qrSize = 0;
+    std::string qrModules; // '0' / '1' flat matrix of length qrSize * qrSize
+    std::wstring message;
+};
+
+struct EnrollConfirmResponse {
+    bool networkUnreachable = true;
+    DWORD httpStatus = 0;
+    bool succeeded = false;
+    std::wstring decisionToken;
+    std::wstring message;
+};
+
 class AuthHttpClient {
 public:
     explicit AuthHttpClient(const ProviderConfig& cfg) noexcept : _cfg(cfg) {}
@@ -77,6 +96,18 @@ public:
         const std::wstring& username,
         const std::wstring& scenario,
         const SecureWString& decisionToken) const noexcept;
+
+    EnrollBeginResponse BeginTotpEnrollment(
+        const std::wstring& domain,
+        const std::wstring& username,
+        const std::wstring& scenario) const noexcept;
+
+    EnrollConfirmResponse ConfirmTotpEnrollment(
+        const std::wstring& domain,
+        const std::wstring& username,
+        const std::wstring& enrollmentId,
+        const SecureWString& code,
+        const std::wstring& scenario) const noexcept;
 
 private:
     bool SendJsonRequest(

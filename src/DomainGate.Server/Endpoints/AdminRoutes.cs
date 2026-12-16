@@ -263,6 +263,61 @@ public static class AdminRoutes
             });
         });
 
+        adminAnyRole.MapGet("/ad/users", async (
+            string? q,
+            int? limit,
+            IActiveDirectoryService adService,
+            IUserRepository users,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            CancellationToken ct) =>
+        {
+            string canonicalDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain);
+            try
+            {
+                var adUsers = await adService.SearchUsersAsync(q, Math.Clamp(limit ?? 25, 1, 50), ct);
+                var tracked = await users.ListAllAsync(ct);
+                var trackedBySam = tracked
+                    .Where(u => u.Domain.Equals(canonicalDomain, StringComparison.OrdinalIgnoreCase))
+                    .ToDictionary(u => u.SamAccountName, StringComparer.OrdinalIgnoreCase);
+
+                var items = adUsers.Select(a =>
+                {
+                    trackedBySam.TryGetValue(a.SamAccountName, out var existing);
+                    return new
+                    {
+                        domain = a.Domain,
+                        samAccountName = a.SamAccountName,
+                        userPrincipalName = a.UserPrincipalName,
+                        displayName = a.DisplayName,
+                        isEnabled = a.IsEnabled,
+                        alreadyTracked = existing is not null,
+                        userId = existing?.Id,
+                        totpCount = existing?.TotpEnrollments.Count(t => t.IsActive && t.IsConfirmed) ?? 0,
+                        isBreakGlass = existing?.IsBreakGlass ?? false
+                    };
+                });
+
+                return Results.Ok(new
+                {
+                    domain = canonicalDomain,
+                    dnsDomainName = adOptions.DnsDomainName,
+                    adMode = adOptions.Mode,
+                    users = items
+                });
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new
+                {
+                    error = $"Active Directory query failed: {ex.Message}",
+                    domain = canonicalDomain,
+                    dnsDomainName = adOptions.DnsDomainName,
+                    adMode = adOptions.Mode,
+                    users = Array.Empty<object>()
+                }, statusCode: StatusCodes.Status502BadGateway);
+            }
+        });
+
         adminAnyRole.MapGet("/users", async (IUserRepository users, CancellationToken ct) =>
         {
             var list = await users.ListAllAsync(ct);
@@ -311,16 +366,31 @@ public static class AdminRoutes
             Results.Ok(await audits.QueryRecentAsync(username, machineName, outcome, limit ?? 100, ct)));
 
         // Operator + SuperAdmin routes (user enrollment & endpoint registration)
-        adminOperator.MapPost("/users", async (CreateUserRequest body, HttpContext http, EnrollmentService enrollment, CancellationToken ct) =>
+        adminOperator.MapPost("/users", async (
+            CreateUserRequest body,
+            HttpContext http,
+            EnrollmentService enrollment,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            CancellationToken ct) =>
         {
-            if (string.IsNullOrWhiteSpace(body.Domain) || string.IsNullOrWhiteSpace(body.SamAccountName))
-                return Results.BadRequest(new { error = "Domain and SamAccountName are required." });
+            if (string.IsNullOrWhiteSpace(body.SamAccountName))
+                return Results.BadRequest(new { error = "SamAccountName is required." });
+
+            string canonicalDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain);
+            if (!string.IsNullOrWhiteSpace(body.Domain) && !adOptions.IsManagedDomain(body.Domain))
+                return Results.BadRequest(new { error = $"Domain must match the configured Active Directory domain '{canonicalDomain}'." });
 
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
             if (body.IsBreakGlass && !session.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase))
                 return Results.Problem("Only SuperAdmin may assign Break-Glass exemptions.", statusCode: StatusCodes.Status403Forbidden);
 
-            var user = await enrollment.EnsureUserAsync(body.Domain, body.SamAccountName, body.DisplayName, body.IsBreakGlass, ct);
+            var adUser = await adService.ResolveUserAsync(canonicalDomain, body.SamAccountName.Trim(), ct);
+            if (adUser is null)
+                return Results.BadRequest(new { error = $"User '{canonicalDomain}\\{LogSanitizer.NormalizeUsername(body.SamAccountName)}' was not found in Active Directory." });
+
+            string resolvedDisplay = !string.IsNullOrWhiteSpace(body.DisplayName) ? body.DisplayName : adUser.DisplayName;
+            var user = await enrollment.EnsureUserAsync(canonicalDomain, adUser.SamAccountName, resolvedDisplay, body.IsBreakGlass, ct, adUser.UserPrincipalName);
             return Results.Created($"/api/v1/admin/users/{user.Id}", new { user.Id, user.Domain, user.SamAccountName, user.DisplayName, user.IsBreakGlass });
         });
 
@@ -418,12 +488,20 @@ public static class AdminRoutes
             return Results.Ok(new { revoked = true });
         });
 
-        adminOperator.MapPost("/machines", async (RegisterMachineRequest body, MachineRegistrationService svc, CancellationToken ct) =>
+        adminOperator.MapPost("/machines", async (
+            RegisterMachineRequest body,
+            MachineRegistrationService svc,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            CancellationToken ct) =>
         {
-            if (string.IsNullOrWhiteSpace(body.Domain) || string.IsNullOrWhiteSpace(body.MachineName))
-                return Results.BadRequest(new { error = "Domain and MachineName are required." });
+            if (string.IsNullOrWhiteSpace(body.MachineName))
+                return Results.BadRequest(new { error = "MachineName is required." });
 
-            var reg = await svc.RegisterOrRotateMachineAsync(body.Domain, body.MachineName, body.ClientCertThumbprint, ct);
+            string canonicalDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain);
+            if (!string.IsNullOrWhiteSpace(body.Domain) && !adOptions.IsManagedDomain(body.Domain))
+                return Results.BadRequest(new { error = $"Domain must match the configured Active Directory domain '{canonicalDomain}'." });
+
+            var reg = await svc.RegisterOrRotateMachineAsync(canonicalDomain, body.MachineName, body.ClientCertThumbprint, ct);
             return Results.Ok(new
             {
                 machineId = reg.MachineId,

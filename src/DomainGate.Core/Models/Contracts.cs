@@ -16,6 +16,13 @@ public sealed record AdUserInfo(
     bool IsEnabled,
     bool TokenGroupsResolved = true);
 
+public sealed record AdUserSummary(
+    string Domain,
+    string SamAccountName,
+    string? UserPrincipalName,
+    string DisplayName,
+    bool IsEnabled);
+
 public sealed record PolicyEvaluationRequest(
     string Domain,
     string Username,

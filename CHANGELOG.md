@@ -2,6 +2,18 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.5.0] - 2026-12-16
+
+### Added
+- **Live Active Directory User Picker & Read-Only Managed Domain (`LdapActiveDirectoryService.cs`, `AdminRoutes.cs`, `index.html`, `admin.js`, `app.css`):**
+  - Added `IActiveDirectoryService.SearchUsersAsync` (RFC 4515-escaped LDAP search over LDAPS 636 / strict `AuthType.Kerberos` 389) and `GET /api/v1/admin/ad/users?q=...` returning live AD user accounts annotated with DomainGate enrollment state and the canonical managed domain.
+  - Made the Domain field read-only on both the **Users and factors** and **Registered endpoints** Admin Console forms, replaced manual username typing with an interactive **Active Directory user search & select picker**, and enforced server-side AD user existence + managed-domain validation in `POST /api/v1/admin/users` and `POST /api/v1/admin/machines` to eliminate domain/username typos.
+- **First-Time In-Login-Screen QR Code Enrollment & Confirmation (`EnrollmentAndMachineServices.cs`, `EndpointAuthRoutes.cs`, `AuthHttpClient.cpp`, `DomainGateProvider.cpp`, `DomainGateCredential.cpp`):**
+  - Added `POST /api/v1/auth/enroll/totp/begin` and `POST /api/v1/auth/enroll/totp/confirm` (HMAC-SHA256 / mTLS workstation-authenticated, rate-limited, strictly gated on `PolicyDecision.EnrollRequired` and zero confirmed factors — already-enrolled accounts receive `HTTP 403 Forbidden`).
+  - Added `FID_QR_BITMAP` (`CPFT_TILE_IMAGE`) and a pure-GDI circle-safe `256x256` DIB QR renderer (`CreateQrDibBitmap`, keeping all three finder patterns inside the inscribed circle safe zone) plus grouped Base32 manual-entry fallback in `DomainGateCP.dll`.
+  - When an AD user covered by an MFA policy signs in to Windows or RDP (including NLA single-password tiles) for the first time without an enrolled factor, their AD password is validated first, the QR code and setup prompt appear directly on the Windows sign-in screen, and entering the live 6-digit TOTP code confirms enrollment, consumes a single-use decision token, and completes sign-in. Subsequent sign-ins prompt for TOTP/Push normally without showing the QR code again.
+- Added end-to-end integration test `Admin_Ad_User_Search_And_First_Login_Qr_Enrollment_Work_End_To_End` (`47/47` `.NET` tests + all native COM harness checks passing).
+
 ## [1.4.1] - 2026-12-15
 
 ### Fixed

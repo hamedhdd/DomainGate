@@ -194,21 +194,48 @@
 
         <div class="panel">
           <div class="panel-header">
-            <h2 class="panel-title">Add domain user</h2>
+            <h2 class="panel-title">Select Active Directory user</h2>
+            <span class="stat-meta" id="adDirectoryBadge">Managed domain</span>
           </div>
           <div class="panel-body">
-            <form id="createUserForm" class="form-grid">
+            <form id="adUserSearchForm" class="form-grid" style="margin-bottom: 16px;">
               <div class="field">
-                <label for="newUserDomain">Domain</label>
-                <input id="newUserDomain" class="input" type="text" placeholder="NetBIOS domain (e.g. ABR)" required>
+                <label for="adDomainReadonly">Active Directory domain (read-only)</label>
+                <input id="adDomainReadonly" class="input mono" type="text" readonly>
               </div>
               <div class="field">
-                <label for="newUserSam">sAMAccountName</label>
-                <input id="newUserSam" class="input" type="text" placeholder="jdoe" required>
+                <label for="adUserSearchInput">Search AD users</label>
+                <input id="adUserSearchInput" class="input" type="text" placeholder="Filter by username, name, or UPN">
+              </div>
+              <div>
+                <button id="adUserSearchBtn" class="btn btn-primary" type="submit">Query AD</button>
+              </div>
+            </form>
+            <div class="table-wrap" style="max-height: 240px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-control); margin-bottom: 16px;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>AD account</th>
+                    <th>Display name</th>
+                    <th>AD status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="adSearchResultsBody"></tbody>
+              </table>
+            </div>
+            <form id="createUserForm" class="form-grid">
+              <div class="field">
+                <label for="newUserDomain">Domain (read-only)</label>
+                <input id="newUserDomain" class="input mono" type="text" readonly required>
+              </div>
+              <div class="field">
+                <label for="newUserSam">Selected AD user</label>
+                <input id="newUserSam" class="input mono" type="text" placeholder="Select a user from Active Directory above" readonly required>
               </div>
               <div class="field">
                 <label for="newUserDisplay">Display name</label>
-                <input id="newUserDisplay" class="input" type="text" placeholder="Jane Doe">
+                <input id="newUserDisplay" class="input" type="text" readonly>
               </div>
               <div class="field">
                 <label class="checkbox-row">
@@ -217,9 +244,10 @@
                 </label>
               </div>
               <div>
-                <button class="btn btn-primary" type="submit">Add user</button>
+                <button class="btn btn-primary" type="submit">Enable 2FA for user</button>
               </div>
             </form>
+            <p class="stat-meta" style="margin-top: 12px;">Users covered by an MFA policy without a confirmed factor automatically receive a first-time QR code enrollment prompt on their next Windows or RDP sign-in.</p>
             <div id="enrollmentResult" class="result-box hidden"></div>
           </div>
         </div>
@@ -336,8 +364,8 @@
           <div class="panel-body">
             <form id="registerMachineForm" class="form-grid">
               <div class="field">
-                <label for="machDomain">Domain</label>
-                <input id="machDomain" class="input" type="text" placeholder="NetBIOS domain (e.g. ABR)" required>
+                <label for="machDomain">Domain (read-only)</label>
+                <input id="machDomain" class="input mono" type="text" readonly required>
               </div>
               <div class="field">
                 <label for="machName">Computer name</label>

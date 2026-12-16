@@ -574,4 +574,101 @@ ConsumeDecisionResponse AuthHttpClient::ConsumeDecisionToken(
     return resp;
 }
 
+namespace {
+int ExtractJsonPositiveInt(const std::string& json, const char* key) {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return 0;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return 0;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    int val = 0;
+    int digits = 0;
+    while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9' && digits < 6) {
+        val = val * 10 + (json[pos] - '0');
+        ++pos;
+        ++digits;
+    }
+    return digits > 0 ? val : 0;
+}
+} // namespace
+
+EnrollBeginResponse AuthHttpClient::BeginTotpEnrollment(
+    const std::wstring& domain,
+    const std::wstring& username,
+    const std::wstring& scenario) const noexcept
+{
+    EnrollBeginResponse resp;
+    try {
+        std::string body = "{\"domain\":\"" + JsonEscape(WideToUtf8(domain)) +
+            "\",\"username\":\"" + JsonEscape(WideToUtf8(username)) +
+            "\",\"scenario\":\"" + JsonEscape(WideToUtf8(scenario)) + "\"}";
+
+        DWORD status = 0;
+        std::string raw;
+        if (!SendJsonRequest(L"POST", L"/api/v1/auth/enroll/totp/begin", body, status, raw)) {
+            resp.networkUnreachable = true;
+            resp.message = L"Unable to contact DomainGate Authentication Server for first-time 2FA setup.";
+            return resp;
+        }
+
+        resp.networkUnreachable = false;
+        resp.httpStatus = status;
+        resp.succeeded = (status == 200) && ExtractJsonBool(raw, "succeeded");
+        resp.message = Utf8ToWide(ExtractJsonString(raw, "message"));
+        if (resp.succeeded) {
+            resp.enrollmentId = Utf8ToWide(ExtractJsonString(raw, "enrollmentId"));
+            std::string secUtf8 = ExtractJsonString(raw, "base32Secret");
+            resp.base32Secret.assign(Utf8ToWide(secUtf8));
+            if (!secUtf8.empty()) SecureZeroMemory(secUtf8.data(), secUtf8.size());
+            resp.qrSize = ExtractJsonPositiveInt(raw, "qrSize");
+            resp.qrModules = ExtractJsonString(raw, "qrModules");
+        }
+        if (!raw.empty()) SecureZeroMemory(raw.data(), raw.size());
+    } catch (...) {}
+    return resp;
+}
+
+EnrollConfirmResponse AuthHttpClient::ConfirmTotpEnrollment(
+    const std::wstring& domain,
+    const std::wstring& username,
+    const std::wstring& enrollmentId,
+    const SecureWString& code,
+    const std::wstring& scenario) const noexcept
+{
+    EnrollConfirmResponse resp;
+    try {
+        std::string codeUtf8 = WideToUtf8(code.str());
+        std::string body = "{\"domain\":\"" + JsonEscape(WideToUtf8(domain)) +
+            "\",\"username\":\"" + JsonEscape(WideToUtf8(username)) +
+            "\",\"enrollmentId\":\"" + JsonEscape(WideToUtf8(enrollmentId)) +
+            "\",\"code\":\"" + JsonEscape(codeUtf8) +
+            "\",\"scenario\":\"" + JsonEscape(WideToUtf8(scenario)) + "\"}";
+
+        if (!codeUtf8.empty()) SecureZeroMemory(codeUtf8.data(), codeUtf8.size());
+
+        DWORD status = 0;
+        std::string raw;
+        bool reached = SendJsonRequest(L"POST", L"/api/v1/auth/enroll/totp/confirm", body, status, raw);
+        if (!body.empty()) SecureZeroMemory(body.data(), body.size());
+        if (!reached) {
+            resp.networkUnreachable = true;
+            resp.message = L"Unable to confirm 2FA enrollment with DomainGate server.";
+            return resp;
+        }
+
+        resp.networkUnreachable = false;
+        resp.httpStatus = status;
+        resp.succeeded = (status == 200) && ExtractJsonBool(raw, "succeeded");
+        resp.decisionToken = Utf8ToWide(ExtractJsonString(raw, "decisionToken"));
+        resp.message = Utf8ToWide(ExtractJsonString(raw, "message"));
+        if (resp.message.empty()) {
+            resp.message = resp.succeeded ? L"2FA enrolled and verified." : L"Invalid 6-digit code. Try again.";
+        }
+        if (!raw.empty()) SecureZeroMemory(raw.data(), raw.size());
+    } catch (...) {}
+    return resp;
+}
+
 } // namespace DomainGate

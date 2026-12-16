@@ -412,6 +412,12 @@ tbody tr:hover td {
   background-color: var(--surface-subtle);
 }
 
+.input[readonly] {
+  background-color: var(--surface-subtle);
+  color: var(--text-secondary);
+  cursor: default;
+}
+
 .num-col {
   text-align: right;
   font-variant-numeric: tabular-nums;

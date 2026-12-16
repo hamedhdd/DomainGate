@@ -99,19 +99,23 @@
     els.loginMfaCode.focus();
   }
 
-  function applyDefaultDomain(defaultDomain) {
+  function applyDefaultDomain(defaultDomain, dnsDomainName) {
     if (!defaultDomain) return;
     const userDom = document.getElementById('newUserDomain');
     const machDom = document.getElementById('machDomain');
-    if (userDom && !userDom.value.trim()) userDom.value = defaultDomain;
-    if (machDom && !machDom.value.trim()) machDom.value = defaultDomain;
+    const adDom = document.getElementById('adDomainReadonly');
+    const adBadge = document.getElementById('adDirectoryBadge');
+    if (userDom) userDom.value = defaultDomain;
+    if (machDom) machDom.value = defaultDomain;
+    if (adDom) adDom.value = dnsDomainName ? `${defaultDomain} (${dnsDomainName})` : defaultDomain;
+    if (adBadge) adBadge.textContent = dnsDomainName ? `${defaultDomain} / ${dnsDomainName}` : defaultDomain;
   }
 
   function showApp(user) {
     els.loginView.classList.add('hidden');
     els.appShell.classList.remove('hidden');
     els.adminIdentityText.textContent = `${user.username} (${user.role})`;
-    if (user.defaultDomain) applyDefaultDomain(user.defaultDomain);
+    if (user.defaultDomain) applyDefaultDomain(user.defaultDomain, user.dnsDomainName);
   }
 
   function outcomeTag(outcome) {
@@ -129,7 +133,7 @@
       sec.classList.toggle('hidden', sec.id !== `tab-${tabName}`);
     });
     if (tabName === 'overview') loadDashboard();
-    if (tabName === 'users') loadUsers();
+    if (tabName === 'users') { loadAdUsers(); loadUsers(); }
     if (tabName === 'policies') loadPolicies();
     if (tabName === 'machines') loadMachines();
     if (tabName === 'audit') loadAudit();
@@ -139,7 +143,7 @@
     try {
       const data = await apiFetch('/api/v1/admin/dashboard');
       if (data.directory && data.directory.defaultDomain) {
-        applyDefaultDomain(data.directory.defaultDomain);
+        applyDefaultDomain(data.directory.defaultDomain, data.directory.dnsDomainName);
       }
       const m = data.metrics;
       document.getElementById('metricEnrolled').textContent = String(m.enrolledUsers);
@@ -195,6 +199,72 @@
       }
     } catch (err) {
       showBanner(err.message, true);
+    }
+  }
+
+  async function loadAdUsers() {
+    const body = document.getElementById('adSearchResultsBody');
+    if (!body) return;
+    const q = (document.getElementById('adUserSearchInput')?.value || '').trim();
+    clearChildren(body);
+    const loadingTr = el('tr');
+    const loadingTd = el('td', 'empty-state', 'Querying Active Directory...');
+    loadingTd.colSpan = 4;
+    loadingTr.appendChild(loadingTd);
+    body.appendChild(loadingTr);
+
+    try {
+      const url = q ? `/api/v1/admin/ad/users?q=${encodeURIComponent(q)}` : '/api/v1/admin/ad/users';
+      const data = await apiFetch(url);
+      if (data.domain) applyDefaultDomain(data.domain, data.dnsDomainName);
+
+      clearChildren(body);
+      if (!data.users || !data.users.length) {
+        const tr = el('tr');
+        const td = el('td', 'empty-state', 'No matching Active Directory users found');
+        td.colSpan = 4;
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+
+      for (const u of data.users) {
+        const tr = el('tr');
+        const tdAcc = el('td');
+        tdAcc.appendChild(el('div', 'mono', `${u.domain}\\${u.samAccountName}`));
+        if (u.userPrincipalName) tdAcc.appendChild(el('div', 'stat-meta', u.userPrincipalName));
+        tr.appendChild(tdAcc);
+
+        tr.appendChild(el('td', '', u.displayName || u.samAccountName));
+
+        const tdState = el('td');
+        if (!u.isEnabled) tdState.appendChild(el('span', 'tag tag-err', 'AD disabled'));
+        else if (u.totpCount > 0) tdState.appendChild(el('span', 'tag tag-ok', '2FA enrolled'));
+        else if (u.alreadyTracked) tdState.appendChild(el('span', 'tag tag-warn', 'Awaiting first-login QR'));
+        else tdState.appendChild(el('span', 'tag', 'AD user'));
+        tr.appendChild(tdState);
+
+        const tdAct = el('td');
+        const btn = el('button', 'btn btn-sm', u.alreadyTracked ? 'Select' : 'Select user');
+        btn.type = 'button';
+        btn.disabled = !u.isEnabled;
+        btn.addEventListener('click', () => {
+          document.getElementById('newUserDomain').value = u.domain;
+          document.getElementById('newUserSam').value = u.samAccountName;
+          document.getElementById('newUserDisplay').value = u.displayName || u.samAccountName;
+          showBanner(`Selected ${u.domain}\\${u.samAccountName} from Active Directory`, false);
+        });
+        tdAct.appendChild(btn);
+        tr.appendChild(tdAct);
+        body.appendChild(tr);
+      }
+    } catch (err) {
+      clearChildren(body);
+      const tr = el('tr');
+      const td = el('td', 'empty-state', err.message);
+      td.colSpan = 4;
+      tr.appendChild(td);
+      body.appendChild(tr);
     }
   }
 
@@ -529,21 +599,33 @@
     showLogin();
   });
 
+  document.getElementById('adUserSearchForm')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    loadAdUsers();
+  });
+
   document.getElementById('createUserForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    const sam = document.getElementById('newUserSam').value.trim();
+    if (!sam) {
+      showBanner('Select a user from Active Directory first', true);
+      return;
+    }
     try {
       await apiFetch('/api/v1/admin/users', {
         method: 'POST',
         body: JSON.stringify({
           domain: document.getElementById('newUserDomain').value.trim(),
-          samAccountName: document.getElementById('newUserSam').value.trim(),
+          samAccountName: sam,
           displayName: document.getElementById('newUserDisplay').value.trim(),
           isBreakGlass: document.getElementById('newUserBreakGlass').checked
         })
       });
       document.getElementById('newUserSam').value = '';
       document.getElementById('newUserDisplay').value = '';
-      showBanner('Domain user added', false);
+      document.getElementById('newUserBreakGlass').checked = false;
+      showBanner('User enabled for DomainGate 2FA — they will scan QR on first Windows/RDP login', false);
+      loadAdUsers();
       loadUsers();
     } catch (err) {
       showBanner(err.message, true);

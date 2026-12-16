@@ -43,19 +43,28 @@ public sealed class EnrollmentService
         _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
     }
 
-    public async Task<UserAccount> EnsureUserAsync(string domain, string samAccountName, string? displayName = null, bool isBreakGlass = false, CancellationToken ct = default)
+    public async Task<UserAccount> EnsureUserAsync(string domain, string samAccountName, string? displayName = null, bool isBreakGlass = false, CancellationToken ct = default, string? userPrincipalName = null)
     {
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(samAccountName);
         var existing = await _users.FindByDomainUserAsync(normDomain, normUser, ct);
         if (existing is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(displayName) && existing.DisplayName == existing.SamAccountName)
+                existing.DisplayName = LogSanitizer.Sanitize(displayName, 256);
+            if (!string.IsNullOrWhiteSpace(userPrincipalName))
+                existing.UserPrincipalName = LogSanitizer.Sanitize(userPrincipalName, 256);
+            await _users.SaveChangesAsync(ct);
             return existing;
+        }
 
         var user = new UserAccount
         {
             Domain = normDomain,
             SamAccountName = normUser,
-            UserPrincipalName = $"{normUser}@{normDomain.ToLowerInvariant()}.local",
+            UserPrincipalName = string.IsNullOrWhiteSpace(userPrincipalName)
+                ? $"{normUser}@{normDomain.ToLowerInvariant()}.local"
+                : LogSanitizer.Sanitize(userPrincipalName, 256),
             DisplayName = string.IsNullOrWhiteSpace(displayName) ? normUser : LogSanitizer.Sanitize(displayName, 256),
             IsBreakGlass = isBreakGlass
         };
@@ -136,6 +145,146 @@ public sealed class EnrollmentService
                 Guid.NewGuid().ToString("N")[..12], "TotpConfirm", "Succeeded",
                 user.Domain, user.SamAccountName, "SERVER", "local", LogonScenario.Unknown, "Totp",
                 $"Confirmed TOTP enrollment {enrollment.Id:N}."), ct);
+            return true;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(secret);
+        }
+    }
+
+    /// <summary>
+    /// Initiates a first-time TOTP enrollment directly from the Windows/RDP login screen.
+    /// Strictly refuses if the user is disabled or already has ANY confirmed/active MFA factor.
+    /// </summary>
+    public async Task<TotpEnrollmentProvisionResult> BeginLoginScreenTotpEnrollmentAsync(
+        string domain,
+        string samAccountName,
+        string? displayName,
+        string? userPrincipalName,
+        string machineName,
+        string clientIp,
+        LogonScenario scenario,
+        string correlationId,
+        CancellationToken ct = default)
+    {
+        var user = await EnsureUserAsync(domain, samAccountName, displayName, isBreakGlass: false, ct, userPrincipalName);
+
+        if (user.IsDisabled ||
+            user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) ||
+            user.PushDevices.Any(d => d.IsActive) ||
+            user.RecoveryCodes.Any(r => !r.IsUsed))
+        {
+            throw new InvalidOperationException("User already has active MFA factors or is disabled.");
+        }
+
+        // Revoke any stale unconfirmed pending enrollments so only one QR secret is active at a time.
+        foreach (var stale in user.TotpEnrollments.Where(t => t.IsActive && !t.IsConfirmed))
+        {
+            stale.IsActive = false;
+        }
+
+        byte[] rawSecret = _totp.GenerateSecret(20);
+        try
+        {
+            string base32 = _totp.EncodeBase32(rawSecret);
+            var encrypted = _protector.Encrypt(rawSecret);
+
+            var enrollment = new TotpEnrollment
+            {
+                UserId = user.Id,
+                Label = "First-Login Authenticator",
+                EncryptedSecretBase64 = encrypted.CiphertextBase64,
+                NonceBase64 = encrypted.NonceBase64,
+                TagBase64 = encrypted.TagBase64,
+                KeyVersion = encrypted.KeyVersion,
+                Digits = 6,
+                PeriodSeconds = 30,
+                HashAlgorithm = "SHA1",
+                IsConfirmed = false,
+                IsActive = true
+            };
+
+            user.TotpEnrollments.Add(enrollment);
+            await _users.SaveChangesAsync(ct);
+
+            string accountLabel = Uri.EscapeDataString($"{user.Domain}\\{user.SamAccountName}");
+            string escapedIssuer = Uri.EscapeDataString("DomainGate");
+            string uri = $"otpauth://totp/{escapedIssuer}:{accountLabel}?secret={base32}&issuer={escapedIssuer}&algorithm=SHA1&digits=6&period=30";
+
+            await _audit.WriteAsync(new AuditEventEntry(
+                correlationId, "LoginScreenTotpEnrollBegin", "Pending",
+                user.Domain, user.SamAccountName, LogSanitizer.Sanitize(machineName, 128),
+                LogSanitizer.Sanitize(clientIp, 64), scenario, "Totp",
+                $"Issued first-login TOTP QR enrollment {enrollment.Id:N}."), ct);
+
+            return new TotpEnrollmentProvisionResult(enrollment.Id, base32, uri);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(rawSecret);
+        }
+    }
+
+    /// <summary>
+    /// Confirms a pending first-time login-screen TOTP enrollment with a live 6-digit code.
+    /// Strictly refuses if the user already has confirmed factors or the enrollment is inactive.
+    /// </summary>
+    public async Task<bool> ConfirmLoginScreenTotpEnrollmentAsync(
+        string domain,
+        string samAccountName,
+        Guid enrollmentId,
+        string verificationCode,
+        string machineName,
+        string clientIp,
+        LogonScenario scenario,
+        string correlationId,
+        CancellationToken ct = default)
+    {
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normUser = LogSanitizer.NormalizeUsername(samAccountName);
+        var user = await _users.FindByDomainUserAsync(normDomain, normUser, ct);
+        if (user is null || user.IsDisabled)
+            return false;
+
+        if (user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) ||
+            user.PushDevices.Any(d => d.IsActive))
+        {
+            return false;
+        }
+
+        var enrollment = user.TotpEnrollments.FirstOrDefault(e => e.Id == enrollmentId && e.IsActive && !e.IsConfirmed);
+        if (enrollment is null)
+            return false;
+
+        byte[] secret = _protector.Decrypt(new EncryptedPayload(
+            enrollment.EncryptedSecretBase64,
+            enrollment.NonceBase64,
+            enrollment.TagBase64,
+            enrollment.KeyVersion));
+
+        try
+        {
+            if (!_totp.TryVerify(secret, verificationCode, DateTimeOffset.UtcNow, enrollment.LastUsedTimeStep, out long step, enrollment.Digits, enrollment.PeriodSeconds, 1, enrollment.HashAlgorithm))
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    correlationId, "LoginScreenTotpEnrollConfirm", "Failed",
+                    user.Domain, user.SamAccountName, LogSanitizer.Sanitize(machineName, 128),
+                    LogSanitizer.Sanitize(clientIp, 64), scenario, "Totp",
+                    "Invalid 6-digit confirmation code during first-login enrollment."), ct);
+                return false;
+            }
+
+            enrollment.IsConfirmed = true;
+            enrollment.LastUsedTimeStep = step;
+            user.LastAuthenticatedAtUtc = DateTimeOffset.UtcNow;
+            await _users.SaveChangesAsync(ct);
+
+            await _audit.WriteAsync(new AuditEventEntry(
+                correlationId, "LoginScreenTotpEnrollConfirm", "Succeeded",
+                user.Domain, user.SamAccountName, LogSanitizer.Sanitize(machineName, 128),
+                LogSanitizer.Sanitize(clientIp, 64), scenario, "Totp",
+                $"Confirmed first-login TOTP enrollment {enrollment.Id:N}."), ct);
             return true;
         }
         finally

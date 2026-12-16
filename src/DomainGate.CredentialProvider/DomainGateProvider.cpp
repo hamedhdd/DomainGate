@@ -246,7 +246,8 @@ const FieldSpec kFieldSpecs[FID_COUNT] = {
     { FID_PASSWORD,       CPFT_PASSWORD_TEXT,  L"Password",                                 GUID_NULL },
     { FID_MFA_CODE,       CPFT_EDIT_TEXT,      L"TOTP or Recovery Code",                    GUID_NULL },
     { FID_SEND_PUSH_LINK, CPFT_COMMAND_LINK,   L"Send Push Approval",                       GUID_NULL },
-    { FID_SUBMIT,         CPFT_SUBMIT_BUTTON,  L"Sign in",                                  GUID_NULL }
+    { FID_SUBMIT,         CPFT_SUBMIT_BUTTON,  L"Sign in",                                  GUID_NULL },
+    { FID_QR_BITMAP,      CPFT_TILE_IMAGE,     L"2FA Enrollment QR Code",                   GUID_NULL }
 };
 
 } // namespace

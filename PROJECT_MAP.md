@@ -57,9 +57,9 @@ DomainGate/
 │   │   ├── ScenarioPolicy.h                        # Shared Logon/RDP/Unlock (enforcing remote reconnects under RDP or Unlock)/UAC policy
 │   │   ├── SecureMemory.h                          # RAII SecureWString, CoTaskMemBuffer, checked KERB_INTERACTIVE_UNLOCK_LOGON serializer
 │   │   ├── Config.h / Config.cpp                   # GPO > Local HKLM registry reader with DPAPI decryption
-│   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + WINHTTP_NO_CLIENT_CERT_CONTEXT / optional mTLS JSON client
+│   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + optional mTLS + CNG HMAC JSON client (policy, verify, push, decision consume, first-login QR enroll)
 │   │   ├── DomainGateFilter.h / .cpp               # ICredentialProviderFilter strict allowlist + RDP NLA UpdateRemoteCredential redirector
-│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile (standard + NLA 2FA-only with CredProtect LSASS handoff & ReportResult reveal), async Push polling
+│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile (standard + NLA 2FA-only + first-login GDI QR DIB enrollment), async Push polling
 │   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + SetSerialization (CPUS_LOGON & CPUS_UNLOCK_WORKSTATION NLA CredUnPack, SID/UPN match, Advise/CredentialsChanged) + SetUserArray
 │   │   ├── DllMain.cpp / DomainGateCP.def          # COM class factory & DllRegisterServer / DllUnregisterServer
 │   │   └── build-native.ps1                        # Hardened MSVC x64 build script (/W4 /WX /GS /guard:cf /sdl)
@@ -114,6 +114,9 @@ DomainGate/
 | `/api/v1/auth/push/initiate` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Start Push challenge & return 2-digit `matchNumber` |
 | `/api/v1/auth/push/{id}/status` | `GET` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Poll Push challenge state (strictly bound to authenticated machine) |
 | `/api/v1/auth/decision/consume` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Single-use verification & consumption of decision token bound to `(domain, user, machine, scenario)` |
+| `/api/v1/auth/enroll/totp/begin` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | First-time login-screen TOTP QR matrix provisioning (strictly gated on `EnrollRequired`) |
+| `/api/v1/auth/enroll/totp/confirm` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Confirm first-time login-screen TOTP code and issue single-use decision token |
+| `/api/v1/admin/ad/users` | `GET` | MFA-verified Admin session (any role) | Live RFC 4515-escaped Active Directory user search for Admin Console picker |
 | `/api/v1/auth/pkinit/issue` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Phase 2 seam: request short-lived AD CS logon cert |
 | `/api/v1/mobile/challenges/pending` | `GET` | `X-DomainGate-Device-Id` + `Bearer <deviceToken>` | List active Push challenges (omits `matchNumber`) |
 | `/api/v1/mobile/challenges/{id}/respond` | `POST` | `X-DomainGate-Device-Id` + `Bearer <deviceToken>` | Submit ECDSA-signed Push approval/denial + match number |

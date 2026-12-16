@@ -124,7 +124,7 @@ public sealed class KestrelTlsThumbprintTests
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(certA.Thumbprint.ToUpperInvariant(), observedThumbprint);
             Assert.Contains("\"healthy\"", body);
-            Assert.Contains("\"1.4.1\"", body);
+            Assert.Contains("\"1.5.0\"", body);
         }
         finally
         {

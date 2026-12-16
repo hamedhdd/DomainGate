@@ -22,7 +22,34 @@ enum FieldId : DWORD {
     FID_MFA_CODE       = 4,
     FID_SEND_PUSH_LINK = 5,
     FID_SUBMIT         = 6,
-    FID_COUNT          = 7
+    FID_QR_BITMAP      = 7,
+    FID_COUNT          = 8
+};
+
+struct PendingEnrollmentState {
+    std::wstring enrollmentId;
+    std::wstring domain;
+    std::wstring username;
+    std::wstring scenario;
+    HBITMAP qrBitmap = nullptr;
+
+    void Clear() noexcept {
+        enrollmentId.clear();
+        domain.clear();
+        username.clear();
+        scenario.clear();
+        if (qrBitmap) {
+            DeleteObject(qrBitmap);
+            qrBitmap = nullptr;
+        }
+    }
+
+    bool Matches(const std::wstring& d, const std::wstring& u, const std::wstring& s) const noexcept {
+        return !enrollmentId.empty()
+            && _wcsicmp(domain.c_str(), d.c_str()) == 0
+            && _wcsicmp(username.c_str(), u.c_str()) == 0
+            && _wcsicmp(scenario.c_str(), s.c_str()) == 0;
+    }
 };
 
 struct ApprovedPushState {
@@ -119,6 +146,7 @@ private:
     SecureWString _mfaCode;
     std::wstring _statusText;
     ApprovedPushState _approvedPush;
+    PendingEnrollmentState _pendingEnrollment;
     ICredentialProviderCredentialEvents* _events = nullptr;
 
     // Monotonic generation counter: bumping this atomically invalidates any in-flight push polling

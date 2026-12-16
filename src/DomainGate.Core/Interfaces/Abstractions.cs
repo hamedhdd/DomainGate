@@ -65,6 +65,12 @@ public interface IActiveDirectoryService
     Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default);
     Task<IReadOnlyList<AdUserSummary>> SearchUsersAsync(string? query, int maxResults = 25, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<AdUserSummary>>([]);
+    Task<IReadOnlyList<AdUserSummary>> ListGroupMembersAsync(string groupNameOrDn, int maxResults = 500, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<AdUserSummary>>([]);
+    Task<bool> ComputerAccountExistsAsync(string domain, string machineName, CancellationToken ct = default)
+        => Task.FromResult(false);
+    Task<bool> ValidateCredentialsAsync(string domain, string username, string password, CancellationToken ct = default)
+        => Task.FromResult(false);
 }
 
 /// <summary>
@@ -92,6 +98,25 @@ public interface IRateLimiter
 public interface IAuditLogger
 {
     Task WriteAsync(AuditEventEntry entry, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Pluggable external SIEM/monitoring sink (e.g. Windows Event Log, RFC 5424 Syslog).
+/// Implementations must be non-blocking and resilient so SIEM outages never impact MFA latency.
+/// </summary>
+public interface IAuditSink
+{
+    Task EmitAsync(AuditEventEntry entry, DateTimeOffset timestampUtc, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Optional SMS OTP delivery contract for self-service recovery/phone change flows.
+/// Implement and register in DI to integrate a custom SMS panel API.
+/// </summary>
+public interface ISmsNotificationProvider
+{
+    bool IsConfigured { get; }
+    Task<bool> SendOtpAsync(string phoneNumber, string code, CancellationToken ct = default);
 }
 
 public interface IConsumedTokenStore

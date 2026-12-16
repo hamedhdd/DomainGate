@@ -141,6 +141,46 @@
           </div>
         </div>
 
+        <div class="split-grid" style="margin-bottom: 18px;">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Silent endpoints (&gt;24h)</h2>
+              <span class="stat-meta" id="metricEnrollmentSummary">0% enrolled</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Endpoint</th>
+                    <th>Last seen (UTC)</th>
+                  </tr>
+                </thead>
+                <tbody id="overviewSilentMachinesBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Active lockouts</h2>
+              <span class="stat-meta" id="metricPendingMachines">0 pending approvals</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Account</th>
+                    <th>Type</th>
+                    <th>Remaining</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="overviewLockoutsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
         <div class="split-grid">
           <div class="panel">
             <div class="panel-header">
@@ -249,6 +289,29 @@
             </form>
             <p class="stat-meta" style="margin-top: 12px;">To allow first-time QR enrollment on the Windows/RDP logon screen, enable the policy opt-in and issue a time-limited one-time invite code for the user below.</p>
             <div id="enrollmentResult" class="result-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Bulk onboard Active Directory group</h2>
+            <span class="stat-meta">Creates users and printable one-time QR invite codes</span>
+          </div>
+          <div class="panel-body">
+            <form id="bulkOnboardForm" class="form-grid">
+              <div class="field">
+                <label for="bulkGroupInput">AD group name or Distinguished Name</label>
+                <input id="bulkGroupInput" class="input mono" type="text" placeholder="DomainGate-MFA-Users or CN=Finance,OU=Groups,DC=corp,DC=local" required>
+              </div>
+              <div class="field">
+                <label for="bulkTtlHours">Invite validity (hours)</label>
+                <input id="bulkTtlHours" class="input tabular" type="number" value="24" min="1" max="168" required>
+              </div>
+              <div>
+                <button class="btn btn-primary" type="submit">Onboard group &amp; generate invites</button>
+              </div>
+            </form>
+            <div id="bulkOnboardResult" class="result-box hidden"></div>
           </div>
         </div>
 

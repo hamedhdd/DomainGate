@@ -32,6 +32,19 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
         services.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
         services.AddSingleton<IPkinitCertificateIssuer, UnconfiguredPkinitCertificateIssuer>();
+        services.AddSingleton<ISmsNotificationProvider, UnconfiguredSmsNotificationProvider>();
+
+        var monSec = configuration.GetSection("DomainGate:Monitoring");
+        services.AddSingleton(new MonitoringOptions
+        {
+            EventLogEnabled = bool.TryParse(monSec["EventLogEnabled"], out bool elOn) && elOn,
+            EventLogSource = string.IsNullOrWhiteSpace(monSec["EventLogSource"]) ? "DomainGate" : monSec["EventLogSource"]!.Trim(),
+            SyslogHost = monSec["SyslogHost"],
+            SyslogPort = int.TryParse(monSec["SyslogPort"], out int sp) ? sp : 514,
+            SyslogProtocol = string.IsNullOrWhiteSpace(monSec["SyslogProtocol"]) ? "Udp" : monSec["SyslogProtocol"]!.Trim()
+        });
+        services.AddSingleton<IAuditSink, WindowsEventLogAuditSink>();
+        services.AddSingleton<IAuditSink, SyslogAuditSink>();
 
         var dbProvider = (configuration["Database:Provider"] ?? "Sqlite").Trim();
         var connStr = configuration["Database:ConnectionString"];
@@ -77,6 +90,14 @@ public static class InfrastructureServiceCollectionExtensions
                 .ToArray()
         };
         services.AddSingleton(adOptions);
+        var adAdminSec = configuration.GetSection("DomainGate:AdAdminAuth");
+        services.AddSingleton(new AdAdminAuthOptions
+        {
+            Enabled = bool.TryParse(adAdminSec["Enabled"], out bool adAdminEnabled) && adAdminEnabled,
+            SuperAdminGroup = adAdminSec["SuperAdminGroup"],
+            OperatorGroup = adAdminSec["OperatorGroup"],
+            AuditorGroup = adAdminSec["AuditorGroup"]
+        });
         services.AddSingleton<IDomainCanonicalizer, ActiveDirectoryDomainCanonicalizer>();
 
         if (adOptions.Mode.Equals("Ldaps", StringComparison.OrdinalIgnoreCase)

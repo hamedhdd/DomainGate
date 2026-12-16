@@ -2,6 +2,25 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.0.0] - 2026-12-16
+
+### Added
+- **Bulk Onboarding from AD Groups (`LdapActiveDirectoryService.cs`, `AdminRoutes.cs`, `index.html`, `admin.js`):**
+  - Added `IActiveDirectoryService.ListGroupMembersAsync` (RFC 4515 escaped, recursive `LDAP_MATCHING_RULE_IN_CHAIN`) and `POST /api/v1/admin/users/bulk-onboard`.
+  - Admin Console **Users** tab now includes a **Bulk onboard AD group** card that creates accounts and generates a printable / CSV-exportable table of one-time QR login invite codes while enforcing per-member Operator RBAC.
+- **Automatic Machine Registration via AD Computer Account + Admin Approval (`Entities.cs`, `EnrollmentAndMachineServices.cs`, `EndpointAuthRoutes.cs`, `AdminRoutes.cs`, `DomainGate.psm1`, `admin.js`):**
+  - Added `POST /api/v1/machines/auto-enroll` (verifies AD computer account `MACHINE$` exists & is enabled, creates `Pending` machine, rate-limited per IP), `POST /api/v1/machines/auto-enroll/{id}/pickup` (single-use AES-GCM encrypted credential pickup wiped atomically on delivery), SuperAdmin `POST /api/v1/admin/machines/{id}/approve` & `/reject`, and PowerShell `Request-DomainGateAutoEnroll` for zero-touch GPO startup rollout.
+- **AD-Backed Admin Console Sign-In with AD-Group Role Mapping (`LdapActiveDirectoryService.cs`, `InfrastructureServiceCollectionExtensions.cs`, `AdminRoutes.cs`):**
+  - Added `DomainGate:AdAdminAuth` (`Enabled`, `SuperAdminGroup`, `OperatorGroup`, `AuditorGroup`) authenticating domain admins via LDAPS/Kerberos bind, mapping highest AD group role on every login, preserving local break-glass admins, and continuing to enforce mandatory Admin TOTP MFA.
+- **Operational Dashboard (`AdminRoutes.cs`, `index.html`, `admin.js`):**
+  - Enriched `GET /api/v1/admin/dashboard` and the Overview tab with enrollment progress (`%`, active invites, active bypasses), **Silent endpoints (>24h)**, pending machine approval count, and **Active lockouts** with one-click **Unlock**.
+- **Windows Event Log & RFC 5424 Syslog SIEM Output (`SiemAuditSinks.cs`, `CompositeAuditLogger.cs`, `InfrastructureServiceCollectionExtensions.cs`):**
+  - Added pluggable `IAuditSink` fan-out supporting `WindowsEventLogAuditSink` (`DomainGate:Monitoring:EventLogEnabled`, Event IDs `1001`–`4001`) and non-blocking async `SyslogAuditSink` (`SyslogHost`, `SyslogPort`, `SyslogProtocol = Udp|Tcp`, bounded channel so SIEM outages never impact login latency).
+- **Optional Self-Service Portal + Pluggable SMS Interface (`SelfServiceRoutes.cs`, `self-service.html`, `self-service.js`, `Abstractions.cs`):**
+  - Added opt-in `/self-service.html` + `/api/v1/self-service/*` (`DomainGate:EnableSelfServicePortal = true`, default `false`) authenticated via AD password + live TOTP so users can regenerate recovery codes, issue a one-time phone pairing code, or revoke trusted-machine sessions.
+  - Added `ISmsNotificationProvider` in `DomainGate.Core` (default `UnconfiguredSmsNotificationProvider`) ready for custom SMS panel API plugins.
+- **Verification:** `54/54` `.NET` tests (`17` Core, `18` Setup, `19` Server) + `10/10` native COM harness checks passing.
+
 ## [1.7.0] - 2026-12-16
 
 ### Added

@@ -6,13 +6,19 @@ using Microsoft.Extensions.Logging;
 
 namespace DomainGate.Infrastructure.Logging;
 
-public sealed class CompositeAuditLogger(DomainGateDbContext db, ILogger<CompositeAuditLogger> logger) : IAuditLogger
+public sealed class CompositeAuditLogger(
+    DomainGateDbContext db,
+    ILogger<CompositeAuditLogger> logger,
+    IEnumerable<IAuditSink>? sinks = null) : IAuditLogger
 {
+    private readonly IReadOnlyList<IAuditSink> _sinks = sinks?.ToList() ?? [];
+
     public async Task WriteAsync(AuditEventEntry entry, CancellationToken ct = default)
     {
+        var now = DateTimeOffset.UtcNow;
         var entity = new AuditEvent
         {
-            TimestampUtc = DateTimeOffset.UtcNow,
+            TimestampUtc = now,
             CorrelationId = LogSanitizer.Sanitize(entry.CorrelationId, 64),
             EventType = LogSanitizer.Sanitize(entry.EventType, 64),
             Outcome = LogSanitizer.Sanitize(entry.Outcome, 64),
@@ -40,5 +46,17 @@ public sealed class CompositeAuditLogger(DomainGateDbContext db, ILogger<Composi
             entity.Scenario,
             entity.FactorUsed ?? "-",
             entity.Detail);
+
+        foreach (var sink in _sinks)
+        {
+            try
+            {
+                await sink.EmitAsync(entry, now, ct);
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "External audit sink {Sink} failed (non-fatal).", sink.GetType().Name);
+            }
+        }
     }
 }

@@ -178,6 +178,13 @@ public static class DatabaseInitializer
             await EnsureColumnAsync("Users", "TemporaryBypassRemainingUses", "INTEGER NULL");
             await EnsureColumnAsync("Users", "TemporaryBypassReason", "TEXT NULL");
             await EnsureColumnAsync("Users", "TemporaryBypassGrantedBy", "TEXT NULL");
+            await EnsureColumnAsync("RegisteredMachines", "ApprovalStatus", "TEXT NOT NULL DEFAULT 'Approved'");
+            await EnsureColumnAsync("RegisteredMachines", "EnrollmentPickupTokenHash", "TEXT NULL");
+            await EnsureColumnAsync("RegisteredMachines", "EnrollmentPickupExpiresAtUtc", "INTEGER NULL");
+            await EnsureColumnAsync("RegisteredMachines", "PendingApiKeyCiphertext", "TEXT NULL");
+            await EnsureColumnAsync("RegisteredMachines", "PendingApiKeyNonce", "TEXT NULL");
+            await EnsureColumnAsync("RegisteredMachines", "PendingApiKeyTag", "TEXT NULL");
+            await EnsureColumnAsync("AdminAccounts", "AuthSource", "TEXT NOT NULL DEFAULT 'Local'");
 
             using (var createTrusted = conn.CreateCommand())
             {

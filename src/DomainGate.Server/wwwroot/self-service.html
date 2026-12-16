@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DomainGate Self-Service</title>
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <main class="companion-wrap">
+    <div class="brand-row">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      </span>
+      <span class="brand-name">DomainGate Self-Service</span>
+    </div>
+
+    <div id="ssBanner" class="banner hidden" role="status"></div>
+
+    <section id="ssLoginPanel" class="panel">
+      <div class="panel-header">
+        <h1 class="panel-title">Sign in to manage your 2FA</h1>
+      </div>
+      <div class="panel-body">
+        <p class="page-subtitle">Verify your Active Directory password and current 6-digit authenticator code to regenerate recovery codes, pair a replacement phone, or revoke trusted machines.</p>
+        <form id="ssLoginForm" class="field">
+          <div class="field">
+            <label for="ssDomain">Domain</label>
+            <input id="ssDomain" class="input" type="text" placeholder="CORP" required>
+          </div>
+          <div class="field">
+            <label for="ssUsername">Username</label>
+            <input id="ssUsername" class="input" type="text" placeholder="jdoe" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label for="ssPassword">Active Directory password</label>
+            <input id="ssPassword" class="input" type="password" autocomplete="current-password" required>
+          </div>
+          <div class="field">
+            <label for="ssCode">Current 6-digit TOTP code</label>
+            <input id="ssCode" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" required>
+          </div>
+          <button class="btn btn-primary" type="submit">Verify and continue</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="ssPortalPanel" class="panel hidden">
+      <div class="panel-header">
+        <h2 class="panel-title" id="ssAccountTitle">Account</h2>
+        <button id="ssLogoutBtn" class="btn btn-sm" type="button">Sign out</button>
+      </div>
+      <div class="panel-body">
+        <div id="ssSummary" class="stat-meta" style="margin-bottom: 14px;"></div>
+        <div class="row-actions" style="margin-bottom: 14px;">
+          <button id="ssGenRecoveryBtn" class="btn btn-primary btn-sm" type="button">Regenerate recovery codes</button>
+          <button id="ssGenPhonePairBtn" class="btn btn-sm" type="button">Change / pair phone</button>
+          <button id="ssRevokeTrustedBtn" class="btn btn-danger btn-sm" type="button">Revoke trusted machines</button>
+        </div>
+        <div id="ssResultBox" class="result-box hidden"></div>
+      </div>
+    </section>
+  </main>
+  <script src="/js/self-service.js"></script>
+</body>
+</html>

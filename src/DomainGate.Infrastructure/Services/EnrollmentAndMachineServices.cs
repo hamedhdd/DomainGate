@@ -3,6 +3,7 @@ using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Core.Services;
 using DomainGate.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
 
 namespace DomainGate.Infrastructure.Services;
 
@@ -786,5 +787,181 @@ public sealed class MachineRegistrationService
         machine.LastSeenAtUtc = DateTimeOffset.UtcNow;
         await _machines.SaveChangesAsync(ct);
         return machine;
+    }
+
+    public sealed record AutoEnrollRequestResult(Guid RegistrationId, string Status, string PickupSecret, DateTimeOffset ExpiresAtUtc);
+    public sealed record AutoEnrollPickupResult(string Status, string? ApiKeyPlaintext = null, string? HmacSecretBase64 = null, string? Message = null);
+
+    public async Task<AutoEnrollRequestResult> RequestAutoEnrollmentAsync(
+        string domain,
+        string machineName,
+        string? clientCertThumbprint,
+        string clientIp,
+        CancellationToken ct = default)
+    {
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normMachine = LogSanitizer.Sanitize(machineName, 128).TrimEnd('$').ToUpperInvariant();
+        var normThumb = string.IsNullOrWhiteSpace(clientCertThumbprint)
+            ? null
+            : clientCertThumbprint.Trim().Replace(" ", "").ToUpperInvariant();
+
+        var existing = await _machines.FindByNameAsync(normDomain, normMachine, ct);
+        if (existing is not null && existing.IsActive && existing.ApprovalStatus == "Approved")
+            throw new InvalidOperationException("This workstation is already registered and active. Rotate its key from the Admin Console if needed.");
+
+        string pickupSecret = "dgp_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        var expires = DateTimeOffset.UtcNow.AddHours(24);
+        string pendingPrefix = "pend_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+
+        if (existing is null)
+        {
+            existing = new RegisteredMachine
+            {
+                Domain = normDomain,
+                MachineName = normMachine,
+                ClientCertThumbprint = normThumb,
+                ApiKeyPrefix = pendingPrefix,
+                ApiKeyHash = string.Empty,
+                EncryptedHmacKeyBase64 = string.Empty,
+                HmacNonceBase64 = string.Empty,
+                HmacTagBase64 = string.Empty,
+                IsActive = false,
+                ApprovalStatus = "Pending",
+                EnrollmentPickupTokenHash = _tokenHasher.Hash(pickupSecret),
+                EnrollmentPickupExpiresAtUtc = expires
+            };
+            await _machines.AddAsync(existing, ct);
+        }
+        else
+        {
+            existing.ClientCertThumbprint = normThumb ?? existing.ClientCertThumbprint;
+            existing.IsActive = false;
+            existing.ApprovalStatus = "Pending";
+            existing.EnrollmentPickupTokenHash = _tokenHasher.Hash(pickupSecret);
+            existing.EnrollmentPickupExpiresAtUtc = expires;
+            existing.PendingApiKeyCiphertext = null;
+            existing.PendingApiKeyNonce = null;
+            existing.PendingApiKeyTag = null;
+        }
+
+        await _machines.SaveChangesAsync(ct);
+
+        await _audit.WriteAsync(new AuditEventEntry(
+            Guid.NewGuid().ToString("N")[..12], "MachineAutoEnrollRequested", "PendingApproval",
+            normDomain, "SYSTEM", normMachine, LogSanitizer.Sanitize(clientIp, 64), LogonScenario.Unknown, null,
+            $"Workstation '{normDomain}\\{normMachine}' requested automatic registration (pending admin approval)."), ct);
+
+        return new AutoEnrollRequestResult(existing.Id, "Pending", pickupSecret, expires);
+    }
+
+    public async Task<bool> ApprovePendingMachineAsync(Guid machineId, string approvedByAdmin, DomainGateDbContext db, CancellationToken ct = default)
+    {
+        var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == machineId, ct);
+        if (machine is null || machine.ApprovalStatus != "Pending")
+            return false;
+
+        string prefix = "dgm_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        string secretPart = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        string apiKeyPlaintext = $"{prefix}.{secretPart}";
+
+        byte[] hmacKey = RandomNumberGenerator.GetBytes(32);
+        string hmacBase64 = Convert.ToBase64String(hmacKey);
+        var encHmac = _protector.Encrypt(hmacKey);
+        CryptographicOperations.ZeroMemory(hmacKey);
+
+        // Encrypt one-time pickup bundle so the waiting endpoint can retrieve its keys once over TLS
+        byte[] pickupJson = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { apiKeyPlaintext, hmacSecretBase64 = hmacBase64 });
+        var encPickup = _protector.Encrypt(pickupJson);
+        CryptographicOperations.ZeroMemory(pickupJson);
+
+        machine.ApiKeyPrefix = prefix;
+        machine.ApiKeyHash = _tokenHasher.Hash(apiKeyPlaintext);
+        machine.EncryptedHmacKeyBase64 = encHmac.CiphertextBase64;
+        machine.HmacNonceBase64 = encHmac.NonceBase64;
+        machine.HmacTagBase64 = encHmac.TagBase64;
+        machine.PendingApiKeyCiphertext = encPickup.CiphertextBase64;
+        machine.PendingApiKeyNonce = encPickup.NonceBase64;
+        machine.PendingApiKeyTag = encPickup.TagBase64;
+        machine.ApprovalStatus = "Approved";
+        machine.IsActive = true;
+        await db.SaveChangesAsync(ct);
+
+        string actor = LogSanitizer.NormalizeUsername(approvedByAdmin);
+        await _audit.WriteAsync(new AuditEventEntry(
+            Guid.NewGuid().ToString("N")[..12], "MachineAutoEnrollApproved", "Approved",
+            machine.Domain, actor, machine.MachineName, "CONSOLE", LogonScenario.Unknown, null,
+            $"Admin '{actor}' approved auto-enrolled workstation '{machine.Domain}\\{machine.MachineName}' (prefix={prefix})."), ct);
+        return true;
+    }
+
+    public async Task<bool> RejectPendingMachineAsync(Guid machineId, string rejectedByAdmin, DomainGateDbContext db, CancellationToken ct = default)
+    {
+        var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == machineId, ct);
+        if (machine is null || machine.ApprovalStatus != "Pending")
+            return false;
+
+        machine.ApprovalStatus = "Rejected";
+        machine.IsActive = false;
+        machine.EnrollmentPickupTokenHash = null;
+        machine.EnrollmentPickupExpiresAtUtc = null;
+        machine.PendingApiKeyCiphertext = null;
+        machine.PendingApiKeyNonce = null;
+        machine.PendingApiKeyTag = null;
+        await db.SaveChangesAsync(ct);
+
+        string actor = LogSanitizer.NormalizeUsername(rejectedByAdmin);
+        await _audit.WriteAsync(new AuditEventEntry(
+            Guid.NewGuid().ToString("N")[..12], "MachineAutoEnrollRejected", "Rejected",
+            machine.Domain, actor, machine.MachineName, "CONSOLE", LogonScenario.Unknown, null,
+            $"Admin '{actor}' rejected auto-enrolled workstation '{machine.Domain}\\{machine.MachineName}'."), ct);
+        return true;
+    }
+
+    public async Task<AutoEnrollPickupResult?> PickupAutoEnrollmentAsync(Guid machineId, string pickupSecret, string clientIp, DomainGateDbContext db, CancellationToken ct = default)
+    {
+        var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == machineId, ct);
+        if (machine is null || string.IsNullOrWhiteSpace(machine.EnrollmentPickupTokenHash))
+            return null;
+
+        if (machine.EnrollmentPickupExpiresAtUtc is null || machine.EnrollmentPickupExpiresAtUtc <= DateTimeOffset.UtcNow)
+            return new AutoEnrollPickupResult("Expired", Message: "Auto-enrollment request expired.");
+
+        if (!_tokenHasher.Verify(pickupSecret, machine.EnrollmentPickupTokenHash))
+            return null;
+
+        if (machine.ApprovalStatus == "Pending")
+            return new AutoEnrollPickupResult("Pending", Message: "Awaiting administrator approval.");
+
+        if (machine.ApprovalStatus != "Approved" || string.IsNullOrWhiteSpace(machine.PendingApiKeyCiphertext))
+            return new AutoEnrollPickupResult(machine.ApprovalStatus, Message: "Credentials already picked up or request rejected.");
+
+        byte[] plainBytes = _protector.Decrypt(new EncryptedPayload(
+            machine.PendingApiKeyCiphertext, machine.PendingApiKeyNonce!, machine.PendingApiKeyTag!));
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(plainBytes);
+            string apiKey = doc.RootElement.GetProperty("apiKeyPlaintext").GetString()!;
+            string hmacKey = doc.RootElement.GetProperty("hmacSecretBase64").GetString()!;
+
+            // Single-use pickup: wipe encrypted bundle & pickup token immediately
+            machine.EnrollmentPickupTokenHash = null;
+            machine.EnrollmentPickupExpiresAtUtc = null;
+            machine.PendingApiKeyCiphertext = null;
+            machine.PendingApiKeyNonce = null;
+            machine.PendingApiKeyTag = null;
+            machine.LastSeenAtUtc = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(ct);
+
+            await _audit.WriteAsync(new AuditEventEntry(
+                Guid.NewGuid().ToString("N")[..12], "MachineAutoEnrollPickedUp", "Succeeded",
+                machine.Domain, "SYSTEM", machine.MachineName, LogSanitizer.Sanitize(clientIp, 64), LogonScenario.Unknown, null,
+                $"Workstation '{machine.Domain}\\{machine.MachineName}' completed one-time credential pickup."), ct);
+
+            return new AutoEnrollPickupResult("Approved", apiKey, hmacKey, "Credentials delivered.");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plainBytes);
+        }
     }
 }

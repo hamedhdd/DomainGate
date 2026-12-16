@@ -17,6 +17,8 @@ public static class EndpointAuthRoutes
     public sealed record EnrollBeginHttpRequest(string Domain, string Username, string EnrollmentCode, LogonScenario Scenario);
     public sealed record EnrollConfirmHttpRequest(string Domain, string Username, Guid EnrollmentId, string Code, LogonScenario Scenario);
     public sealed record PkinitHttpRequest(string Domain, string Username, string UserPrincipalName, string CsrDerBase64);
+    public sealed record MachineAutoEnrollHttpRequest(string Domain, string MachineName, string? ClientCertThumbprint);
+    public sealed record MachineAutoEnrollPickupHttpRequest(string PickupSecret);
 
     public static void MapEndpointAuthRoutes(this WebApplication app)
     {
@@ -24,7 +26,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "1.7.0",
+            version = "2.0.0",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -396,6 +398,83 @@ public static class EndpointAuthRoutes
                 succeeded = true,
                 certificateDerBase64 = Convert.ToBase64String(result.CertificateDer!),
                 notAfterUtc = result.NotAfterUtc
+            });
+        });
+
+        // Automatic workstation registration (unauthenticated, rate-limited per IP, verifies AD computer account,
+        // requires explicit SuperAdmin approval in Admin Console before becoming active).
+        var machines = app.MapGroup("/api/v1/machines");
+
+        machines.MapPost("/auto-enroll", async (
+            MachineAutoEnrollHttpRequest body,
+            HttpContext http,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            MachineRegistrationService machineSvc,
+            IRateLimiter rateLimiter,
+            CancellationToken ct) =>
+        {
+            var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var rl = rateLimiter.CheckAndConsume($"machine-autoenroll-ip:{clientIp}", 20, TimeSpan.FromMinutes(15));
+            if (!rl.Allowed)
+                return Results.Problem("Too many auto-enrollment requests.", statusCode: StatusCodes.Status429TooManyRequests);
+
+            if (string.IsNullOrWhiteSpace(body.MachineName))
+                return Results.BadRequest(new { error = "MachineName is required." });
+
+            string domain = string.IsNullOrWhiteSpace(body.Domain) ? adOptions.DefaultDomain : body.Domain.Trim();
+            if (!adOptions.IsManagedDomain(domain))
+                return Results.BadRequest(new { error = $"Domain must match the configured Active Directory domain '{adOptions.DefaultDomain}'." });
+
+            bool existsInAd = await adService.ComputerAccountExistsAsync(domain, body.MachineName.Trim(), ct);
+            if (!existsInAd)
+                return Results.Json(new { error = "Computer account was not found or is disabled in Active Directory." }, statusCode: StatusCodes.Status403Forbidden);
+
+            try
+            {
+                var res = await machineSvc.RequestAutoEnrollmentAsync(domain, body.MachineName.Trim(), body.ClientCertThumbprint, clientIp, ct);
+                return Results.Ok(new
+                {
+                    registrationId = res.RegistrationId,
+                    status = res.Status,
+                    pickupSecret = res.PickupSecret,
+                    expiresAtUtc = res.ExpiresAtUtc,
+                    message = "Workstation registration submitted and awaiting administrator approval."
+                });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = ex.Message });
+            }
+        });
+
+        machines.MapPost("/auto-enroll/{id:guid}/pickup", async (
+            Guid id,
+            MachineAutoEnrollPickupHttpRequest body,
+            HttpContext http,
+            DomainGate.Infrastructure.Persistence.DomainGateDbContext db,
+            MachineRegistrationService machineSvc,
+            IRateLimiter rateLimiter,
+            CancellationToken ct) =>
+        {
+            var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var rl = rateLimiter.CheckAndConsume($"machine-pickup-ip:{clientIp}", 60, TimeSpan.FromMinutes(5));
+            if (!rl.Allowed)
+                return Results.Problem("Too many pickup requests.", statusCode: StatusCodes.Status429TooManyRequests);
+
+            if (string.IsNullOrWhiteSpace(body.PickupSecret))
+                return Results.BadRequest(new { error = "PickupSecret is required." });
+
+            var res = await machineSvc.PickupAutoEnrollmentAsync(id, body.PickupSecret.Trim(), clientIp, db, ct);
+            if (res is null)
+                return Results.Unauthorized();
+
+            return Results.Ok(new
+            {
+                status = res.Status,
+                apiKeyPlaintext = res.ApiKeyPlaintext,
+                hmacSecretBase64 = res.HmacSecretBase64,
+                message = res.Message
             });
         });
     }

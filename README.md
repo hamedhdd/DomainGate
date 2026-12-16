@@ -143,7 +143,7 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
    - **Failure Mode:** Keep **Fail-Closed** (`FailOpenOnServerError = 0`) in production.
 3. **Deploy MSI Silently (wait for completion in PowerShell):**
    ```powershell
-   Start-Process msiexec.exe -Wait -ArgumentList '/i "DomainGateEndpoint-1.6.0-x64.msi" /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"'
+   Start-Process msiexec.exe -Wait -ArgumentList '/i "DomainGateEndpoint-2.0.0-x64.msi" /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"'
    ```
 4. **Register Machine Key & Mandatory HMAC Signing Key (if not using mTLS):**
    ```powershell

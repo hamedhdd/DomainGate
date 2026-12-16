@@ -45,6 +45,7 @@ public static class AdminRoutes
     public sealed record IssueLoginInviteRequest(int TtlHours = 24);
     public sealed record IssuePushPairingCodeRequest(int ValidMinutes = 15);
     public sealed record TemporaryBypassRequest(int DurationMinutes = 30, int? MaxUses = 1, string Reason = "");
+    public sealed record BulkOnboardGroupRequest(string GroupNameOrDn, int TtlHours = 24);
     public sealed record RegisterMachineRequest(string Domain, string MachineName, string? ClientCertThumbprint);
 
     public static void MapAdminRoutes(this WebApplication app)
@@ -56,6 +57,9 @@ public static class AdminRoutes
             IPasswordHasher hasher,
             AdminSessionStore sessions,
             IRateLimiter rateLimiter,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            DomainGate.Infrastructure.ActiveDirectory.AdAdminAuthOptions adAdminAuth,
             IAuditLogger audit,
             CancellationToken ct) =>
         {
@@ -76,11 +80,61 @@ public static class AdminRoutes
                 return Results.Problem("Account temporarily locked.", statusCode: StatusCodes.Status423Locked);
             }
 
-            // Constant-time Argon2id work even when username does not exist to prevent admin username enumeration timing oracle.
-            string dummyHash = _dummyPasswordHash ??= hasher.Hash("DomainGate-Dummy-Timing-Guard-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)));
-            bool passwordOk = admin is not null
-                ? hasher.Verify(body.Password ?? string.Empty, admin.PasswordHash)
-                : hasher.Verify(body.Password ?? string.Empty, dummyHash) && false;
+            bool passwordOk = false;
+
+            // Path A: AD-backed Admin Console authentication with AD-group role mapping (re-evaluates AD group membership on every login)
+            if (adAdminAuth.Enabled && (admin is null || admin.AuthSource == "ActiveDirectory"))
+            {
+                string adDomain = adOptions.DefaultDomain;
+                string adSam = normUser;
+                int slash = normUser.IndexOf('\\');
+                if (slash > 0 && slash < normUser.Length - 1)
+                {
+                    adDomain = normUser[..slash].ToUpperInvariant();
+                    adSam = normUser[(slash + 1)..];
+                }
+
+                bool adCredOk = await adService.ValidateCredentialsAsync(adDomain, adSam, body.Password ?? string.Empty, ct);
+                if (adCredOk)
+                {
+                    var adUser = await adService.ResolveUserAsync(adDomain, adSam, ct);
+                    string? mappedRole = adUser is not null && adUser.IsEnabled
+                        ? ResolveAdAdminRole(adUser, adAdminAuth)
+                        : null;
+
+                    if (mappedRole is not null)
+                    {
+                        if (admin is null)
+                        {
+                            admin = new AdminAccount
+                            {
+                                Username = normUser,
+                                PasswordHash = "AD_MANAGED",
+                                Role = mappedRole,
+                                AuthSource = "ActiveDirectory",
+                                IsActive = true
+                            };
+                            db.AdminAccounts.Add(admin);
+                            await db.SaveChangesAsync(ct);
+                        }
+                        else if (!admin.Role.Equals(mappedRole, StringComparison.OrdinalIgnoreCase))
+                        {
+                            admin.Role = mappedRole;
+                            await db.SaveChangesAsync(ct);
+                        }
+                        passwordOk = true;
+                    }
+                }
+            }
+
+            // Path B: Local break-glass / local AdminAccount password verification (constant-time Argon2id guard)
+            if (!passwordOk)
+            {
+                string dummyHash = _dummyPasswordHash ??= hasher.Hash("DomainGate-Dummy-Timing-Guard-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)));
+                passwordOk = admin is not null && admin.AuthSource == "Local"
+                    ? hasher.Verify(body.Password ?? string.Empty, admin.PasswordHash)
+                    : hasher.Verify(body.Password ?? string.Empty, dummyHash) && false;
+            }
 
             if (admin is null || !passwordOk)
             {
@@ -233,15 +287,50 @@ public static class AdminRoutes
             IAuditRepository audits,
             IPushChallengeRepository pushes,
             IPkinitCertificateIssuer pkinit,
+            DomainGateDbContext db,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             CancellationToken ct) =>
         {
+            var now = DateTimeOffset.UtcNow;
             var allUsers = await users.ListAllAsync(ct);
             var allMachines = await machines.ListAllAsync(ct);
             var allPolicies = await policies.ListAllOrderedAsync(ct);
-            var stats = await audits.GetLast24hStatsAsync(DateTimeOffset.UtcNow, ct);
+            var stats = await audits.GetLast24hStatsAsync(now, ct);
             var recentAudit = await audits.QueryRecentAsync(null, null, null, 25, ct);
             var recentPush = await pushes.ListRecentAsync(10, ct);
+
+            int enrolledCount = allUsers.Count(u => u.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) || u.PushDevices.Any(d => d.IsActive));
+            int enrollmentPct = allUsers.Count == 0 ? 0 : (int)Math.Round(enrolledCount * 100.0 / allUsers.Count);
+            var silentThreshold = now.AddHours(-24);
+            var silentMachines = allMachines
+                .Where(m => m.IsActive && m.ApprovalStatus == "Approved" && (m.LastSeenAtUtc is null || m.LastSeenAtUtc < silentThreshold))
+                .OrderBy(m => m.LastSeenAtUtc ?? DateTimeOffset.MinValue)
+                .Take(25)
+                .Select(m => new { m.Id, m.Domain, m.MachineName, m.LastSeenAtUtc, m.CreatedAtUtc })
+                .ToList();
+
+            var lockedUsers = allUsers
+                .Where(u => u.LockoutUntilUtc is not null && u.LockoutUntilUtc > now)
+                .Select(u => new
+                {
+                    id = u.Id,
+                    kind = "User",
+                    account = $"{u.Domain}\\{u.SamAccountName}",
+                    lockoutUntilUtc = u.LockoutUntilUtc,
+                    remainingSeconds = Math.Max(1, (int)Math.Ceiling((u.LockoutUntilUtc!.Value - now).TotalSeconds))
+                });
+
+            var lockedAdmins = (await db.AdminAccounts.AsNoTracking()
+                .Where(a => a.LockoutUntilUtc != null && a.LockoutUntilUtc > now)
+                .ToListAsync(ct))
+                .Select(a => new
+                {
+                    id = a.Id,
+                    kind = "Admin",
+                    account = a.Username,
+                    lockoutUntilUtc = a.LockoutUntilUtc,
+                    remainingSeconds = Math.Max(1, (int)Math.Ceiling((a.LockoutUntilUtc!.Value - now).TotalSeconds))
+                });
 
             return Results.Ok(new
             {
@@ -253,9 +342,15 @@ public static class AdminRoutes
                 metrics = new
                 {
                     totalUsers = allUsers.Count,
-                    enrolledUsers = allUsers.Count(u => u.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) || u.PushDevices.Any(d => d.IsActive)),
+                    enrolledUsers = enrolledCount,
+                    unenrolledUsers = Math.Max(0, allUsers.Count - enrolledCount),
+                    enrollmentPercent = enrollmentPct,
+                    activeInvites = allUsers.Count(u => u.HasActiveLoginEnrollmentInvite(now)),
+                    activeBypasses = allUsers.Count(u => u.HasActiveTemporaryBypass(now)),
                     breakGlassUsers = allUsers.Count(u => u.IsBreakGlass),
                     activeMachines = allMachines.Count(m => m.IsActive),
+                    pendingMachineApprovals = allMachines.Count(m => m.ApprovalStatus == "Pending"),
+                    silentMachineCount = silentMachines.Count,
                     enabledPolicies = allPolicies.Count(p => p.IsEnabled),
                     authTotal24h = stats.Total24h,
                     authSucceeded24h = stats.Succeeded24h,
@@ -263,6 +358,8 @@ public static class AdminRoutes
                     pushApproved24h = stats.PushApproved24h,
                     pkinitEnabled = pkinit.IsConfigured
                 },
+                silentMachines,
+                lockedAccounts = lockedUsers.Concat(lockedAdmins).OrderByDescending(x => x.remainingSeconds).ToList(),
                 recentAudit,
                 recentChallenges = recentPush.Select(c => new
                 {
@@ -376,6 +473,7 @@ public static class AdminRoutes
                 m.ClientCertThumbprint,
                 m.ApiKeyPrefix,
                 m.IsActive,
+                m.ApprovalStatus,
                 m.AgentVersion,
                 m.CreatedAtUtc,
                 m.LastSeenAtUtc
@@ -418,6 +516,77 @@ public static class AdminRoutes
                 LogonScenario.Unknown, null,
                 $"Admin '{session.Username}' ({session.Role}) added/enabled user (breakGlass={user.IsBreakGlass})."), ct);
             return Results.Created($"/api/v1/admin/users/{user.Id}", new { user.Id, user.Domain, user.SamAccountName, user.DisplayName, user.IsBreakGlass });
+        });
+
+        adminOperator.MapPost("/users/bulk-onboard", async (
+            BulkOnboardGroupRequest body,
+            HttpContext http,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            EnrollmentService enrollment,
+            IPolicyRepository policies,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(body.GroupNameOrDn))
+                return Results.BadRequest(new { error = "AD group name or DN is required." });
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var members = await adService.ListGroupMembersAsync(body.GroupNameOrDn.Trim(), 500, ct);
+            if (members.Count == 0)
+                return Results.Ok(new { onboarded = Array.Empty<object>(), skipped = Array.Empty<object>(), message = "No enabled AD users found in that group." });
+
+            var onboarded = new List<object>();
+            var skipped = new List<object>();
+            string canonicalDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain);
+            int ttl = Math.Clamp(body.TtlHours, 1, 168);
+
+            foreach (var m in members)
+            {
+                try
+                {
+                    var user = await enrollment.EnsureUserAsync(canonicalDomain, m.SamAccountName, m.DisplayName, isBreakGlass: false, ct, m.UserPrincipalName);
+                    var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
+                    if (deny is not null)
+                    {
+                        skipped.Add(new { samAccountName = m.SamAccountName, displayName = m.DisplayName, reason = "Skipped (privileged or already enrolled; SuperAdmin required)." });
+                        continue;
+                    }
+
+                    bool alreadyEnrolled = user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) || user.PushDevices.Any(d => d.IsActive);
+                    if (alreadyEnrolled)
+                    {
+                        skipped.Add(new { samAccountName = m.SamAccountName, displayName = m.DisplayName, reason = "Already enrolled in 2FA." });
+                        continue;
+                    }
+
+                    var invite = await enrollment.IssueLoginEnrollmentInviteAsync(user.Id, ttl, session.Username, ct);
+                    onboarded.Add(new
+                    {
+                        userId = user.Id,
+                        domain = user.Domain,
+                        samAccountName = user.SamAccountName,
+                        displayName = user.DisplayName,
+                        inviteCode = invite.InviteCode,
+                        expiresAtUtc = invite.ExpiresAtUtc
+                    });
+                }
+                catch (Exception ex)
+                {
+                    skipped.Add(new { samAccountName = m.SamAccountName, displayName = m.DisplayName, reason = LogSanitizer.Sanitize(ex.Message, 128) });
+                }
+            }
+
+            var enabledRules = await policies.ListEnabledOrderedAsync(ct);
+            bool anyPolicyAllowsLoginEnrollment = enabledRules.Any(r => r.AllowLoginScreenEnrollment);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "BulkGroupOnboard", "Succeeded",
+                canonicalDomain, session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' bulk-onboarded AD group '{LogSanitizer.Sanitize(body.GroupNameOrDn, 128)}': {onboarded.Count} onboarded, {skipped.Count} skipped."), ct);
+
+            return Results.Ok(new { onboarded, skipped, anyPolicyAllowsLoginEnrollment });
         });
 
         adminOperator.MapPatch("/users/{id:guid}", async (
@@ -898,6 +1067,20 @@ public static class AdminRoutes
             return Results.Ok(rule);
         });
 
+        adminSuper.MapPost("/machines/{id:guid}/approve", async (Guid id, HttpContext http, DomainGateDbContext db, MachineRegistrationService machineSvc, CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            bool ok = await machineSvc.ApprovePendingMachineAsync(id, session.Username, db, ct);
+            return ok ? Results.Ok(new { approved = true }) : Results.NotFound();
+        });
+
+        adminSuper.MapPost("/machines/{id:guid}/reject", async (Guid id, HttpContext http, DomainGateDbContext db, MachineRegistrationService machineSvc, CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            bool ok = await machineSvc.RejectPendingMachineAsync(id, session.Username, db, ct);
+            return ok ? Results.Ok(new { rejected = true }) : Results.NotFound();
+        });
+
         adminSuper.MapDelete("/machines/{id:guid}", async (Guid id, HttpContext http, DomainGateDbContext db, IAuditLogger audit, CancellationToken ct) =>
         {
             var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == id, ct);
@@ -1235,6 +1418,22 @@ public static class AdminRoutes
             isEnrollmentConfirm ? "Admin MFA enrolled and session upgraded." : "Admin MFA step-up succeeded."), ct);
 
         return Results.Ok(new { username = admin.Username, role = admin.Role, mfaVerified = true });
+    }
+
+    private static string? ResolveAdAdminRole(AdUserInfo adUser, DomainGate.Infrastructure.ActiveDirectory.AdAdminAuthOptions opts)
+    {
+        static bool MatchesGroup(AdUserInfo u, string? target)
+        {
+            if (string.IsNullOrWhiteSpace(target)) return false;
+            string normTarget = PolicyEngine.NormalizeGroupTarget(target.Trim());
+            return u.MemberOfGroups.Any(g =>
+                string.Equals(PolicyEngine.NormalizeGroupTarget(g), normTarget, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (MatchesGroup(adUser, opts.SuperAdminGroup)) return "SuperAdmin";
+        if (MatchesGroup(adUser, opts.OperatorGroup)) return "Operator";
+        if (MatchesGroup(adUser, opts.AuditorGroup)) return "Auditor";
+        return null;
     }
 
     private static void AppendSessionCookie(HttpContext http, string token, TimeSpan maxAge)

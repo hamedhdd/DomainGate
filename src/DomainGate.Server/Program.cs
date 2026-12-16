@@ -71,6 +71,7 @@ await DatabaseInitializer.InitializeAsync(app.Services, app.Configuration, app.L
 
 app.MapEndpointAuthRoutes();
 app.MapMobilePushRoutes();
+app.MapSelfServiceRoutes();
 app.MapAdminRoutes();
 
 app.Run();

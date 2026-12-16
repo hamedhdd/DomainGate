@@ -46,6 +46,14 @@ public sealed class ActiveDirectoryOptions
     }
 }
 
+public sealed class AdAdminAuthOptions
+{
+    public bool Enabled { get; set; }
+    public string? SuperAdminGroup { get; set; }
+    public string? OperatorGroup { get; set; }
+    public string? AuditorGroup { get; set; }
+}
+
 /// <summary>
 /// Canonicalizes aliases of the configured managed Active Directory domain (DNS FQDN or NetBIOS)
 /// to the canonical uppercase NetBIOS DefaultDomain, while keeping unmanaged/foreign domains isolated.
@@ -300,6 +308,126 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             adminCount);
     }
 
+    public Task<IReadOnlyList<AdUserSummary>> ListGroupMembersAsync(string groupNameOrDn, int maxResults = 500, CancellationToken ct = default)
+    {
+        return Task.Run<IReadOnlyList<AdUserSummary>>(() =>
+        {
+            if (string.IsNullOrWhiteSpace(groupNameOrDn))
+                return [];
+
+            int cap = Math.Clamp(maxResults, 1, 500);
+            string baseDn = _options.BaseDn;
+            using var connection = CreateBoundConnection();
+
+            string groupDn = groupNameOrDn.Trim();
+            if (!groupDn.Contains('='))
+            {
+                string escGroup = EscapeLdapFilterValue(groupDn);
+                var gReq = new SearchRequest(baseDn, $"(&(objectCategory=group)(|(cn={escGroup})(sAMAccountName={escGroup})))", SearchScope.Subtree, "distinguishedName")
+                {
+                    SizeLimit = 1
+                };
+                var gResp = (SearchResponse)connection.SendRequest(gReq);
+                if (gResp.Entries.Count == 0)
+                    return [];
+                groupDn = gResp.Entries[0].DistinguishedName;
+            }
+
+            string escDn = EscapeLdapFilterValue(groupDn);
+            string filter = $"(&(objectCategory=person)(objectClass=user)(memberOf:1.2.840.113556.1.4.1941:={escDn}))";
+            var req = new SearchRequest(baseDn, filter, SearchScope.Subtree, "sAMAccountName", "displayName", "userPrincipalName", "userAccountControl")
+            {
+                SizeLimit = cap
+            };
+
+            var resp = (SearchResponse)connection.SendRequest(req);
+            var results = new List<AdUserSummary>(resp.Entries.Count);
+            string dom = LogSanitizer.NormalizeDomain(_options.DefaultDomain);
+            foreach (SearchResultEntry entry in resp.Entries)
+            {
+                string? sam = GetSingleAttr(entry, "sAMAccountName");
+                if (string.IsNullOrWhiteSpace(sam) || sam.EndsWith('$')) continue;
+                int uac = int.TryParse(GetSingleAttr(entry, "userAccountControl"), out int v) ? v : 0;
+                bool isEnabled = (uac & 0x0002) == 0;
+                if (!isEnabled) continue;
+                string display = GetSingleAttr(entry, "displayName") ?? sam;
+                string? upn = GetSingleAttr(entry, "userPrincipalName");
+                results.Add(new AdUserSummary(dom, sam.ToLowerInvariant(), upn, display, true));
+            }
+            return results;
+        }, ct);
+    }
+
+    public Task<bool> ComputerAccountExistsAsync(string domain, string machineName, CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            if (!_options.IsManagedDomain(domain) || string.IsNullOrWhiteSpace(machineName))
+                return false;
+
+            string clean = LogSanitizer.Sanitize(machineName, 128).TrimEnd('$');
+            if (string.IsNullOrWhiteSpace(clean))
+                return false;
+
+            string esc = EscapeLdapFilterValue(clean + "$");
+            using var connection = CreateBoundConnection();
+            var req = new SearchRequest(_options.BaseDn, $"(&(objectCategory=computer)(sAMAccountName={esc}))", SearchScope.Subtree, "userAccountControl")
+            {
+                SizeLimit = 1
+            };
+            var resp = (SearchResponse)connection.SendRequest(req);
+            if (resp.Entries.Count == 0)
+                return false;
+            int uac = int.TryParse(GetSingleAttr(resp.Entries[0], "userAccountControl"), out int v) ? v : 0;
+            return (uac & 0x0002) == 0;
+        }, ct);
+    }
+
+    public Task<bool> ValidateCredentialsAsync(string domain, string username, string password, CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
+                return false;
+
+            string effectiveDomain = string.IsNullOrWhiteSpace(domain) ? _options.DefaultDomain : domain.Trim();
+            if (!_options.IsManagedDomain(effectiveDomain))
+                return false;
+
+            bool useKerberosMode = _options.Mode.Equals("LdapKerberos", StringComparison.OrdinalIgnoreCase);
+            int port = _options.Port > 0 ? _options.Port : (useKerberosMode ? 389 : 636);
+            var id = new LdapDirectoryIdentifier(_options.DomainController, port, fullyQualifiedDnsHostName: true, connectionless: false);
+            using var conn = new LdapConnection(id);
+            conn.SessionOptions.ProtocolVersion = 3;
+            conn.SessionOptions.ReferralChasing = ReferralChasingOptions.None;
+            conn.Timeout = TimeSpan.FromSeconds(10);
+
+            if (useKerberosMode)
+            {
+                conn.SessionOptions.Signing = true;
+                conn.SessionOptions.Sealing = true;
+                conn.AuthType = AuthType.Kerberos;
+                conn.Credential = new NetworkCredential(username.Trim(), password, _options.DefaultDomain);
+            }
+            else
+            {
+                conn.SessionOptions.SecureSocketLayer = true;
+                conn.AuthType = AuthType.Negotiate;
+                conn.Credential = new NetworkCredential(username.Trim(), password, _options.DefaultDomain);
+            }
+
+            try
+            {
+                conn.Bind();
+                return true;
+            }
+            catch (LdapException)
+            {
+                return false;
+            }
+        }, ct);
+    }
+
     /// <summary>
     /// Escapes untrusted input per RFC 4515 to prevent LDAP filter injection.
     /// </summary>
@@ -456,5 +584,36 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
                 (u.UserPrincipalName?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false));
 
         return Task.FromResult<IReadOnlyList<AdUserSummary>>(filtered.Take(Math.Clamp(maxResults, 1, 50)).ToList());
+    }
+
+    public Task<IReadOnlyList<AdUserSummary>> ListGroupMembersAsync(string groupNameOrDn, int maxResults = 500, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(groupNameOrDn))
+            return Task.FromResult<IReadOnlyList<AdUserSummary>>([]);
+        string dom = LogSanitizer.NormalizeDomain(_options.DefaultDomain);
+        string dns = string.IsNullOrWhiteSpace(_options.DnsDomainName) ? $"{dom.ToLowerInvariant()}.local" : _options.DnsDomainName.ToLowerInvariant();
+        IReadOnlyList<AdUserSummary> members =
+        [
+            new AdUserSummary(dom, "alice", $"alice@{dns}", "Alice Example", true),
+            new AdUserSummary(dom, "bob", $"bob@{dns}", "Bob Example", true),
+            new AdUserSummary(dom, "jdoe", $"jdoe@{dns}", "Jane Doe", true)
+        ];
+        return Task.FromResult<IReadOnlyList<AdUserSummary>>(members.Take(Math.Clamp(maxResults, 1, 500)).ToList());
+    }
+
+    public Task<bool> ComputerAccountExistsAsync(string domain, string machineName, CancellationToken ct = default)
+    {
+        bool ok = _options.IsManagedDomain(domain)
+            && !string.IsNullOrWhiteSpace(machineName)
+            && !machineName.StartsWith("UNKNOWN", StringComparison.OrdinalIgnoreCase);
+        return Task.FromResult(ok);
+    }
+
+    public Task<bool> ValidateCredentialsAsync(string domain, string username, string password, CancellationToken ct = default)
+    {
+        bool ok = _options.IsManagedDomain(domain)
+            && !string.IsNullOrWhiteSpace(username)
+            && password == "AdAdminPass!2026";
+        return Task.FromResult(ok);
     }
 }

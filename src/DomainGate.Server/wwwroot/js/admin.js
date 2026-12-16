@@ -197,6 +197,67 @@
           pushBody.appendChild(tr);
         }
       }
+
+      const enrollSum = document.getElementById('metricEnrollmentSummary');
+      if (enrollSum) {
+        enrollSum.textContent = `${data.metrics.enrollmentPercent ?? 0}% enrolled · ${data.metrics.activeInvites ?? 0} invites · ${data.metrics.activeBypasses ?? 0} bypasses`;
+      }
+      const pendMach = document.getElementById('metricPendingMachines');
+      if (pendMach) {
+        pendMach.textContent = `${data.metrics.pendingMachineApprovals ?? 0} pending machine approval(s)`;
+      }
+
+      const silentBody = document.getElementById('overviewSilentMachinesBody');
+      if (silentBody) {
+        clearChildren(silentBody);
+        const silent = data.silentMachines || [];
+        if (!silent.length) {
+          const tr = el('tr');
+          const td = el('td', 'empty-state', 'All active endpoints checked in within 24 hours');
+          td.colSpan = 2;
+          tr.appendChild(td);
+          silentBody.appendChild(tr);
+        } else {
+          for (const m of silent) {
+            const tr = el('tr');
+            tr.appendChild(el('td', 'mono', `${m.domain}\\${m.machineName}`));
+            tr.appendChild(el('td', 'mono', m.lastSeenAtUtc ? formatUtc(m.lastSeenAtUtc) : 'Never'));
+            silentBody.appendChild(tr);
+          }
+        }
+      }
+
+      const lockBody = document.getElementById('overviewLockoutsBody');
+      if (lockBody) {
+        clearChildren(lockBody);
+        const locked = data.lockedAccounts || [];
+        if (!locked.length) {
+          const tr = el('tr');
+          const td = el('td', 'empty-state', 'No accounts currently locked out');
+          td.colSpan = 4;
+          tr.appendChild(td);
+          lockBody.appendChild(tr);
+        } else {
+          for (const l of locked) {
+            const tr = el('tr');
+            tr.appendChild(el('td', 'mono', l.account));
+            tr.appendChild(el('td', '', l.kind));
+            tr.appendChild(el('td', 'mono', `${l.remainingSeconds}s`));
+            const tdAct = el('td');
+            const btn = el('button', 'btn btn-sm', 'Unlock');
+            btn.type = 'button';
+            btn.addEventListener('click', async () => {
+              const ep = l.kind === 'Admin' ? `/api/v1/admin/accounts/${l.id}` : `/api/v1/admin/users/${l.id}`;
+              await apiFetch(ep, { method: 'PATCH', body: JSON.stringify({ unlockAccount: true }) });
+              showBanner(`Unlocked ${l.account}`, false);
+              loadDashboard();
+            });
+            tdAct.appendChild(btn);
+            tr.appendChild(tdAct);
+            lockBody.appendChild(tr);
+          }
+        }
+      }
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -661,11 +722,32 @@
         tr.appendChild(el('td', 'mono', m.clientCertThumbprint || '-'));
         tr.appendChild(el('td', 'mono', formatUtc(m.lastSeenAtUtc)));
         const tdSt = el('td');
-        tdSt.appendChild(el('span', m.isActive ? 'tag tag-ok' : 'tag tag-err', m.isActive ? 'Active' : 'Revoked'));
+        const statusLabel = m.approvalStatus === 'Pending' ? 'Pending approval' : (m.isActive ? 'Active' : (m.approvalStatus === 'Rejected' ? 'Rejected' : 'Revoked'));
+        const statusClass = m.approvalStatus === 'Pending' ? 'tag tag-warn' : (m.isActive ? 'tag tag-ok' : 'tag tag-err');
+        tdSt.appendChild(el('span', statusClass, statusLabel));
         tr.appendChild(tdSt);
 
         const tdAct = el('td');
-        if (m.isActive) {
+        const mActs = el('div', 'row-actions');
+        if (m.approvalStatus === 'Pending') {
+          const btnApprove = el('button', 'btn btn-primary btn-sm', 'Approve');
+          btnApprove.type = 'button';
+          btnApprove.addEventListener('click', async () => {
+            await apiFetch(`/api/v1/admin/machines/${m.id}/approve`, { method: 'POST' });
+            showBanner(`Approved auto-enrolled workstation ${m.domain}\\${m.machineName}`, false);
+            loadMachines();
+          });
+          mActs.appendChild(btnApprove);
+
+          const btnReject = el('button', 'btn btn-danger btn-sm', 'Reject');
+          btnReject.type = 'button';
+          btnReject.addEventListener('click', async () => {
+            await apiFetch(`/api/v1/admin/machines/${m.id}/reject`, { method: 'POST' });
+            showBanner(`Rejected workstation ${m.domain}\\${m.machineName}`, false);
+            loadMachines();
+          });
+          mActs.appendChild(btnReject);
+        } else if (m.isActive) {
           const btnRevoke = el('button', 'btn btn-danger btn-sm', 'Revoke');
           btnRevoke.type = 'button';
           btnRevoke.addEventListener('click', async () => {
@@ -673,8 +755,9 @@
             showBanner(`Revoked endpoint ${m.domain}\\${m.machineName}`, false);
             loadMachines();
           });
-          tdAct.appendChild(btnRevoke);
+          mActs.appendChild(btnRevoke);
         }
+        tdAct.appendChild(mActs);
         tr.appendChild(tdAct);
         body.appendChild(tr);
       }
@@ -799,6 +882,71 @@
       document.getElementById('newUserBreakGlass').checked = false;
       showBanner('User enabled for DomainGate 2FA — they will scan QR on first Windows/RDP login', false);
       loadAdUsers();
+      loadUsers();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById('bulkOnboardForm')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const groupNameOrDn = document.getElementById('bulkGroupInput').value.trim();
+    const ttlHours = Number(document.getElementById('bulkTtlHours').value || 24);
+    if (!groupNameOrDn) return;
+    try {
+      const res = await apiFetch('/api/v1/admin/users/bulk-onboard', {
+        method: 'POST',
+        body: JSON.stringify({ groupNameOrDn, ttlHours })
+      });
+      const box = document.getElementById('bulkOnboardResult');
+      clearChildren(box);
+      box.classList.remove('hidden');
+      box.appendChild(el('div', 'panel-title', `Bulk onboarded ${res.onboarded.length} user(s) (${res.skipped.length} skipped)`));
+      if (res.anyPolicyAllowsLoginEnrollment === false) {
+        box.appendChild(el('div', 'tag tag-warn', 'Action required: Enable "Login QR" on the matching rule in Domain policies so users can redeem these invite codes on the logon screen.'));
+      }
+      if (res.onboarded.length > 0) {
+        const actions = el('div', 'row-actions');
+        const printBtn = el('button', 'btn btn-sm', 'Print invite sheet');
+        printBtn.type = 'button';
+        printBtn.addEventListener('click', () => window.print());
+        actions.appendChild(printBtn);
+
+        const csvBtn = el('button', 'btn btn-sm', 'Download CSV');
+        csvBtn.type = 'button';
+        csvBtn.addEventListener('click', () => {
+          const rows = [['Domain', 'Username', 'DisplayName', 'InviteCode', 'ExpiresUtc']];
+          for (const o of res.onboarded) rows.push([o.domain, o.samAccountName, o.displayName || '', o.inviteCode, o.expiresAtUtc]);
+          const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+          const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `domaingate-invites-${Date.now()}.csv`;
+          a.click();
+          URL.revokeObjectURL(url);
+        });
+        actions.appendChild(csvBtn);
+        box.appendChild(actions);
+
+        const tbl = el('table');
+        const thead = el('thead');
+        const htr = el('tr');
+        for (const h of ['Account', 'Display name', 'One-time invite code', 'Expires UTC']) htr.appendChild(el('th', '', h));
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+        const tb = el('tbody');
+        for (const o of res.onboarded) {
+          const tr = el('tr');
+          tr.appendChild(el('td', 'mono', `${o.domain}\\${o.samAccountName}`));
+          tr.appendChild(el('td', '', o.displayName || '-'));
+          tr.appendChild(el('td', 'mono', o.inviteCode));
+          tr.appendChild(el('td', 'mono', formatUtc(o.expiresAtUtc)));
+          tb.appendChild(tr);
+        }
+        tbl.appendChild(tb);
+        box.appendChild(tbl);
+      }
       loadUsers();
     } catch (err) {
       showBanner(err.message, true);

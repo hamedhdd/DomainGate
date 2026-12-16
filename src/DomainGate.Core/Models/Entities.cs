@@ -132,6 +132,12 @@ public sealed class RegisteredMachine
     public string HmacNonceBase64 { get; set; } = string.Empty;
     public string HmacTagBase64 { get; set; } = string.Empty;
     public bool IsActive { get; set; } = true;
+    public string ApprovalStatus { get; set; } = "Approved"; // Approved | Pending | Rejected
+    public string? EnrollmentPickupTokenHash { get; set; }
+    public DateTimeOffset? EnrollmentPickupExpiresAtUtc { get; set; }
+    public string? PendingApiKeyCiphertext { get; set; }
+    public string? PendingApiKeyNonce { get; set; }
+    public string? PendingApiKeyTag { get; set; }
     public string AgentVersion { get; set; } = "1.0.0";
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastSeenAtUtc { get; set; }
@@ -210,6 +216,7 @@ public sealed class AdminAccount
     public string Username { get; set; } = string.Empty;
     public string PasswordHash { get; set; } = string.Empty;
     public string Role { get; set; } = "Operator"; // SuperAdmin | Operator | Auditor
+    public string AuthSource { get; set; } = "Local"; // Local | ActiveDirectory
     public bool IsActive { get; set; } = true;
     public int FailedAttempts { get; set; }
     public DateTimeOffset? LockoutUntilUtc { get; set; }

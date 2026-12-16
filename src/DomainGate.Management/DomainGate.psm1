@@ -186,4 +186,53 @@ function Get-DomainGateStatus {
     }
 }
 
-Export-ModuleMember -Function Register-DomainGateMachine, Test-DomainGateConnection, Get-DomainGateStatus
+function Request-DomainGateAutoEnroll {
+    <#
+    .SYNOPSIS
+      Submits an automatic workstation registration request using this computer's AD account
+      and optionally polls until a SuperAdmin approves it in the Admin Console, then stores
+      the delivered API + HMAC credentials DPAPI-protected in HKLM\SOFTWARE\DomainGate.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ServerUrl,
+        [string]$SecondaryServerUrls = '',
+        [string]$Domain = $env:USERDOMAIN,
+        [string]$MachineName = $env:COMPUTERNAME,
+        [int]$WaitSeconds = 300,
+        [int]$PollIntervalSeconds = 5
+    )
+
+    if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Request-DomainGateAutoEnroll must be executed as Administrator or SYSTEM.'
+    }
+
+    $base = $ServerUrl.TrimEnd('/')
+    $body = @{ domain = $Domain; machineName = $MachineName } | ConvertTo-Json -Compress
+    $req = Invoke-RestMethod -Uri "$base/api/v1/machines/auto-enroll" -Method Post -ContentType 'application/json' -Body $body
+    $regId = $req.registrationId
+    $pickupSecret = $req.pickupSecret
+
+    Write-Host "Auto-enrollment submitted for $Domain\$MachineName (ID: $regId). Approve this machine in DomainGate Admin Console -> Endpoints."
+
+    $deadline = (Get-Date).AddSeconds([Math]::Max(5, $WaitSeconds))
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds ([Math]::Max(2, $PollIntervalSeconds))
+        $pBody = @{ pickupSecret = $pickupSecret } | ConvertTo-Json -Compress
+        $pRes = Invoke-RestMethod -Uri "$base/api/v1/machines/auto-enroll/$regId/pickup" -Method Post -ContentType 'application/json' -Body $pBody
+        if ($pRes.status -eq 'Approved' -and $pRes.apiKeyPlaintext -and $pRes.hmacSecretBase64) {
+            return Register-DomainGateMachine `
+                -ServerUrl $ServerUrl `
+                -SecondaryServerUrls $SecondaryServerUrls `
+                -MachineApiKey $pRes.apiKeyPlaintext `
+                -MachineHmacKey $pRes.hmacSecretBase64 `
+                -DefaultDomain $Domain
+        }
+        if ($pRes.status -eq 'Rejected' -or $pRes.status -eq 'Expired') {
+            throw "Workstation auto-enrollment $($pRes.status): $($pRes.message)"
+        }
+    }
+    throw "Timed out waiting for admin approval for registration $regId. Re-run after approving or register manually."
+}
+
+Export-ModuleMember -Function Register-DomainGateMachine, Request-DomainGateAutoEnroll, Test-DomainGateConnection, Get-DomainGateStatus

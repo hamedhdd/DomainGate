@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.6.1] - 2026-12-16
+
+### Changed
+- **DC Setup Wizard `v1.6.0` Feature Parity & UI Polish (`WizardModels.cs`, `SetupSteps.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs`):**
+  - Added optional **Extra Tier-0 privileged groups** (`ActiveDirectory:ExtraPrivilegedGroups`, semicolon- or newline-separated SIDs/DNs) to Page 1 of the WPF Setup Wizard, the Review summary, and `WriteServerConfigStep` (`appsettings.Production.json`).
+  - Updated the wizard sidebar version label (`v1.6.0`), progress bar maximum (`12` steps), Page 5 post-install checklist (live AD picker, Login QR toggle, cookie-free phone pairing codes), and fixed two minor label-wrapping clips on Page 1.
+- **Refreshed README Screenshots (`docs/screenshots/`, `README.md`):**
+  - Re-captured live `dc-setup-wizard.png` from `DomainGate.SetupWizard.exe` (`v1.6.0` Page 1 with `ExtraPrivilegedGroups`).
+  - Regenerated `windows11-logon.jpg` (modeless QR enrollment card), `companion-push-pwa.jpg` (cookie-free one-time pairing code + ECDSA P-256 number matching), and `admin-console-overview.jpg` (live AD user picker, Login QR policy toggle, and one-time phone pairing codes).
+
 ## [1.6.0] - 2026-12-16
 
 ### Security

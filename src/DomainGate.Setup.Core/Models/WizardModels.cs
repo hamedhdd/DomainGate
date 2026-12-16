@@ -86,6 +86,11 @@ public sealed class WizardInstallOptions
     public string NetBiosDomain { get; set; } = "CORP";
     public string DnsDomainName { get; set; } = "corp.local";
     public bool UseKerberosServiceAccount { get; set; } = true;
+    /// <summary>
+    /// Optional semicolon- or newline-separated custom Tier-0 AD group SIDs or full DNs protected
+    /// as SuperAdmin-only (e.g. "CN=DomainGate-Admins,OU=Security,DC=corp,DC=local;S-1-5-21-...").
+    /// </summary>
+    public string ExtraPrivilegedGroups { get; set; } = string.Empty;
     public string BootstrapAdminUser { get; set; } = "secadmin";
 
     // Automation Toggles

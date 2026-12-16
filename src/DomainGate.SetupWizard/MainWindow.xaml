@@ -24,7 +24,7 @@
             </Border>
             <StackPanel>
               <TextBlock Text="DomainGate" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
-              <TextBlock Text="AD setup wizard v1.3.8" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+              <TextBlock Text="AD setup wizard v1.6.0" FontSize="11" Foreground="{StaticResource TextMuted}"/>
             </StackPanel>
           </StackPanel>
         </StackPanel>
@@ -181,7 +181,7 @@
                 </Grid.RowDefinitions>
 
                 <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,12">
-                  <TextBlock Text="Directory mode (Ldaps=636 TLS; LdapKerberos=389 Kerberos encrypted)" Style="{StaticResource FieldLabel}"/>
+                  <TextBlock Text="Directory mode (Ldaps=636, LdapKerberos=389)" Style="{StaticResource FieldLabel}"/>
                   <ComboBox x:Name="AdModeCombo" SelectedIndex="0" SelectionChanged="AdModeCombo_SelectionChanged">
                     <ComboBoxItem Content="Ldaps"/>
                     <ComboBoxItem Content="LdapKerberos"/>
@@ -220,7 +220,10 @@
                   <TextBlock x:Name="LdapsStatusText" Margin="12,6,0,0" VerticalAlignment="Center" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
                 </DockPanel>
                 <CheckBox x:Name="CreateAdGroupsCheck" Content="Create AD security groups (DomainGate-MFA-Users and DomainGate-BreakGlass)" IsChecked="True" Margin="0,14,0,4"/>
-                <TextBlock Text="Creates global security groups idempotently so Domain Policies and Break-Glass exemptions can be managed in ADUC." FontSize="12" Foreground="{StaticResource TextMuted}" Margin="22,0,0,0"/>
+                <TextBlock Text="Creates global security groups idempotently so Domain Policies and Break-Glass exemptions can be managed in ADUC." FontSize="12" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="22,0,0,12"/>
+
+                <TextBlock Text="Extra Tier-0 privileged groups (optional; semicolon-separated SIDs or full DNs blocked from Operator role)" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="ExtraPrivilegedGroupsBox" FontFamily="Cascadia Mono, Consolas"/>
               </StackPanel>
             </Border>
           </StackPanel>
@@ -375,7 +378,7 @@
                   <TextBlock Text="Execution log" FontWeight="Medium" VerticalAlignment="Center"/>
                   <Button x:Name="RunInstallBtn" DockPanel.Dock="Right" Content="Run installation" Style="{StaticResource BtnPrimary}" Click="RunInstallBtn_Click"/>
                 </DockPanel>
-                <ProgressBar x:Name="InstallProgress" Height="6" Minimum="0" Maximum="9" Value="0" Margin="0,0,0,10" Foreground="{StaticResource AccentBrush}" Background="#E5E7EB" BorderThickness="0"/>
+                <ProgressBar x:Name="InstallProgress" Height="6" Minimum="0" Maximum="12" Value="0" Margin="0,0,0,10" Foreground="{StaticResource AccentBrush}" Background="#E5E7EB" BorderThickness="0"/>
                 <TextBox x:Name="ExecutionLogBox" Height="180" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" FontFamily="Cascadia Mono, Consolas" FontSize="12" Padding="10"/>
               </StackPanel>
             </Border>
@@ -397,7 +400,7 @@
                 <Border Background="{StaticResource OkBg}" BorderBrush="{StaticResource OkBorder}" BorderThickness="1" CornerRadius="8" Padding="12,10">
                   <StackPanel>
                     <TextBlock Text="Required post-install checklist" FontWeight="SemiBold" Foreground="{StaticResource OkText}"/>
-                    <TextBlock Text="1. Sign in to the Admin Console, enroll mandatory Admin TOTP MFA, and delete initial-admin-password.txt.&#x0a;2. Create your Break-Glass AD account and enroll pilot users' TOTP / Companion Push devices.&#x0a;3. Link the unlinked GPO to a Pilot Workstation OU first and verify Logon, Unlock, and UAC before expanding domain-wide." TextWrapping="Wrap" Foreground="{StaticResource OkText}" FontSize="12" Margin="0,4,0,0"/>
+                    <TextBlock Text="1. Sign in to the Admin Console, enroll mandatory Admin TOTP MFA, and delete initial-admin-password.txt.&#x0a;2. Add pilot users via the live AD picker, enable Login QR on your policy rule for one-time QR invites, or issue one-time Phone pairing codes for Companion Push (no admin login on phones).&#x0a;3. Link the unlinked GPO to a Pilot Workstation OU first and verify Logon, Unlock, RDP, and UAC before expanding domain-wide." TextWrapping="Wrap" Foreground="{StaticResource OkText}" FontSize="12" Margin="0,4,0,0"/>
                   </StackPanel>
                 </Border>
 

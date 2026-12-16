@@ -667,6 +667,27 @@ public sealed class WriteServerConfigStep(
             }
         }
 
+        var adSection = new Dictionary<string, object?>
+        {
+            ["Mode"] = options.AdMode,
+            ["DomainController"] = options.DomainControllerFqdn,
+            ["Port"] = options.LdapsPort,
+            ["BaseDn"] = options.BaseDn,
+            ["DefaultDomain"] = options.NetBiosDomain.Trim().ToUpperInvariant(),
+            ["DnsDomainName"] = options.DnsDomainName.Trim().ToLowerInvariant(),
+            ["UseKerberosServiceAccount"] = options.UseKerberosServiceAccount
+        };
+
+        if (!string.IsNullOrWhiteSpace(options.ExtraPrivilegedGroups))
+        {
+            var extraGroups = options.ExtraPrivilegedGroups
+                .Split([';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (extraGroups.Length > 0)
+            {
+                adSection["ExtraPrivilegedGroups"] = extraGroups;
+            }
+        }
+
         var configObj = new Dictionary<string, object?>
         {
             ["Logging"] = new Dictionary<string, object?>
@@ -685,16 +706,7 @@ public sealed class WriteServerConfigStep(
                 ["Provider"] = options.DatabaseProvider,
                 ["ConnectionString"] = options.DatabaseConnectionString
             },
-            ["ActiveDirectory"] = new Dictionary<string, object?>
-            {
-                ["Mode"] = options.AdMode,
-                ["DomainController"] = options.DomainControllerFqdn,
-                ["Port"] = options.LdapsPort,
-                ["BaseDn"] = options.BaseDn,
-                ["DefaultDomain"] = options.NetBiosDomain.Trim().ToUpperInvariant(),
-                ["DnsDomainName"] = options.DnsDomainName.Trim().ToLowerInvariant(),
-                ["UseKerberosServiceAccount"] = options.UseKerberosServiceAccount
-            },
+            ["ActiveDirectory"] = adSection,
             ["DomainGate"] = domainGateSection
         };
 

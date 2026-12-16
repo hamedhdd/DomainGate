@@ -12,22 +12,23 @@
 ## Visual Walkthrough (Previews)
 
 ### 1. Windows 11 Sign-In Screen (`DomainGateCP.dll`)
-Strict allowlist filtering hides Windows Password, Windows Hello PIN/biometrics, Smartcard, and unapproved third-party tiles. After validating the AD password via `LogonUserW`, the endpoint sends an HMAC-SHA256 signed Push challenge and displays the 2-digit match number.
+### 1. Windows 11 / Server 2025 Logon Screen & First-Time Modeless QR Enrollment
+Strict allowlist filtering hides Windows Password, Windows Hello PIN/biometrics, Smartcard, and unapproved third-party tiles. For invited first-time users, `DomainGateCP.dll` launches a non-blocking modeless QR enrollment card beside the focused 6-digit TOTP input box (with manual Base32 fallback and zero nested LogonUI message loops).
 
-![Windows 11 LogonUI running DomainGate MFA Credential Provider](docs/screenshots/windows11-logon.jpg)
+![Windows 11 LogonUI running DomainGate MFA Credential Provider with modeless QR enrollment](docs/screenshots/windows11-logon.jpg)
 
 ### 2. Companion Push Approver PWA (`/companion.html`)
-The user enters the 2-digit number shown on the Windows screen (`47`) into the Companion PWA, which cryptographically signs the approval using its non-extractable **ECDSA P-256** Web Crypto key.
+Phones pair using a one-time admin-issued pairing code redeemed at `POST /api/v1/mobile/pair` (no admin cookie ever touches the user's phone). Once paired, the user enters the 2-digit match number shown on Windows (`47`), and the browser signs the approval with a non-extractable **ECDSA P-256** Web Crypto key.
 
-![DomainGate Companion Push Approver PWA with 2-digit number matching](docs/screenshots/companion-push-pwa.jpg)
+![DomainGate Companion Push Approver PWA pairing and 2-digit number matching](docs/screenshots/companion-push-pwa.jpg)
 
-### 3. Admin Console Overview (`/`)
-Protected by mandatory Admin TOTP MFA, per-account lockout, and `SuperAdmin` / `Operator` / `Auditor` RBAC—showing live 24-hour authentication telemetry, push challenges, and tamper-aware audit logs.
+### 3. Admin Console — Live AD Picker, Policy Login QR & Pairing Codes (`/`)
+Protected by mandatory Admin TOTP MFA, optional management CIDR allowlist (`DomainGate:AdminAllowedCidrs`), per-account lockout, and `SuperAdmin` / `Operator` / `Auditor` RBAC—featuring live Active Directory user lookup, one-click **Login QR** policy toggles, one-time login invites, and one-time phone pairing codes.
 
-![DomainGate Admin Console Overview Dashboard](docs/screenshots/admin-console-overview.jpg)
+![DomainGate Admin Console Users and Enrollment](docs/screenshots/admin-console-overview.jpg)
 
 ### 4. Domain Controller & AD Setup Wizard (`DomainGate.SetupWizard.exe`)
-Native WPF setup wizard (with Server Core PowerShell parity in `deploy/scripts/Install-DomainGateDC.ps1`) that auto-detects your Active Directory domain and Tier-0 DC role, tests LDAPS (`636`), audits `LocalMachine\My` TLS certificates, hardens NTFS ACLs and Domain-only Firewall rules, deploys GPO ADMX/ADML templates into SYSVOL, creates an unlinked Fail-Closed GPO and AD security groups, and stages the endpoint MSI.
+Native WPF setup wizard (with Server Core PowerShell parity in `deploy/scripts/Install-DomainGateDC.ps1`) that auto-detects your Active Directory domain and Tier-0 DC role, tests LDAPS (`636`) / `LdapKerberos` (`389`), configures custom Tier-0 `ExtraPrivilegedGroups` and `AdminAllowedCidrs`, audits `LocalMachine\My` TLS certificates, hardens NTFS ACLs and Domain-only Firewall rules, deploys GPO ADMX/ADML templates into SYSVOL, creates an unlinked Fail-Closed GPO and AD security groups, and stages the endpoint MSI.
 
 ![DomainGate Domain Controller Setup Wizard](docs/screenshots/dc-setup-wizard.png)
 

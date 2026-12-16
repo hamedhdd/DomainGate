@@ -248,6 +248,7 @@ public partial class MainWindow : Window
             BaseDn = BaseDnBox.Text.Trim(),
             NetBiosDomain = NetBiosDomainBox.Text.Trim(),
             DnsDomainName = DnsDomainBox.Text.Trim(),
+            ExtraPrivilegedGroups = ExtraPrivilegedGroupsBox.Text.Trim(),
             BootstrapAdminUser = BootstrapAdminBox.Text.Trim(),
             InstallWindowsService = InstallServiceCheck.IsChecked == true,
             ServiceAccount = ServiceAccountBox.Text.Trim(),
@@ -272,6 +273,8 @@ public partial class MainWindow : Window
         sb.AppendLine($"Auth Server URL   : https://{opt.ListenFqdn}:{opt.Port}");
         sb.AppendLine($"Install Directory : {opt.InstallDirectory}");
         sb.AppendLine($"AD Integration    : {opt.AdMode} ({opt.DomainControllerFqdn}:{opt.LdapsPort}, {opt.NetBiosDomain} / {opt.BaseDn})");
+        if (!string.IsNullOrWhiteSpace(opt.ExtraPrivilegedGroups))
+            sb.AppendLine($"Extra Tier-0 Grps : {opt.ExtraPrivilegedGroups}");
         sb.AppendLine($"TLS Certificate   : {(string.IsNullOrWhiteSpace(opt.TlsCertThumbprint) ? (opt.CreateLabSelfSignedCert ? "Generate Lab ECDSA P-256" : "MISSING") : opt.TlsCertThumbprint)}");
         sb.AppendLine($"Admin Allowlist   : {(string.IsNullOrWhiteSpace(opt.AdminAllowedCidrs) ? "Unrestricted (set DomainGate:AdminAllowedCidrs for production)" : opt.AdminAllowedCidrs)}");
         sb.AppendLine($"Database          : {opt.DatabaseProvider}");

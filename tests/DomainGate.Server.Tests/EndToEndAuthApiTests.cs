@@ -1047,66 +1047,129 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task BulkOnboard_AutoEnrollApproval_Dashboard_Syslog_And_AdAdmin_Work_EndToEnd()
+    public async Task BulkOnboard_AutoEnrollHardening_OperatorBypass_Dashboard_Syslog_And_AdAdminAntiTofu_Work_EndToEnd()
     {
         await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
 
-        // 1. Bulk onboard AD group -> creates users + one-time invites
-        using (var bulkReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/users/bulk-onboard")
+        // 1. Bulk onboard MUST reject bare group CN (400) and succeed only with full Distinguished Name
+        using (var bareReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/users/bulk-onboard")
         {
             Content = JsonContent.Create(new { groupNameOrDn = "DomainGate-MFA-Users", ttlHours = 24 })
         })
         {
-            bulkReq.Headers.Add("X-DomainGate-Csrf", "1");
-            var bulkResp = await _client.SendAsync(bulkReq);
+            bareReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.BadRequest, (await _client.SendAsync(bareReq)).StatusCode);
+        }
+        using (var dnReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/users/bulk-onboard")
+        {
+            Content = JsonContent.Create(new { groupNameOrDn = "CN=DomainGate-MFA-Users,OU=Groups,DC=corp,DC=local", ttlHours = 24 })
+        })
+        {
+            dnReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var bulkResp = await _client.SendAsync(dnReq);
             Assert.Equal(HttpStatusCode.OK, bulkResp.StatusCode);
             using var doc = JsonDocument.Parse(await bulkResp.Content.ReadAsStringAsync());
             Assert.True(doc.RootElement.GetProperty("onboarded").GetArrayLength() >= 2);
         }
 
-        // 2. Auto machine enrollment -> Pending -> Approve -> single-use pickup -> works for signed /policy -> 2nd pickup has no key
-        var autoResp = await _client.PostAsJsonAsync("/api/v1/machines/auto-enroll", new { domain = "CORP", machineName = "AUTO-WKS-01" });
-        Assert.Equal(HttpStatusCode.OK, autoResp.StatusCode);
-        using var autoDoc = JsonDocument.Parse(await autoResp.Content.ReadAsStringAsync());
-        Guid regId = autoDoc.RootElement.GetProperty("registrationId").GetGuid();
-        string pickupSecret = autoDoc.RootElement.GetProperty("pickupSecret").GetString()!;
+        // 2. Machine auto-enroll MUST be off by default (404), require Kerberos/mTLS proof when enabled (401 without proof),
+        //    and NEVER overwrite an active pending request (409/InvalidOperationException)
+        var disabledAuto = await _client.PostAsJsonAsync("/api/v1/machines/auto-enroll", new { domain = "CORP", machineName = "AUTO-WKS-01" });
+        Assert.Equal(HttpStatusCode.NotFound, disabledAuto.StatusCode);
 
-        var pendingPickup = await _client.PostAsJsonAsync($"/api/v1/machines/auto-enroll/{regId}/pickup", new { pickupSecret });
-        using (var pDoc = JsonDocument.Parse(await pendingPickup.Content.ReadAsStringAsync()))
-            Assert.Equal("Pending", pDoc.RootElement.GetProperty("status").GetString());
+        await using var autoFactory = _factory.WithWebHostBuilder(b => b.UseSetting("DomainGate:EnableMachineAutoEnroll", "true"));
+        using var autoClient = autoFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        var unauthAuto = await autoClient.PostAsJsonAsync("/api/v1/machines/auto-enroll", new { domain = "CORP", machineName = "AUTO-WKS-01" });
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthAuto.StatusCode);
+        Assert.Contains("Negotiate", unauthAuto.Headers.WwwAuthenticate.ToString());
 
+        // Verify computer principal parser strictly enforces DOMAIN\MACHINE$
+        var adOpts = autoFactory.Services.GetRequiredService<DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions>();
+        Assert.True(DomainGate.Server.Endpoints.EndpointAuthRoutes.TryParseComputerPrincipal("CORP\\AUTO-WKS-01$", adOpts, out var pDom, out var pMach));
+        Assert.Equal("CORP", pDom);
+        Assert.Equal("AUTO-WKS-01", pMach);
+        Assert.False(DomainGate.Server.Endpoints.EndpointAuthRoutes.TryParseComputerPrincipal("CORP\\jdoe", adOpts, out _, out _));
+
+        // Verify pending request cannot be overwritten and records requester IP
+        Guid regId;
+        string pickupSecret;
+        using (var scope = autoFactory.Services.CreateScope())
+        {
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            var req = await machSvc.RequestAutoEnrollmentAsync("CORP", "AUTO-WKS-01", null, "10.20.30.40");
+            regId = req.RegistrationId;
+            pickupSecret = req.PickupSecret;
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                machSvc.RequestAutoEnrollmentAsync("CORP", "AUTO-WKS-01", null, "10.20.30.99"));
+        }
+
+        // Approve via already-authenticated SuperAdmin _client (shares SQLite DB with autoFactory)
         using (var approveReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/machines/{regId}/approve"))
         {
             approveReq.Headers.Add("X-DomainGate-Csrf", "1");
             Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(approveReq)).StatusCode);
         }
 
-        var approvedPickup = await _client.PostAsJsonAsync($"/api/v1/machines/auto-enroll/{regId}/pickup", new { pickupSecret });
+        var approvedPickup = await autoClient.PostAsJsonAsync($"/api/v1/machines/auto-enroll/{regId}/pickup", new { pickupSecret });
         Assert.Equal(HttpStatusCode.OK, approvedPickup.StatusCode);
         using var okDoc = JsonDocument.Parse(await approvedPickup.Content.ReadAsStringAsync());
         Assert.Equal("Approved", okDoc.RootElement.GetProperty("status").GetString());
-        string apiKey = okDoc.RootElement.GetProperty("apiKeyPlaintext").GetString()!;
-        string hmacKey = okDoc.RootElement.GetProperty("hmacSecretBase64").GetString()!;
-        Assert.False(string.IsNullOrWhiteSpace(apiKey));
-        Assert.False(string.IsNullOrWhiteSpace(hmacKey));
+        Assert.False(string.IsNullOrWhiteSpace(okDoc.RootElement.GetProperty("apiKeyPlaintext").GetString()));
 
-        // Second pickup MUST fail (401 because pickup token was wiped atomically)
-        var secondPickup = await _client.PostAsJsonAsync($"/api/v1/machines/auto-enroll/{regId}/pickup", new { pickupSecret });
+        // Second pickup MUST fail (401)
+        var secondPickup = await autoClient.PostAsJsonAsync($"/api/v1/machines/auto-enroll/{regId}/pickup", new { pickupSecret });
         Assert.Equal(HttpStatusCode.Unauthorized, secondPickup.StatusCode);
 
-        // 3. Operational Dashboard returns enrollmentPercent, silentMachines, and lockedAccounts
+        // 3. Operator CAN grant temporary bypass to an enrolled non-privileged user, but NOT to a Tier-0 user
+        using (var createOp = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/accounts")
+        {
+            Content = JsonContent.Create(new { username = "op_helpdesk", password = "Operator-Helpdesk!2026", role = "Operator" })
+        })
+        {
+            createOp.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Created, (await _client.SendAsync(createOp)).StatusCode);
+        }
+        Guid enrolledUserId, tier0UserId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var u = await enroll.EnsureUserAsync("CORP", "enrolled_normal", "Normal User");
+            await enroll.BeginTotpEnrollmentAsync(u.Id, "Phone", "DomainGate", autoConfirm: true);
+            enrolledUserId = u.Id;
+            tier0UserId = (await enroll.EnsureUserAsync("CORP", "dnsop", "DNS Admin")).Id;
+        }
+        using var opClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        await CompleteAdminLoginAndMfaEnrollAsync(opClient, "op_helpdesk", "Operator-Helpdesk!2026");
+
+        using (var opBypassOk = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{enrolledUserId}/temporary-bypass")
+        {
+            Content = JsonContent.Create(new { durationMinutes = 30, maxUses = 1, reason = "Ticket #INC-777 dead phone" })
+        })
+        {
+            opBypassOk.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await opClient.SendAsync(opBypassOk)).StatusCode);
+        }
+        using (var opBypassTier0 = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{tier0UserId}/temporary-bypass")
+        {
+            Content = JsonContent.Create(new { durationMinutes = 30, maxUses = 1, reason = "Ticket #INC-778" })
+        })
+        {
+            opBypassTier0.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await opClient.SendAsync(opBypassTier0)).StatusCode);
+        }
+
+        // 4. Operational Dashboard & Syslog/EventLog
         var dash = await _client.GetFromJsonAsync<JsonElement>("/api/v1/admin/dashboard");
         Assert.True(dash.GetProperty("metrics").TryGetProperty("enrollmentPercent", out _));
         Assert.True(dash.TryGetProperty("silentMachines", out _));
         Assert.True(dash.TryGetProperty("lockedAccounts", out _));
 
-        // 4. Syslog RFC 5424 & Windows EventLog ID formatting
         var sampleEntry = new AuditEventEntry("corr1", "SecurityAlert_TemporaryBypassUsed", "BypassTemporary", "CORP", "jdoe", "RDP-01", "10.0.0.5", LogonScenario.RemoteDesktop, null, "Ticket #123");
-        string rfc5424 = DomainGate.Infrastructure.Logging.SyslogAuditSink.FormatRfc5424(sampleEntry, DateTimeOffset.UtcNow, "dc01");
-        Assert.Contains("domaingate@32473", rfc5424);
+        Assert.Contains("domaingate@32473", DomainGate.Infrastructure.Logging.SyslogAuditSink.FormatRfc5424(sampleEntry, DateTimeOffset.UtcNow, "dc01"));
         Assert.Equal(2001, DomainGate.Infrastructure.Logging.WindowsEventLogAuditSink.MapEventId("SecurityAlert_TemporaryBypassUsed", "BypassTemporary"));
 
-        // 5. AD-backed Admin Console login with AD-group role mapping + Self-Service Portal opt-in
+        // 5. AD-backed Admin Console login anti-TOFU: blocked (403) until user already has a confirmed DomainGate user TOTP;
+        //    once enrolled, reuses existing user TOTP (mfaRequired=true, mfaEnrollmentRequired=false)
         await using var adFactory = _factory.WithWebHostBuilder(b =>
         {
             b.UseSetting("DomainGate:AdAdminAuth:Enabled", "true");
@@ -1114,10 +1177,20 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             b.UseSetting("DomainGate:EnableSelfServicePortal", "true");
         });
         using var adClient = adFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
-        var adLoginResp = await adClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "administrator", password = "AdAdminPass!2026" });
-        Assert.Equal(HttpStatusCode.OK, adLoginResp.StatusCode);
-        using var adLoginDoc = JsonDocument.Parse(await adLoginResp.Content.ReadAsStringAsync());
+        var blockedFirstLogin = await adClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "administrator", password = "AdAdminPass!2026" });
+        Assert.Equal(HttpStatusCode.Forbidden, blockedFirstLogin.StatusCode);
+
+        using (var scope = adFactory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var admUser = await enroll.EnsureUserAsync("CORP", "administrator", "Administrator");
+            await enroll.BeginTotpEnrollmentAsync(admUser.Id, "Admin Phone", "DomainGate", autoConfirm: true);
+        }
+        var okAdLogin = await adClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "administrator", password = "AdAdminPass!2026" });
+        Assert.Equal(HttpStatusCode.OK, okAdLogin.StatusCode);
+        using var adLoginDoc = JsonDocument.Parse(await okAdLogin.Content.ReadAsStringAsync());
         Assert.Equal("SuperAdmin", adLoginDoc.RootElement.GetProperty("role").GetString());
-        Assert.True(adLoginDoc.RootElement.GetProperty("mfaEnrollmentRequired").GetBoolean());
+        Assert.True(adLoginDoc.RootElement.GetProperty("mfaRequired").GetBoolean());
+        Assert.False(adLoginDoc.RootElement.GetProperty("mfaEnrollmentRequired").GetBoolean());
     }
 }

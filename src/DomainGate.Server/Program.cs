@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using DomainGate.Infrastructure;
 using DomainGate.Server.Endpoints;
 using DomainGate.Server.Security;
+using Microsoft.AspNetCore.Authentication.Negotiate;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -58,8 +59,32 @@ builder.Services.ConfigureHttpJsonOptions(opt =>
 
 builder.Services.AddDomainGateServices(builder.Configuration, builder.Environment.ContentRootPath);
 builder.Services.AddSingleton<AdminSessionStore>();
+// Register Negotiate strictly when machine auto-enrollment is explicitly enabled, with a non-Negotiate default
+// so Kerberos/Negotiate is ONLY invoked on POST /api/v1/machines/auto-enroll (never on admin/auth/mobile routes).
+if (bool.TryParse(builder.Configuration["DomainGate:EnableMachineAutoEnroll"], out bool autoEnrollEnabled) && autoEnrollEnabled)
+{
+    builder.Services.AddAuthentication(opt =>
+    {
+        opt.DefaultScheme = "NoOpDefault";
+        opt.DefaultAuthenticateScheme = "NoOpDefault";
+        opt.DefaultChallengeScheme = NegotiateDefaults.AuthenticationScheme;
+    })
+    .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, NoOpAuthenticationHandler>("NoOpDefault", null)
+    .AddNegotiate();
+}
 
 var app = builder.Build();
+
+if (autoEnrollEnabled)
+{
+    app.Use(async (ctx, next) =>
+    {
+        if (ctx.Features.Get<Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature>() is null)
+            ctx.Features.Set<Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature>(new InMemoryConnectionItemsFeature());
+        await next();
+    });
+    app.UseAuthentication();
+}
 
 app.UseMiddleware<SecurityHeadersMiddleware>();
 app.UseMiddleware<AdminNetworkAllowlistMiddleware>();
@@ -77,3 +102,27 @@ app.MapAdminRoutes();
 app.Run();
 
 public partial class Program { }
+
+internal sealed class NoOpAuthenticationHandler(
+    Microsoft.Extensions.Options.IOptionsMonitor<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions> options,
+    ILoggerFactory logger,
+    System.Text.Encodings.Web.UrlEncoder encoder)
+    : Microsoft.AspNetCore.Authentication.AuthenticationHandler<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions>(options, logger, encoder)
+{
+    protected override Task<Microsoft.AspNetCore.Authentication.AuthenticateResult> HandleAuthenticateAsync() =>
+        Task.FromResult(Microsoft.AspNetCore.Authentication.AuthenticateResult.NoResult());
+}
+
+internal sealed class InMemoryConnectionItemsFeature : Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature
+{
+    public IDictionary<object, object?> Items { get; set; } = new NullableItemDictionary();
+
+    private sealed class NullableItemDictionary : Dictionary<object, object?>, IDictionary<object, object?>
+    {
+        object? IDictionary<object, object?>.this[object key]
+        {
+            get => TryGetValue(key, out var val) ? val : null;
+            set => base[key] = value;
+        }
+    }
+}

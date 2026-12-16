@@ -54,6 +54,7 @@ public static class AdminRoutes
             AdminLoginRequest body,
             HttpContext http,
             DomainGateDbContext db,
+            IUserRepository users,
             IPasswordHasher hasher,
             AdminSessionStore sessions,
             IRateLimiter rateLimiter,
@@ -106,13 +107,34 @@ public static class AdminRoutes
                     {
                         if (admin is null)
                         {
+                            // SECURITY: Never allow password-only first-time admin TOTP enrollment (anti-TOFU).
+                            // Require an already-confirmed DomainGate user TOTP (reused as the admin second factor)
+                            // or prior provisioning by an existing SuperAdmin.
+                            var dgUser = await users.FindByDomainUserAsync(adOptions.DefaultDomain, adSam, ct);
+                            var confirmedTotp = dgUser?.TotpEnrollments.FirstOrDefault(t => t.IsActive && t.IsConfirmed);
+                            if (confirmedTotp is null)
+                            {
+                                await audit.WriteAsync(new AuditEventEntry(
+                                    http.Items["CorrelationId"]?.ToString() ?? "-", "AdminLogin", "DeniedNoMfa",
+                                    "ADMIN", normUser, "CONSOLE", ip, LogonScenario.Unknown, null,
+                                    "Blocked first-time AD admin login: no confirmed DomainGate user TOTP enrolled (anti-TOFU)."), ct);
+                                return Results.Problem(
+                                    "AD administrator accounts must already have a confirmed DomainGate 2FA authenticator enrolled before signing in to the Admin Console.",
+                                    statusCode: StatusCodes.Status403Forbidden);
+                            }
+
                             admin = new AdminAccount
                             {
                                 Username = normUser,
                                 PasswordHash = "AD_MANAGED",
                                 Role = mappedRole,
                                 AuthSource = "ActiveDirectory",
-                                IsActive = true
+                                IsActive = true,
+                                IsMfaEnrolled = true,
+                                EncryptedTotpSecretBase64 = confirmedTotp.EncryptedSecretBase64,
+                                TotpNonceBase64 = confirmedTotp.NonceBase64,
+                                TotpTagBase64 = confirmedTotp.TagBase64,
+                                TotpLastUsedTimeStep = confirmedTotp.LastUsedTimeStep
                             };
                             db.AdminAccounts.Add(admin);
                             await db.SaveChangesAsync(ct);
@@ -474,6 +496,7 @@ public static class AdminRoutes
                 m.ApiKeyPrefix,
                 m.IsActive,
                 m.ApprovalStatus,
+                m.EnrollmentRequestedFromIp,
                 m.AgentVersion,
                 m.CreatedAtUtc,
                 m.LastSeenAtUtc
@@ -529,10 +552,17 @@ public static class AdminRoutes
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(body.GroupNameOrDn))
-                return Results.BadRequest(new { error = "AD group name or DN is required." });
+                return Results.BadRequest(new { error = "AD group Distinguished Name (CN=...,DC=...) is required." });
 
+            string rawGroup = body.GroupNameOrDn.Trim();
+            if (!rawGroup.Contains("CN=", StringComparison.OrdinalIgnoreCase) || !rawGroup.Contains("DC=", StringComparison.OrdinalIgnoreCase))
+            {
+                return Results.BadRequest(new { error = "Bulk onboarding requires a full AD group Distinguished Name (e.g. CN=Finance,OU=Groups,DC=corp,DC=local) to prevent ambiguous bare-CN matches." });
+            }
+
+            string normalizedGroupDn = PolicyEngine.NormalizeDistinguishedName(rawGroup);
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
-            var members = await adService.ListGroupMembersAsync(body.GroupNameOrDn.Trim(), 500, ct);
+            var members = await adService.ListGroupMembersAsync(normalizedGroupDn, 500, ct);
             if (members.Count == 0)
                 return Results.Ok(new { onboarded = Array.Empty<object>(), skipped = Array.Empty<object>(), message = "No enabled AD users found in that group." });
 
@@ -802,7 +832,9 @@ public static class AdminRoutes
             var user = await users.FindByIdAsync(id, ct);
             if (user is null) return Results.NotFound();
 
-            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
+            // Helpdesk Operators may grant/revoke short (<= 60 min) temporary bypasses for enrolled, non-privileged users
+            // (e.g. lost/dead phone), while break-glass and Tier-0 privileged accounts remain strictly SuperAdmin-only.
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct, allowEnrolledForOperator: true);
             if (deny is not null) return deny;
 
             string reason = LogSanitizer.Sanitize(body.Reason, 256);
@@ -849,7 +881,7 @@ public static class AdminRoutes
             var user = await users.FindByIdAsync(id, ct);
             if (user is null) return Results.NotFound();
 
-            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct, allowEnrolledForOperator: true);
             if (deny is not null) return deny;
 
             user.TemporaryBypassUntilUtc = null;
@@ -1317,18 +1349,22 @@ public static class AdminRoutes
         UserAccount user,
         IActiveDirectoryService adService,
         DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool allowEnrolledForOperator = false)
     {
         if (session.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase))
             return null;
 
-        bool alreadyEnrolled =
-            user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) ||
-            user.PushDevices.Any(d => d.IsActive) ||
-            user.RecoveryCodes.Any(r => !r.IsUsed);
+        if (!allowEnrolledForOperator)
+        {
+            bool alreadyEnrolled =
+                user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) ||
+                user.PushDevices.Any(d => d.IsActive) ||
+                user.RecoveryCodes.Any(r => !r.IsUsed);
 
-        if (alreadyEnrolled)
-            return Results.Problem("Only SuperAdmin may modify or add MFA factors for already-enrolled users.", statusCode: StatusCodes.Status403Forbidden);
+            if (alreadyEnrolled)
+                return Results.Problem("Only SuperAdmin may modify or add MFA factors for already-enrolled users.", statusCode: StatusCodes.Status403Forbidden);
+        }
 
         if (user.IsBreakGlass)
             return Results.Problem("Only SuperAdmin may manage MFA factors for break-glass accounts.", statusCode: StatusCodes.Status403Forbidden);

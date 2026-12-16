@@ -179,6 +179,7 @@ public static class DatabaseInitializer
             await EnsureColumnAsync("Users", "TemporaryBypassReason", "TEXT NULL");
             await EnsureColumnAsync("Users", "TemporaryBypassGrantedBy", "TEXT NULL");
             await EnsureColumnAsync("RegisteredMachines", "ApprovalStatus", "TEXT NOT NULL DEFAULT 'Approved'");
+            await EnsureColumnAsync("RegisteredMachines", "EnrollmentRequestedFromIp", "TEXT NULL");
             await EnsureColumnAsync("RegisteredMachines", "EnrollmentPickupTokenHash", "TEXT NULL");
             await EnsureColumnAsync("RegisteredMachines", "EnrollmentPickupExpiresAtUtc", "INTEGER NULL");
             await EnsureColumnAsync("RegisteredMachines", "PendingApiKeyCiphertext", "TEXT NULL");

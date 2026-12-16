@@ -806,12 +806,23 @@ public sealed class MachineRegistrationService
             : clientCertThumbprint.Trim().Replace(" ", "").ToUpperInvariant();
 
         var existing = await _machines.FindByNameAsync(normDomain, normMachine, ct);
+        var now = DateTimeOffset.UtcNow;
         if (existing is not null && existing.IsActive && existing.ApprovalStatus == "Approved")
             throw new InvalidOperationException("This workstation is already registered and active. Rotate its key from the Admin Console if needed.");
 
+        // SECURITY: Never overwrite an active unexpired Pending request (prevents pickup-secret hijacking).
+        if (existing is not null
+            && existing.ApprovalStatus == "Pending"
+            && existing.EnrollmentPickupExpiresAtUtc is not null
+            && existing.EnrollmentPickupExpiresAtUtc > now)
+        {
+            throw new InvalidOperationException("A pending registration request already exists for this workstation. Approve or reject it in the Admin Console first.");
+        }
+
         string pickupSecret = "dgp_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
-        var expires = DateTimeOffset.UtcNow.AddHours(24);
+        var expires = now.AddHours(24);
         string pendingPrefix = "pend_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        string safeIp = LogSanitizer.Sanitize(clientIp, 64);
 
         if (existing is null)
         {
@@ -827,6 +838,7 @@ public sealed class MachineRegistrationService
                 HmacTagBase64 = string.Empty,
                 IsActive = false,
                 ApprovalStatus = "Pending",
+                EnrollmentRequestedFromIp = safeIp,
                 EnrollmentPickupTokenHash = _tokenHasher.Hash(pickupSecret),
                 EnrollmentPickupExpiresAtUtc = expires
             };
@@ -834,9 +846,11 @@ public sealed class MachineRegistrationService
         }
         else
         {
-            existing.ClientCertThumbprint = normThumb ?? existing.ClientCertThumbprint;
+            // Only preserve/set verified mTLS thumbprint; never accept untrusted caller-supplied thumbprint
+            existing.ClientCertThumbprint = normThumb;
             existing.IsActive = false;
             existing.ApprovalStatus = "Pending";
+            existing.EnrollmentRequestedFromIp = safeIp;
             existing.EnrollmentPickupTokenHash = _tokenHasher.Hash(pickupSecret);
             existing.EnrollmentPickupExpiresAtUtc = expires;
             existing.PendingApiKeyCiphertext = null;
@@ -848,8 +862,8 @@ public sealed class MachineRegistrationService
 
         await _audit.WriteAsync(new AuditEventEntry(
             Guid.NewGuid().ToString("N")[..12], "MachineAutoEnrollRequested", "PendingApproval",
-            normDomain, "SYSTEM", normMachine, LogSanitizer.Sanitize(clientIp, 64), LogonScenario.Unknown, null,
-            $"Workstation '{normDomain}\\{normMachine}' requested automatic registration (pending admin approval)."), ct);
+            normDomain, "SYSTEM", normMachine, safeIp, LogonScenario.Unknown, null,
+            $"Workstation '{normDomain}\\{normMachine}' requested automatic registration from {safeIp} (pending admin approval)."), ct);
 
         return new AutoEnrollRequestResult(existing.Id, "Pending", pickupSecret, expires);
     }

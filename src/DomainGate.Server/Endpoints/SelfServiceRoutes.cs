@@ -46,6 +46,7 @@ public static class SelfServiceRoutes
             SelfServiceAuthRequest body,
             HttpContext http,
             IActiveDirectoryService adService,
+            IDomainCanonicalizer canonicalizer,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             MfaOrchestrator orchestrator,
             IUserRepository users,
@@ -58,22 +59,27 @@ public static class SelfServiceRoutes
             if (!rl.Allowed)
                 return Results.Problem("Too many self-service login attempts.", statusCode: StatusCodes.Status429TooManyRequests);
 
-            string domain = string.IsNullOrWhiteSpace(body.Domain) ? adOptions.DefaultDomain : body.Domain.Trim();
+            string rawDomain = string.IsNullOrWhiteSpace(body.Domain) ? adOptions.DefaultDomain : body.Domain.Trim();
+            if (!adOptions.IsManagedDomain(rawDomain))
+                return Results.Unauthorized();
+
+            // SECURITY: Use the exact same canonical domain for AD credential validation, TOTP verification, and user lookup.
+            string canonicalDomain = canonicalizer.Canonicalize(rawDomain);
             string username = LogSanitizer.NormalizeUsername(body.Username);
             if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(body.Password) || string.IsNullOrWhiteSpace(body.Code))
                 return Results.BadRequest(new { error = "Domain, username, password, and current 6-digit MFA code are required." });
 
-            bool adOk = await adService.ValidateCredentialsAsync(domain, username, body.Password, ct);
+            bool adOk = await adService.ValidateCredentialsAsync(canonicalDomain, username, body.Password, ct);
             if (!adOk)
                 return Results.Unauthorized();
 
             var corr = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
             var mfaRes = await orchestrator.VerifyFactorAsync(new MfaVerificationRequest(
-                domain, username, MfaFactorType.Totp, body.Code.Trim(), "SELF-SERVICE", ip, LogonScenario.InteractiveLogon, corr), ct);
+                canonicalDomain, username, MfaFactorType.Totp, body.Code.Trim(), "SELF-SERVICE", ip, LogonScenario.InteractiveLogon, corr), ct);
             if (!mfaRes.Succeeded)
                 return Results.Json(new { error = mfaRes.Message }, statusCode: StatusCodes.Status401Unauthorized);
 
-            var user = await users.FindByDomainUserAsync(adOptions.DefaultDomain, username, ct);
+            var user = await users.FindByDomainUserAsync(canonicalDomain, username, ct);
             if (user is null || user.IsDisabled)
                 return Results.Unauthorized();
 

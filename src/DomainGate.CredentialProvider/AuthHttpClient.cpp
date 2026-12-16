@@ -218,21 +218,29 @@ bool AuthHttpClient::SendJsonRequest(
     std::string& outResponseUtf8,
     DWORD* outWinHttpError) const noexcept
 {
-    if (SendJsonRequestToUrl(_cfg.serverUrl, method, path, jsonBodyUtf8, outHttpStatus, outResponseUtf8, outWinHttpError)) {
+    bool reached = SendJsonRequestToUrl(_cfg.serverUrl, method, path, jsonBodyUtf8, outHttpStatus, outResponseUtf8, outWinHttpError);
+    if (reached && outHttpStatus != 503) {
         return true;
     }
 
-    // Fail over to secondary server URLs ONLY on genuine network/TLS transport failure (SendJsonRequestToUrl returned false).
-    // HTTP 4xx/5xx responses return true and are never retried on secondary nodes.
+    // Fail over to secondary server URLs ONLY on genuine network/TLS transport failure OR HTTP 503 Service Unavailable
+    // (e.g. peer node restarting/draining). Auth/policy/server errors (401/403/429/500) are never retried on secondary nodes.
     for (const auto& secondaryUrl : _cfg.secondaryServerUrls) {
         if (secondaryUrl.empty() || _wcsicmp(secondaryUrl.c_str(), _cfg.serverUrl.c_str()) == 0) {
             continue;
         }
-        if (SendJsonRequestToUrl(secondaryUrl, method, path, jsonBodyUtf8, outHttpStatus, outResponseUtf8, outWinHttpError)) {
+        DWORD secStatus = 0;
+        std::string secBody;
+        DWORD secErr = 0;
+        bool secReached = SendJsonRequestToUrl(secondaryUrl, method, path, jsonBodyUtf8, secStatus, secBody, &secErr);
+        if (secReached && secStatus != 503) {
+            outHttpStatus = secStatus;
+            outResponseUtf8 = std::move(secBody);
+            if (outWinHttpError) *outWinHttpError = 0;
             return true;
         }
     }
-    return false;
+    return reached;
 }
 
 bool AuthHttpClient::SendJsonRequestToUrl(

@@ -209,7 +209,8 @@ function Request-DomainGateAutoEnroll {
 
     $base = $ServerUrl.TrimEnd('/')
     $body = @{ domain = $Domain; machineName = $MachineName } | ConvertTo-Json -Compress
-    $req = Invoke-RestMethod -Uri "$base/api/v1/machines/auto-enroll" -Method Post -ContentType 'application/json' -Body $body
+    # -UseDefaultCredentials sends the machine's Kerberos/Negotiate computer account ticket (DOMAIN\MACHINE$) when run as SYSTEM
+    $req = Invoke-RestMethod -Uri "$base/api/v1/machines/auto-enroll" -Method Post -ContentType 'application/json' -Body $body -UseDefaultCredentials
     $regId = $req.registrationId
     $pickupSecret = $req.pickupSecret
 

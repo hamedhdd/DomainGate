@@ -1,9 +1,12 @@
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Core.Services;
 using DomainGate.Infrastructure.Services;
 using DomainGate.Server.Security;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Negotiate;
 using QRCoder;
 
 namespace DomainGate.Server.Endpoints;
@@ -26,7 +29,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "2.0.0",
+            version = "2.0.1",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -401,12 +404,23 @@ public static class EndpointAuthRoutes
             });
         });
 
-        // Automatic workstation registration (unauthenticated, rate-limited per IP, verifies AD computer account,
-        // requires explicit SuperAdmin approval in Admin Console before becoming active).
+        // Automatic workstation registration: strictly opt-in (DomainGate:EnableMachineAutoEnroll=true, default false),
+        // requires cryptographic machine identity proof via Windows Integrated Auth (Kerberos/Negotiate DOMAIN\MACHINE$)
+        // OR a verified mTLS client certificate with Client Authentication EKU, never overwrites pending requests,
+        // and requires explicit SuperAdmin approval in Admin Console before becoming active.
         var machines = app.MapGroup("/api/v1/machines");
 
+        machines.AddEndpointFilter(async (ctx, next) =>
+        {
+            var cfg = ctx.HttpContext.RequestServices.GetRequiredService<IConfiguration>();
+            bool enabled = bool.TryParse(cfg["DomainGate:EnableMachineAutoEnroll"], out bool on) && on;
+            if (!enabled)
+                return Results.Problem("Machine auto-enrollment is disabled on this server (set DomainGate:EnableMachineAutoEnroll=true to enable).", statusCode: StatusCodes.Status404NotFound);
+            return await next(ctx);
+        });
+
         machines.MapPost("/auto-enroll", async (
-            MachineAutoEnrollHttpRequest body,
+            MachineAutoEnrollHttpRequest? body,
             HttpContext http,
             IActiveDirectoryService adService,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
@@ -419,23 +433,71 @@ public static class EndpointAuthRoutes
             if (!rl.Allowed)
                 return Results.Problem("Too many auto-enrollment requests.", statusCode: StatusCodes.Status429TooManyRequests);
 
-            if (string.IsNullOrWhiteSpace(body.MachineName))
-                return Results.BadRequest(new { error = "MachineName is required." });
+            string? verifiedDomain = null;
+            string? verifiedMachine = null;
+            string? verifiedCertThumbprint = null;
 
-            string domain = string.IsNullOrWhiteSpace(body.Domain) ? adOptions.DefaultDomain : body.Domain.Trim();
-            if (!adOptions.IsManagedDomain(domain))
-                return Results.BadRequest(new { error = $"Domain must match the configured Active Directory domain '{adOptions.DefaultDomain}'." });
+            // Proof 1: Real TLS Client Certificate (mTLS) with valid chain + Client Auth EKU & DNS SAN/CN matching <host>.<dnsDomain>
+            var clientCert = http.Connection.ClientCertificate;
+            if (clientCert is not null && TryExtractVerifiedMachineFromClientCert(clientCert, adOptions, out var certMachine))
+            {
+                verifiedDomain = adOptions.DefaultDomain;
+                verifiedMachine = certMachine;
+                verifiedCertThumbprint = clientCert.Thumbprint;
+            }
+            else
+            {
+                // Proof 2: Windows Integrated Authentication (Kerberos/Negotiate) as computer account DOMAIN\MACHINE$
+                var principal = http.User;
+                if (principal?.Identity?.IsAuthenticated != true)
+                {
+                    try
+                    {
+                        var authRes = await http.AuthenticateAsync(NegotiateDefaults.AuthenticationScheme);
+                        if (authRes.Succeeded)
+                            principal = authRes.Principal;
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+                    {
+                        // Host without IConnectionItemsFeature (e.g. in-memory TestServer) -> treat as unauthenticated
+                    }
+                }
 
-            bool existsInAd = await adService.ComputerAccountExistsAsync(domain, body.MachineName.Trim(), ct);
+                string? identityName = principal?.Identity?.IsAuthenticated == true ? principal.Identity.Name : null;
+                if (!string.IsNullOrWhiteSpace(identityName) && TryParseComputerPrincipal(identityName, adOptions, out var authDom, out var authMach))
+                {
+                    verifiedDomain = authDom;
+                    verifiedMachine = authMach;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(verifiedDomain) || string.IsNullOrWhiteSpace(verifiedMachine))
+            {
+                http.Response.Headers.Append("WWW-Authenticate", "Negotiate");
+                return Results.Json(new
+                {
+                    error = "Machine identity proof required. Authenticate as the domain computer account via Kerberos/Negotiate (Invoke-RestMethod -UseDefaultCredentials as SYSTEM) or present a trusted mTLS machine certificate."
+                }, statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            if (!string.IsNullOrWhiteSpace(body?.MachineName) &&
+                !body.MachineName.Trim().TrimEnd('$').Equals(verifiedMachine, StringComparison.OrdinalIgnoreCase))
+            {
+                return Results.Json(new { error = "Requested machine name does not match authenticated computer identity." }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            bool existsInAd = await adService.ComputerAccountExistsAsync(verifiedDomain, verifiedMachine, ct);
             if (!existsInAd)
                 return Results.Json(new { error = "Computer account was not found or is disabled in Active Directory." }, statusCode: StatusCodes.Status403Forbidden);
 
             try
             {
-                var res = await machineSvc.RequestAutoEnrollmentAsync(domain, body.MachineName.Trim(), body.ClientCertThumbprint, clientIp, ct);
+                // SECURITY: Never trust ClientCertThumbprint from request body — only use verified mTLS connection certificate.
+                var res = await machineSvc.RequestAutoEnrollmentAsync(verifiedDomain, verifiedMachine, verifiedCertThumbprint, clientIp, ct);
                 return Results.Ok(new
                 {
                     registrationId = res.RegistrationId,
+                    machineName = verifiedMachine,
                     status = res.Status,
                     pickupSecret = res.PickupSecret,
                     expiresAtUtc = res.ExpiresAtUtc,
@@ -477,5 +539,77 @@ public static class EndpointAuthRoutes
                 message = res.Message
             });
         });
+    }
+
+    public static bool TryParseComputerPrincipal(
+        string principalName,
+        DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+        out string domain,
+        out string machineName)
+    {
+        domain = string.Empty;
+        machineName = string.Empty;
+
+        string trimmed = principalName.Trim();
+        string domPart;
+        string acctPart;
+        int slash = trimmed.IndexOf('\\');
+        if (slash > 0 && slash < trimmed.Length - 1)
+        {
+            domPart = trimmed[..slash];
+            acctPart = trimmed[(slash + 1)..];
+        }
+        else
+        {
+            int at = trimmed.IndexOf('@');
+            if (at <= 0 || at >= trimmed.Length - 1) return false;
+            acctPart = trimmed[..at];
+            domPart = trimmed[(at + 1)..];
+        }
+
+        // Must be an AD computer account ending with '$'
+        if (!acctPart.EndsWith('$') || acctPart.Length < 2)
+            return false;
+        if (!adOptions.IsManagedDomain(domPart))
+            return false;
+
+        domain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain);
+        machineName = LogSanitizer.Sanitize(acctPart[..^1], 128).ToUpperInvariant();
+        return !string.IsNullOrWhiteSpace(machineName);
+    }
+
+    private static bool TryExtractVerifiedMachineFromClientCert(
+        X509Certificate2 cert,
+        DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+        out string machineName)
+    {
+        machineName = string.Empty;
+        var now = DateTime.UtcNow;
+        if (now < cert.NotBefore.ToUniversalTime() || now > cert.NotAfter.ToUniversalTime())
+            return false;
+
+        // Require Client Authentication EKU (1.3.6.1.5.5.7.3.2)
+        bool hasClientAuthEku = cert.Extensions.OfType<X509EnhancedKeyUsageExtension>()
+            .Any(ext => ext.EnhancedKeyUsages.Cast<System.Security.Cryptography.Oid>()
+                .Any(oid => oid.Value == "1.3.6.1.5.5.7.3.2"));
+        if (!hasClientAuthEku)
+            return false;
+
+        using var chain = new X509Chain();
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        if (!chain.Build(cert))
+            return false;
+
+        string dnsSuffix = "." + adOptions.DnsDomainName.Trim().ToLowerInvariant();
+        string? candidateHost = cert.GetNameInfo(X509NameType.DnsName, forIssuer: false);
+        if (string.IsNullOrWhiteSpace(candidateHost) || !candidateHost.EndsWith(dnsSuffix, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string shortHost = candidateHost[..^dnsSuffix.Length];
+        if (string.IsNullOrWhiteSpace(shortHost) || shortHost.Contains('.'))
+            return false;
+
+        machineName = LogSanitizer.Sanitize(shortHost, 128).ToUpperInvariant();
+        return !string.IsNullOrWhiteSpace(machineName);
     }
 }

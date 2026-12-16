@@ -2,6 +2,24 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.0.1] - 2026-12-16
+
+### Security
+- **Hardened Automatic Machine Registration (`Program.cs`, `EndpointAuthRoutes.cs`, `EnrollmentAndMachineServices.cs`, `DomainGate.psm1`, `AdminRoutes.cs`, `admin.js`):**
+  - Made machine auto-enrollment strictly **opt-in** (`DomainGate:EnableMachineAutoEnroll = true`, default `false`).
+  - Required cryptographic machine identity proof on `POST /api/v1/machines/auto-enroll`: either Windows Integrated Authentication (Kerberos/Negotiate `DOMAIN\MACHINE$`, with `-UseDefaultCredentials` in `Request-DomainGateAutoEnroll`) or a verified mTLS client certificate (valid chain, Client Authentication EKU, DNS SAN matching `<host>.<dnsDomain>`). Untrusted `ClientCertThumbprint` values in the JSON body are ignored.
+  - Blocked overwriting active unexpired `Pending` requests (`409 Conflict`) to eliminate pickup-secret hijacking, and stored/displayed `EnrollmentRequestedFromIp` on the Admin Console approval row.
+- **Eliminated Password-Only First-Login TOTP Takeover for AD Admins (`AdminRoutes.cs`):**
+  - First-time AD-backed Admin Console logins (`DomainGate:AdAdminAuth`) now require an already-confirmed DomainGate user TOTP (reused as the admin second factor) instead of allowing password-only first-time TOTP enrollment (`403 Forbidden` if unenrolled).
+- **Canonical Domain Enforcement in Self-Service Portal (`SelfServiceRoutes.cs`):**
+  - Canonicalized and validated `Domain` once before AD credential validation, TOTP verification, and user lookup so all three steps always target the exact same managed domain.
+- **DN-Only Bulk Onboarding (`AdminRoutes.cs`, `LdapActiveDirectoryService.cs`, `index.html`):**
+  - Required full AD group Distinguished Names (`CN=...,DC=...`) for `POST /api/v1/admin/users/bulk-onboard`, eliminating ambiguous bare-CN group matches.
+
+### Fixed
+- **Operator Helpdesk Temporary Bypass (`AdminRoutes.cs`):** Allowed `Operator` accounts to grant/revoke short (<= 60 min) temporary bypasses for enrolled, non-privileged users (while keeping break-glass and Tier-0/privileged accounts strictly `SuperAdmin`-only).
+- **HTTP 503 Failover & Docs (`AuthHttpClient.cpp`, `README.md`):** Extended multi-server endpoint failover to also skip peer nodes returning `HTTP 503 Service Unavailable` (e.g. restarting/draining), and documented shared SQL Server/PostgreSQL + plaintext internal Syslog requirements.
+
 ## [2.0.0] - 2026-12-16
 
 ### Added

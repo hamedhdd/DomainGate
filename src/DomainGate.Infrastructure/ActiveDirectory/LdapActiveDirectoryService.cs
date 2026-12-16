@@ -320,17 +320,9 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             using var connection = CreateBoundConnection();
 
             string groupDn = groupNameOrDn.Trim();
-            if (!groupDn.Contains('='))
+            if (!groupDn.Contains("CN=", StringComparison.OrdinalIgnoreCase) || !groupDn.Contains("DC=", StringComparison.OrdinalIgnoreCase))
             {
-                string escGroup = EscapeLdapFilterValue(groupDn);
-                var gReq = new SearchRequest(baseDn, $"(&(objectCategory=group)(|(cn={escGroup})(sAMAccountName={escGroup})))", SearchScope.Subtree, "distinguishedName")
-                {
-                    SizeLimit = 1
-                };
-                var gResp = (SearchResponse)connection.SendRequest(gReq);
-                if (gResp.Entries.Count == 0)
-                    return [];
-                groupDn = gResp.Entries[0].DistinguishedName;
+                return [];
             }
 
             string escDn = EscapeLdapFilterValue(groupDn);

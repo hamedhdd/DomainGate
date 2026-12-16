@@ -722,7 +722,9 @@
         tr.appendChild(el('td', 'mono', m.clientCertThumbprint || '-'));
         tr.appendChild(el('td', 'mono', formatUtc(m.lastSeenAtUtc)));
         const tdSt = el('td');
-        const statusLabel = m.approvalStatus === 'Pending' ? 'Pending approval' : (m.isActive ? 'Active' : (m.approvalStatus === 'Rejected' ? 'Rejected' : 'Revoked'));
+        const statusLabel = m.approvalStatus === 'Pending'
+          ? `Pending approval${m.enrollmentRequestedFromIp ? ' (' + m.enrollmentRequestedFromIp + ')' : ''}`
+          : (m.isActive ? 'Active' : (m.approvalStatus === 'Rejected' ? 'Rejected' : 'Revoked'));
         const statusClass = m.approvalStatus === 'Pending' ? 'tag tag-warn' : (m.isActive ? 'tag tag-ok' : 'tag tag-err');
         tdSt.appendChild(el('span', statusClass, statusLabel));
         tr.appendChild(tdSt);

@@ -133,6 +133,7 @@ public sealed class RegisteredMachine
     public string HmacTagBase64 { get; set; } = string.Empty;
     public bool IsActive { get; set; } = true;
     public string ApprovalStatus { get; set; } = "Approved"; // Approved | Pending | Rejected
+    public string? EnrollmentRequestedFromIp { get; set; }
     public string? EnrollmentPickupTokenHash { get; set; }
     public DateTimeOffset? EnrollmentPickupExpiresAtUtc { get; set; }
     public string? PendingApiKeyCiphertext { get; set; }

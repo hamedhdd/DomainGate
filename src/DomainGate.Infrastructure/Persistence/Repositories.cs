@@ -202,3 +202,57 @@ public sealed class EfConsumedTokenStore(DomainGateDbContext db) : IConsumedToke
         }
     }
 }
+
+public sealed class TrustedMachineSessionRepository(DomainGateDbContext db) : ITrustedMachineSessionRepository
+{
+    public async Task<TrustedMachineSession?> FindActiveAsync(Guid userId, string machineName, DateTimeOffset utcNow, CancellationToken ct = default)
+    {
+        var normMachine = machineName.Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(normMachine))
+            return null;
+
+        var session = await db.TrustedMachineSessions
+            .FirstOrDefaultAsync(s => s.UserId == userId && s.MachineName == normMachine && s.TrustedUntilUtc > utcNow, ct);
+        if (session is not null)
+        {
+            session.LastUsedAtUtc = utcNow;
+            await db.SaveChangesAsync(ct);
+        }
+        return session;
+    }
+
+    public async Task UpsertAsync(Guid userId, string machineName, DateTimeOffset trustedUntilUtc, CancellationToken ct = default)
+    {
+        var normMachine = machineName.Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(normMachine))
+            return;
+
+        var now = DateTimeOffset.UtcNow;
+        var existing = await db.TrustedMachineSessions
+            .FirstOrDefaultAsync(s => s.UserId == userId && s.MachineName == normMachine, ct);
+        if (existing is null)
+        {
+            db.TrustedMachineSessions.Add(new TrustedMachineSession
+            {
+                UserId = userId,
+                MachineName = normMachine,
+                TrustedUntilUtc = trustedUntilUtc,
+                CreatedAtUtc = now,
+                LastUsedAtUtc = now
+            });
+        }
+        else
+        {
+            existing.TrustedUntilUtc = trustedUntilUtc;
+            existing.LastUsedAtUtc = now;
+        }
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task RevokeForUserAsync(Guid userId, CancellationToken ct = default)
+    {
+        await db.TrustedMachineSessions
+            .Where(s => s.UserId == userId)
+            .ExecuteDeleteAsync(ct);
+    }
+}

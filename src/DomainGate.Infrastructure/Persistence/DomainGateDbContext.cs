@@ -17,6 +17,7 @@ public sealed class DomainGateDbContext : DbContext
     public DbSet<DomainPolicyRule> PolicyRules => Set<DomainPolicyRule>();
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
     public DbSet<ConsumedDecisionToken> ConsumedDecisionTokens => Set<ConsumedDecisionToken>();
+    public DbSet<TrustedMachineSession> TrustedMachineSessions => Set<TrustedMachineSession>();
     public DbSet<AdminAccount> AdminAccounts => Set<AdminAccount>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -127,6 +128,19 @@ public sealed class DomainGateDbContext : DbContext
             e.HasKey(x => x.Nonce);
             e.Property(x => x.Nonce).HasMaxLength(64).ValueGeneratedNever();
             e.HasIndex(x => x.ExpiresAtUtc);
+        });
+
+        modelBuilder.Entity<TrustedMachineSession>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedNever();
+            e.Property(x => x.MachineName).HasMaxLength(128).IsRequired();
+            e.HasIndex(x => new { x.UserId, x.MachineName }).IsUnique();
+            e.HasIndex(x => x.TrustedUntilUtc);
+            e.HasOne(x => x.User)
+                .WithMany()
+                .HasForeignKey(x => x.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<AdminAccount>(e =>

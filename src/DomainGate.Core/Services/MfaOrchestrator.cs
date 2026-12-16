@@ -23,6 +23,8 @@ public sealed class MfaOrchestrator
     private readonly IAuditLogger _audit;
     private readonly TimeProvider _timeProvider;
     private readonly IDomainCanonicalizer _domainCanonicalizer;
+    private readonly ITrustedMachineSessionRepository? _trustedSessions;
+    private readonly IPolicyEngine? _policyEngine;
 
     public MfaOrchestrator(
         IUserRepository users,
@@ -33,7 +35,9 @@ public sealed class MfaOrchestrator
         IRateLimiter rateLimiter,
         IAuditLogger audit,
         TimeProvider? timeProvider = null,
-        IDomainCanonicalizer? domainCanonicalizer = null)
+        IDomainCanonicalizer? domainCanonicalizer = null,
+        ITrustedMachineSessionRepository? trustedSessions = null,
+        IPolicyEngine? policyEngine = null)
     {
         _users = users;
         _pushChallenges = pushChallenges;
@@ -44,6 +48,14 @@ public sealed class MfaOrchestrator
         _audit = audit;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
+        _trustedSessions = trustedSessions;
+        _policyEngine = policyEngine;
+    }
+
+    private static string FormatWaitDuration(int totalSeconds)
+    {
+        int clamped = Math.Max(1, totalSeconds);
+        return clamped >= 60 ? $"{clamped / 60}m {clamped % 60}s" : $"{clamped}s";
     }
 
     public async Task<MfaVerificationResult> VerifyFactorAsync(MfaVerificationRequest request, CancellationToken ct = default)
@@ -76,8 +88,11 @@ public sealed class MfaOrchestrator
 
         if (user.LockoutUntilUtc is not null && user.LockoutUntilUtc > now)
         {
-            await WriteAuditAsync(request, "MfaVerify", "LockedOut", request.Factor.ToString(), $"Account locked until {user.LockoutUntilUtc:O}.", ct);
-            return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode, "Verification temporarily locked. Try again later.");
+            int secsLeft = Math.Max(1, (int)Math.Ceiling((user.LockoutUntilUtc.Value - now).TotalSeconds));
+            await WriteAuditAsync(request, "MfaVerify", "LockedOut", request.Factor.ToString(), $"Account locked until {user.LockoutUntilUtc:O} ({secsLeft}s remaining).", ct);
+            return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode,
+                $"Account locked due to too many failed attempts. Try again in {FormatWaitDuration(secsLeft)}.",
+                null, null, 0, secsLeft);
         }
 
         if (!_providers.TryGetValue(request.Factor, out var provider))
@@ -101,15 +116,28 @@ public sealed class MfaOrchestrator
         }
 
         user.FailedAttempts++;
-        if (user.FailedAttempts >= MaxConsecutiveFailures)
+        bool lockedNow = user.FailedAttempts >= MaxConsecutiveFailures;
+        int remaining = Math.Max(0, MaxConsecutiveFailures - user.FailedAttempts);
+        int? lockSecs = null;
+        string failMsg;
+        if (lockedNow)
         {
             user.LockoutUntilUtc = now.Add(LockoutDuration);
             user.FailedAttempts = 0;
+            lockSecs = (int)LockoutDuration.TotalSeconds;
+            failMsg = $"Too many failed attempts. Account locked for {FormatWaitDuration(lockSecs.Value)}.";
+            if (_trustedSessions is not null)
+                await _trustedSessions.RevokeForUserAsync(user.Id, ct);
+        }
+        else
+        {
+            failMsg = $"Invalid code. {remaining} {(remaining == 1 ? "try" : "tries")} remaining before 5-minute lockout.";
         }
         await _users.SaveChangesAsync(ct);
 
-        await WriteAuditAsync(request, "MfaVerify", "Failed", request.Factor.ToString(), "Factor verification rejected.", ct);
-        return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode, "Verification failed.");
+        await WriteAuditAsync(request, "MfaVerify", lockedNow ? "LockedOut" : "Failed", request.Factor.ToString(),
+            lockedNow ? $"Account locked for {LockoutDuration.TotalMinutes}m after {MaxConsecutiveFailures} failures." : $"Factor verification rejected ({remaining} tries remaining).", ct);
+        return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode, failMsg, null, null, remaining, lockSecs);
     }
 
     public async Task<PushInitiationResult> InitiatePushAsync(PushInitiationRequest request, CancellationToken ct = default)
@@ -249,6 +277,20 @@ public sealed class MfaOrchestrator
             scenario,
             null,
             consumed ? "Single-use MFA decision token validated and consumed." : "Decision token invalid, expired, replayed, or bound to different user/machine/scenario."), ct);
+
+        // If the matched policy configures a trusted-machine window (> 0 min), establish/refresh the per-(user, machine) session.
+        if (consumed && _trustedSessions is not null && _policyEngine is not null)
+        {
+            int windowMins = await _policyEngine.GetTrustedMachineWindowMinutesAsync(normDomain, normUser, ct);
+            if (windowMins > 0)
+            {
+                var user = await _users.FindByDomainUserAsync(normDomain, normUser, ct);
+                if (user is not null && !user.IsDisabled)
+                {
+                    await _trustedSessions.UpsertAsync(user.Id, normMachine, _timeProvider.GetUtcNow().AddMinutes(windowMins), ct);
+                }
+            }
+        }
         return consumed;
     }
 

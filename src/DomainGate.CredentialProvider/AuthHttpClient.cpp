@@ -218,6 +218,32 @@ bool AuthHttpClient::SendJsonRequest(
     std::string& outResponseUtf8,
     DWORD* outWinHttpError) const noexcept
 {
+    if (SendJsonRequestToUrl(_cfg.serverUrl, method, path, jsonBodyUtf8, outHttpStatus, outResponseUtf8, outWinHttpError)) {
+        return true;
+    }
+
+    // Fail over to secondary server URLs ONLY on genuine network/TLS transport failure (SendJsonRequestToUrl returned false).
+    // HTTP 4xx/5xx responses return true and are never retried on secondary nodes.
+    for (const auto& secondaryUrl : _cfg.secondaryServerUrls) {
+        if (secondaryUrl.empty() || _wcsicmp(secondaryUrl.c_str(), _cfg.serverUrl.c_str()) == 0) {
+            continue;
+        }
+        if (SendJsonRequestToUrl(secondaryUrl, method, path, jsonBodyUtf8, outHttpStatus, outResponseUtf8, outWinHttpError)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AuthHttpClient::SendJsonRequestToUrl(
+    const std::wstring& baseUrl,
+    const wchar_t* method,
+    const std::wstring& path,
+    const std::string& jsonBodyUtf8,
+    DWORD& outHttpStatus,
+    std::string& outResponseUtf8,
+    DWORD* outWinHttpError) const noexcept
+{
     outHttpStatus = 0;
     outResponseUtf8.clear();
     if (outWinHttpError) *outWinHttpError = 0;
@@ -232,7 +258,7 @@ bool AuthHttpClient::SendJsonRequest(
         uc.lpszUrlPath = pathBuf;
         uc.dwUrlPathLength = _countof(pathBuf);
 
-        if (!WinHttpCrackUrl(_cfg.serverUrl.c_str(), static_cast<DWORD>(_cfg.serverUrl.size()), 0, &uc)) {
+        if (!WinHttpCrackUrl(baseUrl.c_str(), static_cast<DWORD>(baseUrl.size()), 0, &uc)) {
             if (outWinHttpError) *outWinHttpError = GetLastError();
             return false;
         }

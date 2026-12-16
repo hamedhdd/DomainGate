@@ -2,6 +2,20 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.7.0] - 2026-12-16
+
+### Added
+- **Configurable Trusted-Machine Window (`Entities.cs`, `Repositories.cs`, `PolicyEngine.cs`, `MfaOrchestrator.cs`, `AdminRoutes.cs`, `index.html`, `admin.js`):**
+  - Added per-policy `TrustedMachineWindowMinutes` (0–1440 min; adjustable directly from Admin Console -> Domain policies) and `TrustedWindowIncludeLogon`, backed by a `TrustedMachineSessions` table keyed on `(UserId, AuthenticatedMachineName)`.
+  - After one verified MFA on a workstation/RDP host, subsequent `RemoteDesktop` reconnects and `WorkstationUnlock` prompts for the same user on the same machine skip MFA until the window expires (UAC elevation is never bypassed; sessions are revoked immediately on lockout).
+- **Temporary Helpdesk MFA Bypass (`Entities.cs`, `PolicyEngine.cs`, `AdminRoutes.cs`, `admin.js`):**
+  - Added `POST/DELETE /api/v1/admin/users/{id}/temporary-bypass` supporting one-time (`maxUses = 1`) or time-limited exemptions with mandatory ticket/reason logging (`SecurityAlert_TemporaryBypassGranted` / `SecurityAlert_TemporaryBypassUsed` with granting admin attribution). Enforces `EnforceFactorModificationRbacAsync` (`Operator` capped at 60 min for non-privileged users; Tier-0 accounts are `SuperAdmin`-only).
+- **Clearer Logon Tile Messages (`MfaOrchestrator.cs`, `PolicyEngine.cs`, `EndpointAuthRoutes.cs`):**
+  - `/api/v1/auth/verify` and `/api/v1/auth/policy` now return `remainingAttempts` and `lockoutRemainingSeconds` alongside exact messages (e.g., `"Invalid code. 3 tries remaining before 5-minute lockout."`, `"Account locked due to too many failed attempts. Try again in 4m 32s."`).
+- **Multi-Server Failover URLs on Endpoints (`Config.h/.cpp`, `AuthHttpClient.h/.cpp`, `DomainGate.psm1`, `DomainGate.admx/.adml`):**
+  - Added optional `SecondaryServerUrls` (semicolon/comma-separated HTTPS URLs) across GPO ADMX/ADML, `Register-DomainGateMachine -SecondaryServerUrls`, and `DomainGateCP.dll`. Endpoints fail over sequentially only on genuine network/TLS transport errors (never on HTTP `4xx`/`5xx`).
+- Added end-to-end integration tests covering Trusted-Machine Window, Temporary Helpdesk Bypass, and Lockout/Tries-Remaining responses (`53/53` `.NET` tests + `10/10` native COM harness checks passing).
+
 ## [1.6.1] - 2026-12-16
 
 ### Changed

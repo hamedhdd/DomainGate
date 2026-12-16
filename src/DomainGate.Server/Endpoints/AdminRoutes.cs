@@ -39,9 +39,12 @@ public static class AdminRoutes
         bool BypassBreakGlass,
         FailBehavior FailBehavior,
         bool IsEnabled,
-        bool AllowLoginScreenEnrollment = false);
+        bool AllowLoginScreenEnrollment = false,
+        int TrustedMachineWindowMinutes = 0,
+        bool TrustedWindowIncludeLogon = false);
     public sealed record IssueLoginInviteRequest(int TtlHours = 24);
     public sealed record IssuePushPairingCodeRequest(int ValidMinutes = 15);
+    public sealed record TemporaryBypassRequest(int DurationMinutes = 30, int? MaxUses = 1, string Reason = "");
     public sealed record RegisterMachineRequest(string Domain, string MachineName, string? ClientCertThumbprint);
 
     public static void MapAdminRoutes(this WebApplication app)
@@ -616,6 +619,84 @@ public static class AdminRoutes
             return Results.Ok(new { revoked = true });
         });
 
+        adminOperator.MapPost("/users/{id:guid}/temporary-bypass", async (
+            Guid id,
+            TemporaryBypassRequest body,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
+
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
+            if (deny is not null) return deny;
+
+            string reason = LogSanitizer.Sanitize(body.Reason, 256);
+            if (string.IsNullOrWhiteSpace(reason))
+                return Results.BadRequest(new { error = "A ticket or reason is required when granting a temporary MFA bypass." });
+
+            bool isSuper = session.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase);
+            int maxAllowedMinutes = isSuper ? 1440 : 60;
+            int duration = Math.Clamp(body.DurationMinutes, 5, maxAllowedMinutes);
+            int? maxUses = body.MaxUses.HasValue ? Math.Clamp(body.MaxUses.Value, 1, 20) : null;
+
+            user.TemporaryBypassUntilUtc = DateTimeOffset.UtcNow.AddMinutes(duration);
+            user.TemporaryBypassRemainingUses = maxUses;
+            user.TemporaryBypassReason = reason;
+            user.TemporaryBypassGrantedBy = session.Username;
+            await users.SaveChangesAsync(ct);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_TemporaryBypassGranted", "Granted",
+                user.Domain, user.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' ({session.Role}) granted temporary MFA bypass for {duration}m (maxUses={(maxUses?.ToString() ?? "unlimited")}). Reason: {reason}"), ct);
+
+            return Results.Ok(new
+            {
+                userId = user.Id,
+                expiresAtUtc = user.TemporaryBypassUntilUtc,
+                remainingUses = user.TemporaryBypassRemainingUses,
+                grantedBy = user.TemporaryBypassGrantedBy,
+                reason = user.TemporaryBypassReason
+            });
+        });
+
+        adminOperator.MapDelete("/users/{id:guid}/temporary-bypass", async (
+            Guid id,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
+
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
+            if (deny is not null) return deny;
+
+            user.TemporaryBypassUntilUtc = null;
+            user.TemporaryBypassRemainingUses = null;
+            user.TemporaryBypassReason = null;
+            user.TemporaryBypassGrantedBy = null;
+            await users.SaveChangesAsync(ct);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "TemporaryBypassRevoked", "Revoked",
+                user.Domain, user.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' ({session.Role}) revoked active temporary MFA bypass."), ct);
+            return Results.Ok(new { revoked = true });
+        });
+
         adminOperator.MapPost("/users/{id:guid}/recovery-codes", async (
             Guid id,
             HttpContext http,
@@ -754,6 +835,8 @@ public static class AdminRoutes
                 RequireForUac = body.RequireForUac,
                 AllowUnenrolledGrace = body.AllowUnenrolledGrace,
                 AllowLoginScreenEnrollment = body.AllowLoginScreenEnrollment,
+                TrustedMachineWindowMinutes = Math.Clamp(body.TrustedMachineWindowMinutes, 0, 1440),
+                TrustedWindowIncludeLogon = body.TrustedWindowIncludeLogon,
                 BypassBreakGlass = body.BypassBreakGlass,
                 FailBehavior = body.FailBehavior,
                 IsEnabled = body.IsEnabled,
@@ -797,6 +880,8 @@ public static class AdminRoutes
             rule.RequireForUac = body.RequireForUac;
             rule.AllowUnenrolledGrace = body.AllowUnenrolledGrace;
             rule.AllowLoginScreenEnrollment = body.AllowLoginScreenEnrollment;
+            rule.TrustedMachineWindowMinutes = Math.Clamp(body.TrustedMachineWindowMinutes, 0, 1440);
+            rule.TrustedWindowIncludeLogon = body.TrustedWindowIncludeLogon;
             rule.BypassBreakGlass = body.BypassBreakGlass;
             rule.FailBehavior = body.FailBehavior;
             rule.IsEnabled = body.IsEnabled;

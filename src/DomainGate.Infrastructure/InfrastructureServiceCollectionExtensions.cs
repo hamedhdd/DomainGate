@@ -97,6 +97,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<IPushChallengeRepository, PushChallengeRepository>();
         services.AddScoped<IMachineRepository, MachineRepository>();
         services.AddScoped<IPolicyRepository, PolicyRepository>();
+        services.AddScoped<ITrustedMachineSessionRepository, TrustedMachineSessionRepository>();
         services.AddScoped<IAuditRepository, AuditRepository>();
         services.AddScoped<IAuditLogger, CompositeAuditLogger>();
 

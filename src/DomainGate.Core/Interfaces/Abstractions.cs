@@ -79,6 +79,8 @@ public interface IDomainCanonicalizer
 public interface IPolicyEngine
 {
     Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default);
+    Task<int> GetTrustedMachineWindowMinutesAsync(string domain, string username, CancellationToken ct = default)
+        => Task.FromResult(0);
 }
 
 public interface IRateLimiter
@@ -150,6 +152,13 @@ public interface IPolicyRepository
     Task<DomainPolicyRule?> FindByIdAsync(Guid id, CancellationToken ct = default);
     Task AddAsync(DomainPolicyRule rule, CancellationToken ct = default);
     Task SaveChangesAsync(CancellationToken ct = default);
+}
+
+public interface ITrustedMachineSessionRepository
+{
+    Task<TrustedMachineSession?> FindActiveAsync(Guid userId, string machineName, DateTimeOffset utcNow, CancellationToken ct = default);
+    Task UpsertAsync(Guid userId, string machineName, DateTimeOffset trustedUntilUtc, CancellationToken ct = default);
+    Task RevokeForUserAsync(Guid userId, CancellationToken ct = default);
 }
 
 public interface IAuditRepository

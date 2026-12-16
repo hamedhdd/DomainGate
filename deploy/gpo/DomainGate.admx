@@ -23,6 +23,7 @@
       <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
       <elements>
         <text id="ServerUrl" valueName="ServerUrl" required="true" maxLength="512" />
+        <text id="SecondaryServerUrls" valueName="SecondaryServerUrls" maxLength="1024" />
         <text id="DefaultDomain" valueName="DefaultDomain" maxLength="64" />
         <text id="ClientCertThumbprint" valueName="ClientCertThumbprint" maxLength="128" />
         <decimal id="TimeoutMs" valueName="TimeoutMs" minValue="2000" maxValue="30000" />

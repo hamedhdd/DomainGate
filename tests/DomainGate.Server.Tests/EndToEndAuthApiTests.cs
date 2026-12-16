@@ -908,4 +908,141 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         var pollResp = await phoneClient.SendAsync(pollReq);
         Assert.Equal(HttpStatusCode.OK, pollResp.StatusCode);
     }
+
+    [Fact]
+    public async Task TrustedMachineWindow_TempBypass_And_ClearLockoutTriesMessages_Work_EndToEnd()
+    {
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        // 1. Enable 15-minute TrustedMachineWindow on the default policy rule
+        var policies = await _client.GetFromJsonAsync<JsonElement[]>("/api/v1/admin/policies");
+        Assert.NotNull(policies);
+        var defPol = policies![0];
+        Guid polId = defPol.GetProperty("id").GetGuid();
+        using (var put = new HttpRequestMessage(HttpMethod.Put, $"/api/v1/admin/policies/{polId}")
+        {
+            Content = JsonContent.Create(new
+            {
+                name = defPol.GetProperty("name").GetString(),
+                priority = defPol.GetProperty("priority").GetInt32(),
+                targetAdGroup = defPol.GetProperty("targetAdGroup").GetString(),
+                targetOuDn = (string?)null,
+                requireForLogon = true,
+                requireForUnlock = true,
+                requireForRdp = true,
+                requireForUac = true,
+                allowUnenrolledGrace = false,
+                allowLoginScreenEnrollment = false,
+                trustedMachineWindowMinutes = 15,
+                trustedWindowIncludeLogon = false,
+                bypassBreakGlass = true,
+                failBehavior = "FailClosed",
+                isEnabled = true
+            })
+        })
+        {
+            put.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(put)).StatusCode);
+        }
+
+        // 2. Provision two RDP hosts and an enrolled user
+        Guid userId;
+        string totpSecret;
+        MachineRegistrationResult rdp1, rdp2;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var user = await enroll.EnsureUserAsync("CORP", "rdptrust", "RDP Trust User");
+            userId = user.Id;
+            var prov = await enroll.BeginTotpEnrollmentAsync(userId, "Phone", "DomainGate", autoConfirm: true);
+            totpSecret = prov.Base32Secret;
+
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            rdp1 = await machSvc.RegisterOrRotateMachineAsync("CORP", "RDP-HOST-01");
+            rdp2 = await machSvc.RegisterOrRotateMachineAsync("CORP", "RDP-HOST-02");
+        }
+
+        // 3. Complete TOTP verify + consume on RDP-HOST-01 -> establishes 15m trusted window on RDP-HOST-01
+        var totpAlgo = new TotpAlgorithm();
+        string validCode = totpAlgo.ComputeCode(totpAlgo.DecodeBase32(totpSecret), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        string decisionToken;
+        using (var vReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/verify", rdp1.ApiKeyPlaintext, rdp1.HmacSecretBase64,
+            new { domain = "CORP", username = "rdptrust", factor = "Totp", code = validCode, scenario = "RemoteDesktop" }))
+        {
+            var vResp = await _client.SendAsync(vReq);
+            Assert.Equal(HttpStatusCode.OK, vResp.StatusCode);
+            using var doc = JsonDocument.Parse(await vResp.Content.ReadAsStringAsync());
+            decisionToken = doc.RootElement.GetProperty("decisionToken").GetString()!;
+        }
+        using (var cReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/decision/consume", rdp1.ApiKeyPlaintext, rdp1.HmacSecretBase64,
+            new { domain = "CORP", username = "rdptrust", scenario = "RemoteDesktop", decisionToken }))
+        {
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(cReq)).StatusCode);
+        }
+
+        // 4. Subsequent RDP reconnect & Unlock on RDP-HOST-01 MUST Bypass; UAC on RDP-HOST-01 & RDP on RDP-HOST-02 MUST RequireMfa
+        using (var pRdp1 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", rdp1.ApiKeyPlaintext, rdp1.HmacSecretBase64,
+            new { domain = "CORP", username = "rdptrust", scenario = "RemoteDesktop" }))
+        {
+            var r = await _client.SendAsync(pRdp1);
+            using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
+            Assert.Equal("Bypass", doc.RootElement.GetProperty("decision").GetString());
+        }
+        using (var pUac1 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", rdp1.ApiKeyPlaintext, rdp1.HmacSecretBase64,
+            new { domain = "CORP", username = "rdptrust", scenario = "UacElevation" }))
+        {
+            var r = await _client.SendAsync(pUac1);
+            using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
+            Assert.Equal("RequireMfa", doc.RootElement.GetProperty("decision").GetString());
+        }
+        using (var pRdp2 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", rdp2.ApiKeyPlaintext, rdp2.HmacSecretBase64,
+            new { domain = "CORP", username = "rdptrust", scenario = "RemoteDesktop" }))
+        {
+            var r = await _client.SendAsync(pRdp2);
+            using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
+            Assert.Equal("RequireMfa", doc.RootElement.GetProperty("decision").GetString());
+        }
+
+        // 5. Helpdesk one-time temporary bypass works once on RDP-HOST-02, then expires
+        using (var bReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{userId}/temporary-bypass")
+        {
+            Content = JsonContent.Create(new { durationMinutes = 30, maxUses = 1, reason = "Ticket #INC-9001 lost phone" })
+        })
+        {
+            bReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(bReq)).StatusCode);
+        }
+        using (var p1 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", rdp2.ApiKeyPlaintext, rdp2.HmacSecretBase64,
+            new { domain = "CORP", username = "rdptrust", scenario = "RemoteDesktop" }))
+        {
+            using var doc = JsonDocument.Parse(await (await _client.SendAsync(p1)).Content.ReadAsStringAsync());
+            Assert.Equal("Bypass", doc.RootElement.GetProperty("decision").GetString());
+        }
+        using (var p2 = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", rdp2.ApiKeyPlaintext, rdp2.HmacSecretBase64,
+            new { domain = "CORP", username = "rdptrust", scenario = "RemoteDesktop" }))
+        {
+            using var doc = JsonDocument.Parse(await (await _client.SendAsync(p2)).Content.ReadAsStringAsync());
+            Assert.Equal("RequireMfa", doc.RootElement.GetProperty("decision").GetString());
+        }
+
+        // 6. Clearer tries remaining & lockout time remaining messages
+        for (int attempt = 1; attempt <= 5; attempt++)
+        {
+            using var badReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/verify", rdp2.ApiKeyPlaintext, rdp2.HmacSecretBase64,
+                new { domain = "CORP", username = "rdptrust", factor = "Totp", code = "000000", scenario = "RemoteDesktop" });
+            var badResp = await _client.SendAsync(badReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, badResp.StatusCode);
+            using var doc = JsonDocument.Parse(await badResp.Content.ReadAsStringAsync());
+            if (attempt < 5)
+            {
+                Assert.Equal(5 - attempt, doc.RootElement.GetProperty("remainingAttempts").GetInt32());
+                Assert.Contains("remaining", doc.RootElement.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+            }
+            else
+            {
+                Assert.True(doc.RootElement.GetProperty("lockoutRemainingSeconds").GetInt32() > 0);
+                Assert.Contains("locked", doc.RootElement.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+    }
 }

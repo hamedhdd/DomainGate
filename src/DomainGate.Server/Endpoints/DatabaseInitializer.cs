@@ -166,12 +166,36 @@ public static class DatabaseInitializer
             }
 
             await EnsureColumnAsync("PolicyRules", "AllowLoginScreenEnrollment", "INTEGER NOT NULL DEFAULT 0");
+            await EnsureColumnAsync("PolicyRules", "TrustedMachineWindowMinutes", "INTEGER NOT NULL DEFAULT 0");
+            await EnsureColumnAsync("PolicyRules", "TrustedWindowIncludeLogon", "INTEGER NOT NULL DEFAULT 0");
             await EnsureColumnAsync("Users", "LoginEnrollmentCodeHash", "TEXT NULL");
             await EnsureColumnAsync("Users", "LoginEnrollmentCodeExpiresAtUtc", "INTEGER NULL");
             await EnsureColumnAsync("Users", "LoginEnrollmentFailedAttempts", "INTEGER NOT NULL DEFAULT 0");
             await EnsureColumnAsync("Users", "PushPairingCodeHash", "TEXT NULL");
             await EnsureColumnAsync("Users", "PushPairingCodeExpiresAtUtc", "INTEGER NULL");
             await EnsureColumnAsync("Users", "PushPairingCodeFailedAttempts", "INTEGER NOT NULL DEFAULT 0");
+            await EnsureColumnAsync("Users", "TemporaryBypassUntilUtc", "INTEGER NULL");
+            await EnsureColumnAsync("Users", "TemporaryBypassRemainingUses", "INTEGER NULL");
+            await EnsureColumnAsync("Users", "TemporaryBypassReason", "TEXT NULL");
+            await EnsureColumnAsync("Users", "TemporaryBypassGrantedBy", "TEXT NULL");
+
+            using (var createTrusted = conn.CreateCommand())
+            {
+                createTrusted.CommandText = """
+                    CREATE TABLE IF NOT EXISTS "TrustedMachineSessions" (
+                        "Id" TEXT NOT NULL CONSTRAINT "PK_TrustedMachineSessions" PRIMARY KEY,
+                        "UserId" TEXT NOT NULL,
+                        "MachineName" TEXT NOT NULL,
+                        "TrustedUntilUtc" INTEGER NOT NULL,
+                        "CreatedAtUtc" INTEGER NOT NULL,
+                        "LastUsedAtUtc" INTEGER NOT NULL,
+                        CONSTRAINT "FK_TrustedMachineSessions_Users_UserId" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS "IX_TrustedMachineSessions_UserId_MachineName" ON "TrustedMachineSessions" ("UserId", "MachineName");
+                    CREATE INDEX IF NOT EXISTS "IX_TrustedMachineSessions_TrustedUntilUtc" ON "TrustedMachineSessions" ("TrustedUntilUtc");
+                    """;
+                await createTrusted.ExecuteNonQueryAsync();
+            }
         }
         finally
         {

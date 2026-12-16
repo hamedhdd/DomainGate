@@ -99,6 +99,22 @@ bool ReadRegProtectedSecret(HKEY root, const wchar_t* subKey, const wchar_t* bin
     return false;
 }
 
+void ParseUrlList(const std::wstring& raw, std::vector<std::wstring>& out) {
+    out.clear();
+    std::wstring token;
+    auto flush = [&]() {
+        while (!token.empty() && (token.front() == L' ' || token.front() == L'\t')) token.erase(token.begin());
+        while (!token.empty() && (token.back() == L' ' || token.back() == L'\t')) token.pop_back();
+        if (!token.empty()) out.push_back(token);
+        token.clear();
+    };
+    for (wchar_t ch : raw) {
+        if (ch == L';' || ch == L',') flush();
+        else token.push_back(ch);
+    }
+    flush();
+}
+
 void ParseGuidAllowlist(const std::wstring& csv, std::vector<GUID>& out) {
     out.clear();
     std::wstringstream ss(csv);
@@ -120,6 +136,8 @@ void ApplyFromKey(const wchar_t* keyPath, ProviderConfig& cfg) noexcept {
 
     if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"ServerUrl", strVal) && !strVal.empty())
         cfg.serverUrl = strVal;
+    if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"SecondaryServerUrls", strVal))
+        ParseUrlList(strVal, cfg.secondaryServerUrls);
     if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"ClientCertThumbprint", strVal))
         cfg.clientCertThumbprint = strVal;
     if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"DefaultDomain", strVal))

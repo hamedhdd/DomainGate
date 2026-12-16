@@ -19,6 +19,7 @@
     <presentationTable>
       <presentation id="ServerConnection">
         <textBox refId="ServerUrl"><label>Auth Server HTTPS URL (e.g. https://mfa.corp.local:8443)</label></textBox>
+        <textBox refId="SecondaryServerUrls"><label>Secondary Failover HTTPS URLs (optional, semicolon-separated, e.g. https://mfa02.corp.local:8443)</label></textBox>
         <textBox refId="DefaultDomain"><label>Default NetBIOS Domain</label></textBox>
         <textBox refId="ClientCertThumbprint"><label>mTLS Machine Certificate Thumbprint (optional)</label></textBox>
         <decimalTextBox refId="TimeoutMs" defaultValue="8000">HTTP Timeout (ms, 2000-30000)</decimalTextBox>

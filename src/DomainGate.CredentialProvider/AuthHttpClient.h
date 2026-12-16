@@ -112,6 +112,15 @@ public:
         const std::wstring& scenario) const noexcept;
 
 private:
+    bool SendJsonRequestToUrl(
+        const std::wstring& baseUrl,
+        const wchar_t* method,
+        const std::wstring& path,
+        const std::string& jsonBodyUtf8,
+        DWORD& outHttpStatus,
+        std::string& outResponseUtf8,
+        DWORD* outWinHttpError = nullptr) const noexcept;
+
     bool SendJsonRequest(
         const wchar_t* method,
         const std::wstring& path,

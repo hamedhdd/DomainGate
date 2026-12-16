@@ -26,6 +26,12 @@ public sealed class UserAccount
     public DateTimeOffset? PushPairingCodeExpiresAtUtc { get; set; }
     public int PushPairingCodeFailedAttempts { get; set; }
 
+    // Helpdesk temporary MFA bypass (one-time or time-limited, fully audited with granting admin & ticket reason).
+    public DateTimeOffset? TemporaryBypassUntilUtc { get; set; }
+    public int? TemporaryBypassRemainingUses { get; set; }
+    public string? TemporaryBypassReason { get; set; }
+    public string? TemporaryBypassGrantedBy { get; set; }
+
     public ICollection<TotpEnrollment> TotpEnrollments { get; set; } = [];
     public ICollection<PushDevice> PushDevices { get; set; } = [];
     public ICollection<RecoveryCode> RecoveryCodes { get; set; } = [];
@@ -39,6 +45,11 @@ public sealed class UserAccount
         !string.IsNullOrWhiteSpace(PushPairingCodeHash)
         && PushPairingCodeExpiresAtUtc is not null
         && PushPairingCodeExpiresAtUtc > utcNow;
+
+    public bool HasActiveTemporaryBypass(DateTimeOffset utcNow) =>
+        TemporaryBypassUntilUtc is not null
+        && TemporaryBypassUntilUtc > utcNow
+        && (TemporaryBypassRemainingUses is null || TemporaryBypassRemainingUses > 0);
 }
 
 public sealed class TotpEnrollment
@@ -143,6 +154,16 @@ public sealed class DomainPolicyRule
     /// ONLY when the user also holds a valid, time-limited, single-use invitation code issued by an admin.
     /// </summary>
     public bool AllowLoginScreenEnrollment { get; set; }
+    /// <summary>
+    /// Optional per-user + per-machine trusted window in minutes (0 = disabled; e.g. 15).
+    /// After a verified MFA on a workstation/RDP host, subsequent Unlock and RemoteDesktop reconnects
+    /// for the same user on the same authenticated machine skip MFA until the window expires.
+    /// </summary>
+    public int TrustedMachineWindowMinutes { get; set; }
+    /// <summary>
+    /// When true, the trusted-machine window also applies to fresh Interactive Logon (still never UAC).
+    /// </summary>
+    public bool TrustedWindowIncludeLogon { get; set; }
     public bool BypassBreakGlass { get; set; } = true;
     public FailBehavior FailBehavior { get; set; } = FailBehavior.FailClosed;
     public bool IsEnabled { get; set; } = true;
@@ -170,6 +191,17 @@ public sealed class ConsumedDecisionToken
     public string Nonce { get; set; } = string.Empty;
     public DateTimeOffset ExpiresAtUtc { get; set; }
     public DateTimeOffset ConsumedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class TrustedMachineSession
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid UserId { get; set; }
+    public UserAccount? User { get; set; }
+    public string MachineName { get; set; } = string.Empty;
+    public DateTimeOffset TrustedUntilUtc { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset LastUsedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }
 
 public sealed class AdminAccount

@@ -336,6 +336,11 @@
         btnPair.addEventListener('click', () => issuePushPairingCode(u));
         acts.appendChild(btnPair);
 
+        const btnBypass = el('button', 'btn btn-sm', 'Temp bypass');
+        btnBypass.type = 'button';
+        btnBypass.addEventListener('click', () => grantTemporaryBypass(u));
+        acts.appendChild(btnBypass);
+
         const btnBg = el('button', 'btn btn-sm', u.isBreakGlass ? 'Remove break-glass' : 'Set break-glass');
         btnBg.type = 'button';
         btnBg.addEventListener('click', async () => {
@@ -470,6 +475,40 @@
     }
   }
 
+  async function grantTemporaryBypass(user) {
+    const minsRaw = window.prompt(`Grant temporary MFA bypass for ${user.domain}\\${user.samAccountName}.\nDuration in minutes (5–60 for Operator, up to 1440 for SuperAdmin):`, '30');
+    if (minsRaw === null) return;
+    const durationMinutes = parseInt(minsRaw, 10);
+    if (!Number.isFinite(durationMinutes) || durationMinutes < 5) {
+      showBanner('Enter a valid duration of at least 5 minutes.', true);
+      return;
+    }
+    const usesRaw = window.prompt('Maximum sign-in uses (enter 1 for one-time bypass, or leave blank for time-limited):', '1');
+    if (usesRaw === null) return;
+    const maxUses = usesRaw.trim() === '' ? null : parseInt(usesRaw, 10);
+    const reason = window.prompt('Ticket number or reason (required for audit log):', '');
+    if (!reason || !reason.trim()) {
+      showBanner('A ticket or reason is required to grant a temporary bypass.', true);
+      return;
+    }
+    try {
+      const res = await apiFetch(`/api/v1/admin/users/${user.id}/temporary-bypass`, {
+        method: 'POST',
+        body: JSON.stringify({ durationMinutes, maxUses, reason: reason.trim() })
+      });
+      const box = els.enrollmentResult;
+      clearChildren(box);
+      box.classList.remove('hidden');
+      box.appendChild(el('div', 'panel-title', `Temporary MFA bypass granted for ${user.domain}\\${user.samAccountName}`));
+      box.appendChild(el('div', 'mono', `Expires UTC: ${formatUtc(res.expiresAtUtc)} | Max uses: ${res.remainingUses ?? 'Unlimited'} | Granted by: ${res.grantedBy}`));
+      box.appendChild(el('div', 'stat-meta', `Reason: ${res.reason}`));
+      showBanner(`Temporary bypass granted for ${user.domain}\\${user.samAccountName}`, false);
+      loadUsers();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
   async function provisionRecoveryCodes(user) {
     try {
       const res = await apiFetch(`/api/v1/admin/users/${user.id}/recovery-codes`, { method: 'POST' });
@@ -512,12 +551,16 @@
         tdQr.appendChild(el('span', p.allowLoginScreenEnrollment ? 'tag tag-accent' : 'tag', p.allowLoginScreenEnrollment ? 'Allowed' : 'Off'));
         tr.appendChild(tdQr);
 
+        const tdTw = el('td', 'mono', p.trustedMachineWindowMinutes > 0 ? `${p.trustedMachineWindowMinutes}m${p.trustedWindowIncludeLogon ? ' (+Logon)' : ' (RDP/Unlock)'}` : 'Off');
+        tr.appendChild(tdTw);
+
         tr.appendChild(el('td', '', p.failBehavior));
         const tdState = el('td');
         tdState.appendChild(el('span', p.isEnabled ? 'tag tag-ok' : 'tag', p.isEnabled ? 'Enabled' : 'Disabled'));
         tr.appendChild(tdState);
 
         const tdAct = el('td');
+        const actWrap = el('div', 'row-actions');
         const btnQr = el('button', 'btn btn-sm', p.allowLoginScreenEnrollment ? 'Disable login QR' : 'Enable login QR');
         btnQr.type = 'button';
         btnQr.addEventListener('click', async () => {
@@ -535,6 +578,8 @@
                 requireForUac: p.requireForUac,
                 allowUnenrolledGrace: p.allowUnenrolledGrace,
                 allowLoginScreenEnrollment: !p.allowLoginScreenEnrollment,
+                trustedMachineWindowMinutes: p.trustedMachineWindowMinutes || 0,
+                trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
                 bypassBreakGlass: p.bypassBreakGlass,
                 failBehavior: p.failBehavior,
                 isEnabled: p.isEnabled
@@ -546,7 +591,47 @@
             showBanner(err.message, true);
           }
         });
-        tdAct.appendChild(btnQr);
+        actWrap.appendChild(btnQr);
+
+        const btnTw = el('button', 'btn btn-sm', 'Trusted window');
+        btnTw.type = 'button';
+        btnTw.addEventListener('click', async () => {
+          const val = window.prompt(`Set trusted-machine window in minutes for "${p.name}" (0 = disabled, e.g. 15 for 15-minute RDP/Unlock grace):`, String(p.trustedMachineWindowMinutes || 15));
+          if (val === null) return;
+          const mins = parseInt(val, 10);
+          if (!Number.isFinite(mins) || mins < 0 || mins > 1440) {
+            showBanner('Enter a number between 0 and 1440 minutes.', true);
+            return;
+          }
+          try {
+            await apiFetch(`/api/v1/admin/policies/${p.id}`, {
+              method: 'PUT',
+              body: JSON.stringify({
+                name: p.name,
+                priority: p.priority,
+                targetAdGroup: p.targetAdGroup,
+                targetOuDn: p.targetOuDn || null,
+                requireForLogon: p.requireForLogon,
+                requireForUnlock: p.requireForUnlock,
+                requireForRdp: p.requireForRdp,
+                requireForUac: p.requireForUac,
+                allowUnenrolledGrace: p.allowUnenrolledGrace,
+                allowLoginScreenEnrollment: !!p.allowLoginScreenEnrollment,
+                trustedMachineWindowMinutes: mins,
+                trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
+                bypassBreakGlass: p.bypassBreakGlass,
+                failBehavior: p.failBehavior,
+                isEnabled: p.isEnabled
+              })
+            });
+            showBanner(`Updated trusted-machine window on "${p.name}" to ${mins === 0 ? 'Off' : mins + 'm'}`, false);
+            loadPolicies();
+          } catch (err) {
+            showBanner(err.message, true);
+          }
+        });
+        actWrap.appendChild(btnTw);
+        tdAct.appendChild(actWrap);
         tr.appendChild(tdAct);
         body.appendChild(tr);
       }
@@ -736,6 +821,8 @@
           requireForUac: document.getElementById('polUac').checked,
           allowUnenrolledGrace: document.getElementById('polGrace').checked,
           allowLoginScreenEnrollment: document.getElementById('polLoginEnroll')?.checked || false,
+          trustedMachineWindowMinutes: Number(document.getElementById('polTrustedWindow')?.value || 0),
+          trustedWindowIncludeLogon: document.getElementById('polTrustedLogon')?.checked || false,
           bypassBreakGlass: true,
           failBehavior: 'FailClosed',
           isEnabled: true

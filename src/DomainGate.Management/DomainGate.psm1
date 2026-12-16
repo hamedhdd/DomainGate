@@ -59,6 +59,7 @@ function Register-DomainGateMachine {
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)][string]$ServerUrl,
+        [string]$SecondaryServerUrls = '',
         [Parameter(Mandatory)][string]$MachineApiKey,
         [Parameter(Mandatory)][string]$MachineHmacKey,
         [string]$DefaultDomain = $env:USERDOMAIN,
@@ -92,6 +93,7 @@ function Register-DomainGateMachine {
         }
 
         Set-ItemProperty -Path $script:LocalRegPath -Name 'ServerUrl' -Value $ServerUrl -Type String
+        Set-ItemProperty -Path $script:LocalRegPath -Name 'SecondaryServerUrls' -Value $SecondaryServerUrls -Type String
         Set-ItemProperty -Path $script:LocalRegPath -Name 'DefaultDomain' -Value $DefaultDomain -Type String
         Set-ItemProperty -Path $script:LocalRegPath -Name 'ClientCertThumbprint' -Value $ClientCertThumbprint -Type String
 

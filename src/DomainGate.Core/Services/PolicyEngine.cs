@@ -20,19 +20,40 @@ public sealed class PolicyEngine : IPolicyEngine
     private readonly IActiveDirectoryService _adService;
     private readonly IAuditLogger _audit;
     private readonly IDomainCanonicalizer _domainCanonicalizer;
+    private readonly ITrustedMachineSessionRepository? _trustedSessions;
 
     public PolicyEngine(
         IUserRepository users,
         IPolicyRepository policies,
         IActiveDirectoryService adService,
         IAuditLogger audit,
-        IDomainCanonicalizer? domainCanonicalizer = null)
+        IDomainCanonicalizer? domainCanonicalizer = null,
+        ITrustedMachineSessionRepository? trustedSessions = null)
     {
         _users = users;
         _policies = policies;
         _adService = adService;
         _audit = audit;
         _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
+        _trustedSessions = trustedSessions;
+    }
+
+    public async Task<int> GetTrustedMachineWindowMinutesAsync(string domain, string username, CancellationToken ct = default)
+    {
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normUser = LogSanitizer.NormalizeUsername(username);
+        if (string.IsNullOrWhiteSpace(normDomain) || string.IsNullOrWhiteSpace(normUser))
+            return 0;
+
+        var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
+        if (adUser is null || !adUser.IsEnabled)
+            return 0;
+
+        var rules = await _policies.ListEnabledOrderedAsync(ct);
+        var matched = FindMatchingRule(rules, adUser);
+        return matched is not null && matched.TrustedMachineWindowMinutes > 0
+            ? matched.TrustedMachineWindowMinutes
+            : 0;
     }
 
     public async Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default)
@@ -54,6 +75,15 @@ public sealed class PolicyEngine : IPolicyEngine
         {
             await WriteAuditAsync(request, "PolicyEvaluated", "Denied", "Account disabled in DomainGate.", ct);
             return new PolicyEvaluationResult(PolicyDecision.Deny, AuthCompletionMode.PasswordValidated, [], null, "Authentication denied by policy.");
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (localUser is not null && localUser.LockoutUntilUtc is not null && localUser.LockoutUntilUtc > now)
+        {
+            int secsLeft = Math.Max(1, (int)Math.Ceiling((localUser.LockoutUntilUtc.Value - now).TotalSeconds));
+            string waitStr = secsLeft >= 60 ? $"{secsLeft / 60}m {secsLeft % 60}s" : $"{secsLeft}s";
+            await WriteAuditAsync(request, "PolicyEvaluated", "LockedOut", $"Account locked for another {secsLeft}s.", ct);
+            return new PolicyEvaluationResult(PolicyDecision.Deny, localUser.PreferredCompletionMode, [], null, $"Account locked due to too many failed attempts. Try again in {waitStr}.", false, secsLeft);
         }
 
         if (adUser is not null && !adUser.IsEnabled)
@@ -135,6 +165,44 @@ public sealed class PolicyEngine : IPolicyEngine
         var availableFactors = GetAvailableFactors(localUser);
         var completionMode = localUser?.PreferredCompletionMode ?? AuthCompletionMode.PasswordValidated;
 
+        // Helpdesk temporary MFA bypass (one-time or time-limited, strictly audited with granting admin & reason)
+        if (localUser is not null && localUser.HasActiveTemporaryBypass(now))
+        {
+            string grantedBy = localUser.TemporaryBypassGrantedBy ?? "admin";
+            string reason = localUser.TemporaryBypassReason ?? "Helpdesk temporary bypass";
+            if (localUser.TemporaryBypassRemainingUses is not null)
+            {
+                localUser.TemporaryBypassRemainingUses = Math.Max(0, localUser.TemporaryBypassRemainingUses.Value - 1);
+                if (localUser.TemporaryBypassRemainingUses == 0)
+                {
+                    localUser.TemporaryBypassUntilUtc = null;
+                    localUser.TemporaryBypassRemainingUses = null;
+                }
+                await _users.SaveChangesAsync(ct);
+            }
+            await WriteAuditAsync(request, "SecurityAlert_TemporaryBypassUsed", "BypassTemporary",
+                $"Temporary bypass granted by '{grantedBy}' used on {request.MachineName} ({request.Scenario}). Reason: {reason}", ct);
+            return new PolicyEvaluationResult(PolicyDecision.Bypass, completionMode, availableFactors, matchedRule.Name, "Temporary helpdesk MFA bypass active.");
+        }
+
+        // Trusted-machine window: per-user + per-authenticated-machine grace after a verified MFA
+        // (covers Unlock and RemoteDesktop reconnects by default, optionally Logon, never UAC).
+        if (localUser is not null
+            && availableFactors.Count > 0
+            && matchedRule.TrustedMachineWindowMinutes > 0
+            && IsTrustedWindowEligibleScenario(matchedRule, request.Scenario)
+            && _trustedSessions is not null)
+        {
+            var trusted = await _trustedSessions.FindActiveAsync(localUser.Id, request.MachineName, now, ct);
+            if (trusted is not null)
+            {
+                int minsLeft = Math.Max(1, (int)Math.Ceiling((trusted.TrustedUntilUtc - now).TotalMinutes));
+                await WriteAuditAsync(request, "TrustedMachineBypass", "BypassTrustedMachine",
+                    $"Trusted-machine window active on {request.MachineName} ({request.Scenario}); {minsLeft}m remaining under rule '{matchedRule.Name}'.", ct);
+                return new PolicyEvaluationResult(PolicyDecision.Bypass, completionMode, availableFactors, matchedRule.Name, $"Trusted machine window active ({minsLeft}m remaining).", false, null, matchedRule.TrustedMachineWindowMinutes);
+            }
+        }
+
         if (availableFactors.Count == 0)
         {
             if (matchedRule.AllowUnenrolledGrace)
@@ -165,8 +233,17 @@ public sealed class PolicyEngine : IPolicyEngine
         }
 
         await WriteAuditAsync(request, "PolicyEvaluated", "RequireMfa", $"Matched rule '{matchedRule.Name}'; {availableFactors.Count} factor(s) ready.", ct);
-        return new PolicyEvaluationResult(PolicyDecision.RequireMfa, completionMode, availableFactors, matchedRule.Name, "Multi-factor authentication required.");
+        return new PolicyEvaluationResult(PolicyDecision.RequireMfa, completionMode, availableFactors, matchedRule.Name, "Multi-factor authentication required.", false, null, matchedRule.TrustedMachineWindowMinutes);
     }
+
+    private static bool IsTrustedWindowEligibleScenario(DomainPolicyRule rule, LogonScenario scenario) => scenario switch
+    {
+        LogonScenario.WorkstationUnlock => true,
+        LogonScenario.RemoteDesktop => true,
+        LogonScenario.InteractiveLogon => rule.TrustedWindowIncludeLogon,
+        LogonScenario.UacElevation => false, // UAC elevation is never bypassed by a trusted-machine window
+        _ => false
+    };
 
     public static bool IsSidGroupTarget(string? targetAdGroup) =>
         !string.IsNullOrWhiteSpace(targetAdGroup) && SidRegex.IsMatch(targetAdGroup.Trim());

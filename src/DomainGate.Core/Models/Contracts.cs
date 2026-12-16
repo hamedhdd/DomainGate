@@ -38,7 +38,9 @@ public sealed record PolicyEvaluationResult(
     IReadOnlyList<MfaFactorType> AvailableFactors,
     string? MatchedRuleName,
     string Message,
-    bool LoginEnrollmentEligible = false);
+    bool LoginEnrollmentEligible = false,
+    int? LockoutRemainingSeconds = null,
+    int TrustedMachineWindowMinutes = 0);
 
 public sealed record MfaVerificationRequest(
     string Domain,
@@ -56,7 +58,9 @@ public sealed record MfaVerificationResult(
     AuthCompletionMode CompletionMode,
     string Message,
     string? DecisionToken = null,
-    DateTimeOffset? DecisionExpiresUtc = null);
+    DateTimeOffset? DecisionExpiresUtc = null,
+    int? RemainingAttempts = null,
+    int? LockoutRemainingSeconds = null);
 
 public sealed record PushInitiationRequest(
     string Domain,

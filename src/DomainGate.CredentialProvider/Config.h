@@ -9,6 +9,7 @@ namespace DomainGate {
 
 struct ProviderConfig {
     std::wstring serverUrl = L"https://127.0.0.1:8443";
+    std::vector<std::wstring> secondaryServerUrls;
     SecureWString machineApiKey;
     SecureWString machineHmacKeyB64;
     std::wstring clientCertThumbprint;
@@ -32,6 +33,7 @@ struct ProviderConfig {
     ProviderConfig Clone() const {
         ProviderConfig out;
         out.serverUrl = serverUrl;
+        out.secondaryServerUrls = secondaryServerUrls;
         out.machineApiKey.assign(machineApiKey.str());
         out.machineHmacKeyB64.assign(machineHmacKeyB64.str());
         out.clientCertThumbprint = clientCertThumbprint;

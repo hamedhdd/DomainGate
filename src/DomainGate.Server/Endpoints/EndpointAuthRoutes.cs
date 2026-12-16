@@ -24,7 +24,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "1.6.0",
+            version = "1.7.0",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -60,6 +60,8 @@ public static class EndpointAuthRoutes
                 availableFactors = result.AvailableFactors.Select(f => f.ToString()).ToArray(),
                 matchedRule = result.MatchedRuleName,
                 loginEnrollmentEligible = result.LoginEnrollmentEligible,
+                lockoutRemainingSeconds = result.LockoutRemainingSeconds,
+                trustedMachineWindowMinutes = result.TrustedMachineWindowMinutes,
                 message = result.Message,
                 correlationId
             });
@@ -94,6 +96,8 @@ public static class EndpointAuthRoutes
                 {
                     succeeded = false,
                     message = result.Message,
+                    remainingAttempts = result.RemainingAttempts,
+                    lockoutRemainingSeconds = result.LockoutRemainingSeconds,
                     correlationId
                 }, statusCode: StatusCodes.Status401Unauthorized);
             }

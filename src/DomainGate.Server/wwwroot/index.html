@@ -320,6 +320,13 @@
                 <label class="checkbox-row"><input id="polGrace" type="checkbox"><span>Allow unenrolled grace</span></label>
               </div>
               <div class="field">
+                <label for="polTrustedWindow">Trusted machine window (minutes; 0 = off, e.g. 15)</label>
+                <input id="polTrustedWindow" class="input tabular" type="number" value="0" min="0" max="1440">
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polTrustedLogon" type="checkbox"><span>Apply trusted window to fresh interactive logon (default: RDP/Unlock only)</span></label>
+              </div>
+              <div class="field">
                 <label class="checkbox-row"><input id="polLoginEnroll" type="checkbox"><span>Allow login-screen QR enrollment (requires admin invite)</span></label>
               </div>
               <div>
@@ -342,6 +349,7 @@
                   <th>AD group / OU</th>
                   <th>Scenarios</th>
                   <th>Login QR</th>
+                  <th>Trusted window</th>
                   <th>Fail mode</th>
                   <th>State</th>
                   <th>Actions</th>

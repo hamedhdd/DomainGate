@@ -437,7 +437,10 @@
       box.classList.remove('hidden');
       box.appendChild(el('div', 'panel-title', `One-time login-screen QR invite for ${user.domain}\\${user.samAccountName}`));
       box.appendChild(el('div', 'mono', `Invite code (shown once): ${res.inviteCode}`));
-      box.appendChild(el('div', 'stat-meta', `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Give this code to the user out-of-band; they enter it on the Windows/RDP sign-in screen to reveal their first-time QR code (policy must opt in to login-screen enrollment).`));
+      box.appendChild(el('div', 'stat-meta', `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Give this code to the user out-of-band; they enter it on the Windows/RDP sign-in screen to reveal their first-time QR code.`));
+      if (res.anyPolicyAllowsLoginEnrollment === false) {
+        box.appendChild(el('div', 'tag tag-warn', 'Action required: No enabled policy rule currently allows login-screen QR enrollment. Open Domain policies and click "Enable login QR" on the matching rule.'));
+      }
       loadUsers();
     } catch (err) {
       showBanner(err.message, true);
@@ -482,10 +485,46 @@
         if (p.requireForUac) sc.push('UAC');
         tr.appendChild(el('td', '', sc.join(', ') || 'None'));
 
+        const tdQr = el('td');
+        tdQr.appendChild(el('span', p.allowLoginScreenEnrollment ? 'tag tag-accent' : 'tag', p.allowLoginScreenEnrollment ? 'Allowed' : 'Off'));
+        tr.appendChild(tdQr);
+
         tr.appendChild(el('td', '', p.failBehavior));
         const tdState = el('td');
         tdState.appendChild(el('span', p.isEnabled ? 'tag tag-ok' : 'tag', p.isEnabled ? 'Enabled' : 'Disabled'));
         tr.appendChild(tdState);
+
+        const tdAct = el('td');
+        const btnQr = el('button', 'btn btn-sm', p.allowLoginScreenEnrollment ? 'Disable login QR' : 'Enable login QR');
+        btnQr.type = 'button';
+        btnQr.addEventListener('click', async () => {
+          try {
+            await apiFetch(`/api/v1/admin/policies/${p.id}`, {
+              method: 'PUT',
+              body: JSON.stringify({
+                name: p.name,
+                priority: p.priority,
+                targetAdGroup: p.targetAdGroup,
+                targetOuDn: p.targetOuDn || null,
+                requireForLogon: p.requireForLogon,
+                requireForUnlock: p.requireForUnlock,
+                requireForRdp: p.requireForRdp,
+                requireForUac: p.requireForUac,
+                allowUnenrolledGrace: p.allowUnenrolledGrace,
+                allowLoginScreenEnrollment: !p.allowLoginScreenEnrollment,
+                bypassBreakGlass: p.bypassBreakGlass,
+                failBehavior: p.failBehavior,
+                isEnabled: p.isEnabled
+              })
+            });
+            showBanner(`${!p.allowLoginScreenEnrollment ? 'Enabled' : 'Disabled'} login-screen QR enrollment on "${p.name}"`, false);
+            loadPolicies();
+          } catch (err) {
+            showBanner(err.message, true);
+          }
+        });
+        tdAct.appendChild(btnQr);
+        tr.appendChild(tdAct);
         body.appendChild(tr);
       }
     } catch (err) {

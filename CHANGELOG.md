@@ -2,6 +2,14 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.5.4] - 2026-12-16
+
+### Fixed
+- **Admin Console Policy `Login QR` Toggle & Invite Warning (`index.html`, `admin.js`, `AdminRoutes.cs`, `PolicyEngine.cs`):**
+  - Added a **Login QR** status column (`Allowed` / `Off`) and one-click **Enable login QR / Disable login QR** toggle button to every existing rule in the **Domain policies** table so SuperAdmins can opt existing rules (such as `Default Domain MFA`) into invite-gated login-screen QR enrollment without recreating rules.
+  - Added `anyPolicyAllowsLoginEnrollment` to `POST /api/v1/admin/users/{id}/login-enrollment-invite` so the Admin Console immediately alerts the admin if an invite is issued while no enabled policy rule allows login-screen QR enrollment.
+  - Logged explicit audit detail when an invited user hits `EnrollRequired` under a policy rule that still has `AllowLoginScreenEnrollment = false`.
+
 ## [1.5.3] - 2026-12-16
 
 ### Security

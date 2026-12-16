@@ -143,14 +143,16 @@ public sealed class PolicyEngine : IPolicyEngine
                 return new PolicyEvaluationResult(PolicyDecision.Bypass, completionMode, [], matchedRule.Name, "Grace period active; enroll in self-service portal.");
             }
 
-            bool loginEnrollEligible = matchedRule.AllowLoginScreenEnrollment
-                && localUser is not null
-                && localUser.HasActiveLoginEnrollmentInvite(DateTimeOffset.UtcNow);
+            bool hasInvite = localUser is not null && localUser.HasActiveLoginEnrollmentInvite(DateTimeOffset.UtcNow);
+            bool loginEnrollEligible = matchedRule.AllowLoginScreenEnrollment && hasInvite;
 
-            await WriteAuditAsync(request, "PolicyEvaluated", "EnrollRequired",
-                loginEnrollEligible
-                    ? $"No MFA factors enrolled under '{matchedRule.Name}'; admin login-screen enrollment invite active."
-                    : $"No MFA factors enrolled under '{matchedRule.Name}'.", ct);
+            string detail = loginEnrollEligible
+                ? $"No MFA factors enrolled under '{matchedRule.Name}'; admin login-screen enrollment invite active."
+                : hasInvite
+                    ? $"No MFA factors enrolled under '{matchedRule.Name}'; user has an active invite, but policy '{matchedRule.Name}' has AllowLoginScreenEnrollment=false."
+                    : $"No MFA factors enrolled under '{matchedRule.Name}'.";
+
+            await WriteAuditAsync(request, "PolicyEvaluated", "EnrollRequired", detail, ct);
             return new PolicyEvaluationResult(
                 PolicyDecision.EnrollRequired,
                 completionMode,

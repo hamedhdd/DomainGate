@@ -528,6 +528,7 @@ public static class AdminRoutes
             IssueLoginInviteRequest? body,
             HttpContext http,
             IUserRepository users,
+            IPolicyRepository policies,
             IActiveDirectoryService adService,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             EnrollmentService enrollment,
@@ -543,7 +544,14 @@ public static class AdminRoutes
             try
             {
                 var invite = await enrollment.IssueLoginEnrollmentInviteAsync(id, body?.TtlHours ?? 24, session.Username, ct);
-                return Results.Ok(new { inviteCode = invite.InviteCode, expiresAtUtc = invite.ExpiresAtUtc });
+                var enabledRules = await policies.ListEnabledOrderedAsync(ct);
+                bool anyPolicyAllowsLoginEnrollment = enabledRules.Any(r => r.AllowLoginScreenEnrollment);
+                return Results.Ok(new
+                {
+                    inviteCode = invite.InviteCode,
+                    expiresAtUtc = invite.ExpiresAtUtc,
+                    anyPolicyAllowsLoginEnrollment
+                });
             }
             catch (KeyNotFoundException) { return Results.NotFound(); }
             catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }

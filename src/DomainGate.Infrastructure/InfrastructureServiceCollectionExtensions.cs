@@ -89,15 +89,28 @@ public static class InfrastructureServiceCollectionExtensions
                 .Select(v => v!.Trim())
                 .ToArray()
         };
-        services.AddSingleton(adOptions);
         var adAdminSec = configuration.GetSection("DomainGate:AdAdminAuth");
-        services.AddSingleton(new AdAdminAuthOptions
+        var adAdminOpts = new AdAdminAuthOptions
         {
             Enabled = bool.TryParse(adAdminSec["Enabled"], out bool adAdminEnabled) && adAdminEnabled,
             SuperAdminGroup = adAdminSec["SuperAdminGroup"],
             OperatorGroup = adAdminSec["OperatorGroup"],
             AuditorGroup = adAdminSec["AuditorGroup"]
-        });
+        };
+
+        // SECURITY: Automatically include any mapped AD Admin Console groups in ExtraPrivilegedGroups
+        // so Operators can never issue login invites or modify factors for console-privileged AD accounts.
+        if (adAdminOpts.Enabled)
+        {
+            var merged = new HashSet<string>(adOptions.ExtraPrivilegedGroups, StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(adAdminOpts.SuperAdminGroup)) merged.Add(adAdminOpts.SuperAdminGroup.Trim());
+            if (!string.IsNullOrWhiteSpace(adAdminOpts.OperatorGroup)) merged.Add(adAdminOpts.OperatorGroup.Trim());
+            if (!string.IsNullOrWhiteSpace(adAdminOpts.AuditorGroup)) merged.Add(adAdminOpts.AuditorGroup.Trim());
+            adOptions.ExtraPrivilegedGroups = merged.ToArray();
+        }
+
+        services.AddSingleton(adOptions);
+        services.AddSingleton(adAdminOpts);
         services.AddSingleton<IDomainCanonicalizer, ActiveDirectoryDomainCanonicalizer>();
 
         if (adOptions.Mode.Equals("Ldaps", StringComparison.OrdinalIgnoreCase)

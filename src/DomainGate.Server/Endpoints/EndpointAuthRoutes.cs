@@ -29,7 +29,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "2.0.1",
+            version = "2.0.2",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -437,9 +437,17 @@ public static class EndpointAuthRoutes
             string? verifiedMachine = null;
             string? verifiedCertThumbprint = null;
 
-            // Proof 1: Real TLS Client Certificate (mTLS) with valid chain + Client Auth EKU & DNS SAN/CN matching <host>.<dnsDomain>
+            // Proof 1: Real TLS Client Certificate (mTLS) — ONLY accepted when DomainGate:AutoEnrollAllowedIssuerThumbprints
+            // explicitly pins your Enterprise CA / Issuing CA thumbprint(s) (never trusts arbitrary public CAs).
+            var cfg = http.RequestServices.GetRequiredService<IConfiguration>();
+            var allowedIssuers = cfg.GetSection("DomainGate:AutoEnrollAllowedIssuerThumbprints").GetChildren()
+                .Select(c => c.Value?.Trim().Replace(" ", "").Replace(":", "").ToUpperInvariant())
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .ToArray();
+
             var clientCert = http.Connection.ClientCertificate;
-            if (clientCert is not null && TryExtractVerifiedMachineFromClientCert(clientCert, adOptions, out var certMachine))
+            if (clientCert is not null && allowedIssuers.Length > 0 &&
+                TryExtractVerifiedMachineFromClientCert(clientCert, adOptions, allowedIssuers!, out var certMachine))
             {
                 verifiedDomain = adOptions.DefaultDomain;
                 verifiedMachine = certMachine;
@@ -578,12 +586,16 @@ public static class EndpointAuthRoutes
         return !string.IsNullOrWhiteSpace(machineName);
     }
 
-    private static bool TryExtractVerifiedMachineFromClientCert(
+    public static bool TryExtractVerifiedMachineFromClientCert(
         X509Certificate2 cert,
         DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+        IReadOnlyCollection<string> allowedIssuerThumbprints,
         out string machineName)
     {
         machineName = string.Empty;
+        if (allowedIssuerThumbprints is null || allowedIssuerThumbprints.Count == 0)
+            return false;
+
         var now = DateTime.UtcNow;
         if (now < cert.NotBefore.ToUniversalTime() || now > cert.NotAfter.ToUniversalTime())
             return false;
@@ -597,7 +609,21 @@ public static class EndpointAuthRoutes
 
         using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-        if (!chain.Build(cert))
+        if (!chain.Build(cert) || chain.ChainElements.Count < 2)
+            return false;
+
+        // Pin chain strictly to a configured Enterprise Issuing/Root CA thumbprint (rejects public CAs)
+        bool issuerPinned = false;
+        for (int i = 1; i < chain.ChainElements.Count; i++)
+        {
+            string caThumb = chain.ChainElements[i].Certificate.Thumbprint.ToUpperInvariant();
+            if (allowedIssuerThumbprints.Any(t => t.Equals(caThumb, StringComparison.OrdinalIgnoreCase)))
+            {
+                issuerPinned = true;
+                break;
+            }
+        }
+        if (!issuerPinned)
             return false;
 
         string dnsSuffix = "." + adOptions.DnsDomainName.Trim().ToLowerInvariant();

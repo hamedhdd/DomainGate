@@ -1169,22 +1169,39 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         Assert.Equal(2001, DomainGate.Infrastructure.Logging.WindowsEventLogAuditSink.MapEventId("SecurityAlert_TemporaryBypassUsed", "BypassTemporary"));
 
         // 5. AD-backed Admin Console login anti-TOFU: blocked (403) until user already has a confirmed DomainGate user TOTP;
-        //    once enrolled, reuses existing user TOTP (mfaRequired=true, mfaEnrollmentRequired=false)
+        //    mapped AD admin groups are auto-added to ExtraPrivilegedGroups; and TOTP anti-replay step is synced across console & Windows logon
+        const string mappedOpGroup = "CN=DomainGate-Console-Operators,OU=Security,DC=corp,DC=local";
         await using var adFactory = _factory.WithWebHostBuilder(b =>
         {
             b.UseSetting("DomainGate:AdAdminAuth:Enabled", "true");
             b.UseSetting("DomainGate:AdAdminAuth:SuperAdminGroup", "CN=Domain Admins,CN=Users,DC=corp,DC=local");
+            b.UseSetting("DomainGate:AdAdminAuth:OperatorGroup", mappedOpGroup);
             b.UseSetting("DomainGate:EnableSelfServicePortal", "true");
         });
         using var adClient = adFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        // Verify mapped AD admin group is automatically protected in ExtraPrivilegedGroups
+        var adFactoryOpts = adFactory.Services.GetRequiredService<DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions>();
+        Assert.Contains(mappedOpGroup, adFactoryOpts.ExtraPrivilegedGroups);
+
+        // Verify mTLS auto-enroll rejects certificates when no Enterprise CA issuer thumbprint is pinned
+        using (var ecdsaKey = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+        {
+            var req = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=ws01.corp.local", ecdsaKey, HashAlgorithmName.SHA256);
+            using var selfCert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+            Assert.False(DomainGate.Server.Endpoints.EndpointAuthRoutes.TryExtractVerifiedMachineFromClientCert(selfCert, adFactoryOpts, Array.Empty<string>(), out _));
+        }
+
         var blockedFirstLogin = await adClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "administrator", password = "AdAdminPass!2026" });
         Assert.Equal(HttpStatusCode.Forbidden, blockedFirstLogin.StatusCode);
 
+        string admSecret;
         using (var scope = adFactory.Services.CreateScope())
         {
             var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
             var admUser = await enroll.EnsureUserAsync("CORP", "administrator", "Administrator");
-            await enroll.BeginTotpEnrollmentAsync(admUser.Id, "Admin Phone", "DomainGate", autoConfirm: true);
+            var prov = await enroll.BeginTotpEnrollmentAsync(admUser.Id, "Admin Phone", "DomainGate", autoConfirm: true);
+            admSecret = prov.Base32Secret;
         }
         var okAdLogin = await adClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "administrator", password = "AdAdminPass!2026" });
         Assert.Equal(HttpStatusCode.OK, okAdLogin.StatusCode);
@@ -1192,5 +1209,23 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         Assert.Equal("SuperAdmin", adLoginDoc.RootElement.GetProperty("role").GetString());
         Assert.True(adLoginDoc.RootElement.GetProperty("mfaRequired").GetBoolean());
         Assert.False(adLoginDoc.RootElement.GetProperty("mfaEnrollmentRequired").GetBoolean());
+
+        // Complete AD admin console TOTP step-up -> verify UserAccount.TotpEnrollments.LastUsedTimeStep is synchronized
+        var totpAlgo2 = new TotpAlgorithm();
+        long currentStep = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30;
+        string liveCode = totpAlgo2.ComputeCode(totpAlgo2.DecodeBase32(admSecret), currentStep);
+        using (var mfaReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/login/mfa") { Content = JsonContent.Create(new { code = liveCode }) })
+        {
+            mfaReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await adClient.SendAsync(mfaReq)).StatusCode);
+        }
+        using (var scope = adFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGate.Infrastructure.Persistence.DomainGateDbContext>();
+            var admUser = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(
+                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.Include(db.Users, u => u.TotpEnrollments),
+                u => u.SamAccountName == "administrator");
+            Assert.Equal(currentStep, admUser.TotpEnrollments.First().LastUsedTimeStep);
+        }
     }
 }

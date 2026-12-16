@@ -1407,6 +1407,23 @@ public static class AdminRoutes
             return Results.BadRequest(new { error = "No pending admin TOTP secret found. Call /mfa/enroll first." });
         }
 
+        // For AD-backed admins sharing their DomainGate user TOTP seed, synchronize anti-replay
+        // LastUsedTimeStep across both AdminAccount and UserAccount.TotpEnrollments so the same
+        // 6-digit code cannot be used at both RDP/Windows logon and the Admin Console in the same 30s step.
+        TotpEnrollment? linkedUserTotp = null;
+        long effectiveLastUsedStep = admin.TotpLastUsedTimeStep;
+        if (admin.AuthSource == "ActiveDirectory")
+        {
+            string adSam = admin.Username.Contains('\\') ? admin.Username[(admin.Username.IndexOf('\\') + 1)..] : admin.Username;
+            var linkedUser = await db.Users
+                .Include(u => u.TotpEnrollments)
+                .FirstOrDefaultAsync(u => u.SamAccountName == adSam, ct);
+            linkedUserTotp = linkedUser?.TotpEnrollments.FirstOrDefault(t =>
+                t.IsActive && t.IsConfirmed && t.EncryptedSecretBase64 == admin.EncryptedTotpSecretBase64);
+            if (linkedUserTotp is not null)
+                effectiveLastUsedStep = Math.Max(effectiveLastUsedStep, linkedUserTotp.LastUsedTimeStep);
+        }
+
         byte[] secret = protector.Decrypt(new EncryptedPayload(
             admin.EncryptedTotpSecretBase64, admin.TotpNonceBase64, admin.TotpTagBase64));
 
@@ -1414,7 +1431,7 @@ public static class AdminRoutes
         long matchedStep;
         try
         {
-            verified = totp.TryVerify(secret, code ?? string.Empty, now, admin.TotpLastUsedTimeStep, out matchedStep);
+            verified = totp.TryVerify(secret, code ?? string.Empty, now, effectiveLastUsedStep, out matchedStep);
         }
         finally
         {
@@ -1439,6 +1456,10 @@ public static class AdminRoutes
 
         admin.IsMfaEnrolled = true;
         admin.TotpLastUsedTimeStep = matchedStep;
+        if (linkedUserTotp is not null && matchedStep > linkedUserTotp.LastUsedTimeStep)
+        {
+            linkedUserTotp.LastUsedTimeStep = matchedStep;
+        }
         admin.FailedAttempts = 0;
         admin.LockoutUntilUtc = null;
         admin.LastLoginAtUtc = now;

@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.0.2] - 2026-12-16
+
+### Security
+- **Enterprise CA Issuer Pinning for mTLS Auto-Enrollment (`EndpointAuthRoutes.cs`, `README.md`):**
+  - mTLS machine auto-enrollment now requires explicit Enterprise CA / Issuing CA SHA-1 thumbprint pinning via `DomainGate:AutoEnrollAllowedIssuerThumbprints` (empty by default, keeping Kerberos/Negotiate as the default machine identity proof). Certificates issued by public CAs or unpinned CAs are rejected even if trusted by the Windows root store.
+- **Auto-Protect Mapped AD Admin Groups & Sync TOTP Anti-Replay (`InfrastructureServiceCollectionExtensions.cs`, `AdminRoutes.cs`):**
+  - Automatically merges configured `DomainGate:AdAdminAuth` groups (`SuperAdminGroup`, `OperatorGroup`, `AuditorGroup`) into `ActiveDirectory:ExtraPrivilegedGroups` at startup so `Operator` accounts can never issue login invites or modify factors for console-mapped AD admins.
+  - Synchronizes `TotpLastUsedTimeStep` between `AdminAccount` and `UserAccount.TotpEnrollments` for AD-backed admins so the same 6-digit TOTP code cannot be used at both Windows/RDP logon and the Admin Console within the same 30-second step.
+- Documented gMSA HTTP SPN registration (`setspn -S HTTP/<server-fqdn> <domain>\<gmsa>$`) for Kerberos workstation auto-enrollment in `README.md`.
+
 ## [2.0.1] - 2026-12-16
 
 ### Security

@@ -169,6 +169,9 @@ public static class DatabaseInitializer
             await EnsureColumnAsync("Users", "LoginEnrollmentCodeHash", "TEXT NULL");
             await EnsureColumnAsync("Users", "LoginEnrollmentCodeExpiresAtUtc", "INTEGER NULL");
             await EnsureColumnAsync("Users", "LoginEnrollmentFailedAttempts", "INTEGER NOT NULL DEFAULT 0");
+            await EnsureColumnAsync("Users", "PushPairingCodeHash", "TEXT NULL");
+            await EnsureColumnAsync("Users", "PushPairingCodeExpiresAtUtc", "INTEGER NULL");
+            await EnsureColumnAsync("Users", "PushPairingCodeFailedAttempts", "INTEGER NOT NULL DEFAULT 0");
         }
         finally
         {

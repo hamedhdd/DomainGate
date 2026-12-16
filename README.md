@@ -142,7 +142,7 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
    - **Failure Mode:** Keep **Fail-Closed** (`FailOpenOnServerError = 0`) in production.
 3. **Deploy MSI Silently (wait for completion in PowerShell):**
    ```powershell
-   Start-Process msiexec.exe -Wait -ArgumentList '/i "DomainGateEndpoint-1.5.4-x64.msi" /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"'
+   Start-Process msiexec.exe -Wait -ArgumentList '/i "DomainGateEndpoint-1.6.0-x64.msi" /qn SERVERURL="https://mfa.corp.local:8443" DEFAULTDOMAIN="CORP"'
    ```
 4. **Register Machine Key & Mandatory HMAC Signing Key (if not using mTLS):**
    ```powershell
@@ -163,7 +163,8 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
 - **Phase 1 vs. Phase 2 & NLA RDP:** Phase 1 Credential Provider uses strict allowlist filtering (blocking Windows Password, Hello PIN/Biometrics, Smartcard, and unapproved tiles) for interactive Console, Unlock, UAC (`CREDUIWIN_ENUMERATE_ADMINS`), and non-NLA RDP. Because RDP with **Network Level Authentication (CredSSP)** authenticates before `LogonUI` runs on the target host and AD accounts still have passwords, enforce NLA RDP MFA via RD Gateway / NPS RADIUS or migrate to **Phase 2 PKINIT (`SMARTCARD_REQUIRED`)**, which also eliminates non-interactive SMB/WinRM/LDAP password bypasses.
 - **Admin Console Security:** Enforces mandatory Admin TOTP MFA enrollment/step-up with session token rotation, 5-attempt / 15-minute per-account lockout, CSRF headers, and `SuperAdmin` / `Operator` / `Auditor` RBAC.
 - **Native Hardening:** Production `DomainGateCP.dll` contains zero test hooks, compiles with `/W4 /WX /GS /guard:cf /sdl /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA`, signs every API-key request with Windows CNG HMAC-SHA256, verifies single-use decision tokens server-side (`/api/v1/auth/decision/consume`), keeps HTTP 4xx/5xx strictly fail-closed even in fail-open pilot mode, and scrubs secrets via `SecureZeroMemory`.
-- **Secrets at Rest:** TOTP seeds and machine HMAC secrets are AES-256-GCM encrypted using HKDF-separated keys protected via Windows DPAPI (`LocalMachine`) or cluster KEK; recovery codes, device tokens, and admin passwords use Argon2id (`m=32 MiB, t=2, p=1`).
+- **Secrets at Rest & Anti-DoS Token Hashing:** TOTP seeds and machine HMAC secrets are AES-256-GCM encrypted using HKDF-separated keys protected via Windows DPAPI (`LocalMachine`) or cluster KEK. Human-entered secrets (admin passwords, recovery codes, login invites, and mobile pairing codes) use Argon2id (`m=32 MiB, t=2, p=1`), while high-entropy random tokens (machine API keys and mobile device bearer tokens) use constant-time server-keyed HMAC-SHA256 (`hmac-sha256-v1$`) with pre-auth per-IP rate limiting so unauthenticated floods cannot trigger Argon2id CPU/memory exhaustion.
+- **Mobile Companion Pairing & Network Isolation:** Phones pair via one-time admin-issued pairing codes redeemed at `POST /api/v1/mobile/pair` (no admin cookie ever touches a user's phone, and `/api/v1/admin/*` stays locked behind `DomainGate:AdminAllowedCidrs`). In production, avoid exposing a Domain Controller directly to Wi-Fi/VPN phones: place a reverse proxy (IIS ARR, Nginx, or Caddy) in front of the auth server that forwards **only** `/api/v1/mobile/*`, `/companion.html`, `/css/app.css`, and `/js/companion.js` to the internal server while blocking `/api/v1/admin/*` and `/api/v1/auth/*` from mobile subnets.
 
 
 

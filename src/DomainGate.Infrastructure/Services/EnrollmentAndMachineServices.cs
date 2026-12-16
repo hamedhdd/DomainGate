@@ -24,6 +24,7 @@ public sealed class EnrollmentService
     private readonly ITotpAlgorithm _totp;
     private readonly ISecretProtector _protector;
     private readonly IPasswordHasher _hasher;
+    private readonly ITokenHasher _tokenHasher;
     private readonly IAuditLogger _audit;
     private readonly IDomainCanonicalizer _domainCanonicalizer;
 
@@ -33,12 +34,14 @@ public sealed class EnrollmentService
         ISecretProtector protector,
         IPasswordHasher hasher,
         IAuditLogger audit,
-        IDomainCanonicalizer? domainCanonicalizer = null)
+        IDomainCanonicalizer? domainCanonicalizer = null,
+        ITokenHasher? tokenHasher = null)
     {
         _users = users;
         _totp = totp;
         _protector = protector;
         _hasher = hasher;
+        _tokenHasher = tokenHasher ?? throw new ArgumentNullException(nameof(tokenHasher));
         _audit = audit;
         _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
     }
@@ -458,7 +461,7 @@ public sealed class EnrollmentService
             UserId = user.Id,
             DeviceName = LogSanitizer.Sanitize(string.IsNullOrWhiteSpace(deviceName) ? "Companion Device" : deviceName, 128),
             PublicKeySpkiPem = publicKeySpkiPem.Trim(),
-            DeviceTokenHash = _hasher.Hash(bearer),
+            DeviceTokenHash = _tokenHasher.Hash(bearer),
             IsActive = true
         };
 
@@ -470,6 +473,131 @@ public sealed class EnrollmentService
             Guid.NewGuid().ToString("N")[..12], "PushDeviceEnroll", "Succeeded",
             user.Domain, user.SamAccountName, string.IsNullOrWhiteSpace(performedByAdmin) ? "SERVER" : "CONSOLE", actor, LogonScenario.Unknown, "Push",
             $"Admin '{actor}' enrolled push device '{device.DeviceName}' ({device.Id:N})."), ct);
+
+        return (device, bearer);
+    }
+
+    public sealed record PushPairingCodeResult(string PairingCode, DateTimeOffset ExpiresAtUtc);
+
+    public async Task<PushPairingCodeResult> IssuePushPairingCodeAsync(
+        Guid userId,
+        int validMinutes = 15,
+        string? issuedByAdmin = null,
+        CancellationToken ct = default)
+    {
+        var user = await _users.FindByIdAsync(userId, ct)
+            ?? throw new KeyNotFoundException("User not found.");
+
+        int clampedMinutes = Math.Clamp(validMinutes, 5, 1440);
+        string raw = GenerateRandomCode(10);
+        string displayCode = $"{raw[..5]}-{raw[5..]}";
+        var expires = DateTimeOffset.UtcNow.AddMinutes(clampedMinutes);
+
+        user.PushPairingCodeHash = _hasher.Hash(raw);
+        user.PushPairingCodeExpiresAtUtc = expires;
+        user.PushPairingCodeFailedAttempts = 0;
+        await _users.SaveChangesAsync(ct);
+
+        string actor = string.IsNullOrWhiteSpace(issuedByAdmin) ? "admin" : LogSanitizer.NormalizeUsername(issuedByAdmin);
+        await _audit.WriteAsync(new AuditEventEntry(
+            Guid.NewGuid().ToString("N")[..12], "PushPairingCodeIssued", "Succeeded",
+            user.Domain, user.SamAccountName, "CONSOLE", actor, LogonScenario.Unknown, "Push",
+            $"Admin '{actor}' issued one-time mobile push pairing code (valid {clampedMinutes} min, expires {expires:O})."), ct);
+
+        return new PushPairingCodeResult(displayCode, expires);
+    }
+
+    public async Task RevokePushPairingCodeAsync(Guid userId, string? revokedByAdmin = null, CancellationToken ct = default)
+    {
+        var user = await _users.FindByIdAsync(userId, ct)
+            ?? throw new KeyNotFoundException("User not found.");
+
+        user.PushPairingCodeHash = null;
+        user.PushPairingCodeExpiresAtUtc = null;
+        user.PushPairingCodeFailedAttempts = 0;
+        await _users.SaveChangesAsync(ct);
+
+        string actor = string.IsNullOrWhiteSpace(revokedByAdmin) ? "admin" : LogSanitizer.NormalizeUsername(revokedByAdmin);
+        await _audit.WriteAsync(new AuditEventEntry(
+            Guid.NewGuid().ToString("N")[..12], "PushPairingCodeRevoked", "Succeeded",
+            user.Domain, user.SamAccountName, "CONSOLE", actor, LogonScenario.Unknown, "Push",
+            $"Admin '{actor}' revoked pending mobile push pairing code."), ct);
+    }
+
+    public async Task<(PushDevice Device, string DeviceBearerToken)> RedeemPushPairingCodeAsync(
+        string domain,
+        string username,
+        string pairingCode,
+        string deviceName,
+        string publicKeySpkiPem,
+        string clientIp,
+        string correlationId,
+        CancellationToken ct = default)
+    {
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normUser = LogSanitizer.NormalizeUsername(username);
+        var normCode = NormalizeInviteCode(pairingCode);
+        if (string.IsNullOrWhiteSpace(normCode))
+            throw new UnauthorizedAccessException("A valid one-time pairing code is required.");
+
+        var user = await _users.FindByDomainUserAsync(normDomain, normUser, ct);
+        if (user is null || user.IsDisabled || !user.HasActivePushPairingCode(DateTimeOffset.UtcNow))
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                correlationId, "MobileDevicePair", "Rejected",
+                normDomain, normUser, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
+                "Rejected mobile pairing: no active pairing code or user disabled."), ct);
+            throw new UnauthorizedAccessException("Invalid or expired pairing code.");
+        }
+
+        if (!_hasher.Verify(normCode, user.PushPairingCodeHash!))
+        {
+            user.PushPairingCodeFailedAttempts++;
+            bool burned = user.PushPairingCodeFailedAttempts >= 5;
+            if (burned)
+            {
+                user.PushPairingCodeHash = null;
+                user.PushPairingCodeExpiresAtUtc = null;
+            }
+            await _users.SaveChangesAsync(ct);
+
+            await _audit.WriteAsync(new AuditEventEntry(
+                correlationId, "MobileDevicePair", "Rejected",
+                user.Domain, user.SamAccountName, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
+                burned ? "Invalid pairing code (5th attempt) — pairing code revoked." : "Invalid pairing code."), ct);
+            throw new UnauthorizedAccessException("Invalid or expired pairing code.");
+        }
+
+        // Validate PEM key before burning the pairing code (must be ECDSA >= 256-bit)
+        using (var ecdsa = ECDsa.Create())
+        {
+            ecdsa.ImportFromPem(publicKeySpkiPem);
+            if (ecdsa.KeySize < 256)
+                throw new ArgumentException("Push device ECDSA key must be at least 256-bit (P-256 or stronger).");
+        }
+
+        // Burn pairing code immediately on valid redemption (single-use)
+        user.PushPairingCodeHash = null;
+        user.PushPairingCodeExpiresAtUtc = null;
+        user.PushPairingCodeFailedAttempts = 0;
+
+        string bearer = "dgd_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        var device = new PushDevice
+        {
+            UserId = user.Id,
+            DeviceName = LogSanitizer.Sanitize(string.IsNullOrWhiteSpace(deviceName) ? "Companion Device" : deviceName, 128),
+            PublicKeySpkiPem = publicKeySpkiPem.Trim(),
+            DeviceTokenHash = _tokenHasher.Hash(bearer),
+            IsActive = true
+        };
+
+        user.PushDevices.Add(device);
+        await _users.SaveChangesAsync(ct);
+
+        await _audit.WriteAsync(new AuditEventEntry(
+            correlationId, "SecurityAlert_MobileDevicePaired", "Succeeded",
+            user.Domain, user.SamAccountName, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
+            $"SECURITY ALERT: Mobile push device '{device.DeviceName}' ({device.Id:N}) paired via one-time pairing code from {clientIp}."), ct);
 
         return (device, bearer);
     }
@@ -489,6 +617,7 @@ public sealed class MachineRegistrationService
 {
     private readonly IMachineRepository _machines;
     private readonly IPasswordHasher _hasher;
+    private readonly ITokenHasher _tokenHasher;
     private readonly ISecretProtector _protector;
     private readonly IAuditLogger _audit;
     private readonly IDomainCanonicalizer _domainCanonicalizer;
@@ -498,10 +627,12 @@ public sealed class MachineRegistrationService
         IPasswordHasher hasher,
         ISecretProtector protector,
         IAuditLogger audit,
-        IDomainCanonicalizer? domainCanonicalizer = null)
+        IDomainCanonicalizer? domainCanonicalizer = null,
+        ITokenHasher? tokenHasher = null)
     {
         _machines = machines;
         _hasher = hasher;
+        _tokenHasher = tokenHasher ?? throw new ArgumentNullException(nameof(tokenHasher));
         _protector = protector;
         _audit = audit;
         _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
@@ -537,7 +668,7 @@ public sealed class MachineRegistrationService
                 MachineName = normMachine,
                 ClientCertThumbprint = normThumb,
                 ApiKeyPrefix = prefix,
-                ApiKeyHash = _hasher.Hash(apiKeyPlaintext),
+                ApiKeyHash = _tokenHasher.Hash(apiKeyPlaintext),
                 EncryptedHmacKeyBase64 = encHmac.CiphertextBase64,
                 HmacNonceBase64 = encHmac.NonceBase64,
                 HmacTagBase64 = encHmac.TagBase64,
@@ -549,7 +680,7 @@ public sealed class MachineRegistrationService
         {
             existing.ClientCertThumbprint = normThumb ?? existing.ClientCertThumbprint;
             existing.ApiKeyPrefix = prefix;
-            existing.ApiKeyHash = _hasher.Hash(apiKeyPlaintext);
+            existing.ApiKeyHash = _tokenHasher.Hash(apiKeyPlaintext);
             existing.EncryptedHmacKeyBase64 = encHmac.CiphertextBase64;
             existing.HmacNonceBase64 = encHmac.NonceBase64;
             existing.HmacTagBase64 = encHmac.TagBase64;
@@ -613,9 +744,8 @@ public sealed class MachineRegistrationService
         if (machine is null)
             return null;
 
-        if (!_hasher.Verify(apiKeyHeader, machine.ApiKeyHash))
-            return null;
-
+        // SECURITY (Anti-DoS): Verify the fast HMAC-SHA256 request signature FIRST before verifying ApiKeyHash.
+        // An unauthenticated caller holding only a leaked ApiKeyPrefix can never trigger legacy Argon2id hashing.
         byte[] hmacKey = _protector.Decrypt(new EncryptedPayload(
             machine.EncryptedHmacKeyBase64, machine.HmacNonceBase64, machine.HmacTagBase64));
         try
@@ -638,6 +768,19 @@ public sealed class MachineRegistrationService
         finally
         {
             CryptographicOperations.ZeroMemory(hmacKey);
+        }
+
+        // Verify machine API key using fast server-keyed HMAC-SHA256 (with transparent auto-upgrade for legacy Argon2id rows).
+        if (_tokenHasher.IsSupportedFormat(machine.ApiKeyHash))
+        {
+            if (!_tokenHasher.Verify(apiKeyHeader, machine.ApiKeyHash))
+                return null;
+        }
+        else
+        {
+            if (!_hasher.Verify(apiKeyHeader, machine.ApiKeyHash))
+                return null;
+            machine.ApiKeyHash = _tokenHasher.Hash(apiKeyHeader);
         }
 
         machine.LastSeenAtUtc = DateTimeOffset.UtcNow;

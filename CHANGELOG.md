@@ -2,6 +2,25 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.6.0] - 2026-12-16
+
+### Security
+- **Fixed `ActiveDirectory:ExtraPrivilegedGroups` DI Binding (`InfrastructureServiceCollectionExtensions.cs`):** Bound `ActiveDirectory:ExtraPrivilegedGroups` from `IConfiguration` into `ActiveDirectoryOptions` so custom Tier-0 groups are actually enforced by `EnforceFactorModificationRbacAsync` instead of being silently ignored.
+- **Eliminated Unauthenticated 32 MiB Argon2id DoS on Machine & Mobile Auth (`HmacTokenHasher.cs`, `AesGcmSecretProtector.cs`, `EnrollmentAndMachineServices.cs`, `MachineAuthEndpointFilter.cs`, `MobilePushRoutes.cs`):**
+  - Derived a purpose-separated HKDF `TokenHashKey` (`DomainGate:TokenHash:v1`) and switched high-entropy random tokens (`MachineApiKey`, `DeviceBearerToken`) from 32 MiB Argon2id to constant-time server-keyed HMAC-SHA256 (`hmac-sha256-v1$`), with transparent auto-upgrade for legacy Argon2id rows.
+  - Reordered `AuthenticateMachineAsync` to verify the fast HMAC-SHA256 request signature **before** checking `ApiKeyHash` so an unauthenticated caller holding only a leaked `ApiKeyPrefix` can never trigger Argon2id.
+  - Added pre-authentication per-IP rate limiting (`300/min` on `/api/v1/auth/*`, `120/min` on `/api/v1/mobile/*`) and replaced unbounded `CopyToAsync` buffering in `MachineAuthMiddleware` with a strict `64 KB` bounded read loop (matching Kestrel's `MaxRequestBodySize`).
+- **One-Time Admin-Issued Mobile Push Pairing Codes (`Entities.cs`, `DatabaseInitializer.cs`, `EnrollmentAndMachineServices.cs`, `AdminRoutes.cs`, `MobilePushRoutes.cs`, `companion.html`, `companion.js`, `admin.js`):**
+  - Added `POST/DELETE /api/v1/admin/users/{id}/push-pairing-code` (RBAC-enforced, Argon2id-hashed, 15-minute default TTL, single-use, auto-burned after 5 failed attempts) and unauthenticated `POST /api/v1/mobile/pair` (per-IP and per-user rate-limited).
+  - Updated the Companion PWA to pair via Domain + Username + one-time pairing code — eliminating the need to ever sign an admin into a user's mobile browser, eliminating admin session cookies on phones, and working cleanly when `DomainGate:AdminAllowedCidrs` restricts `/api/v1/admin/*` to management subnets.
+  - Documented reverse-proxy isolation for `/api/v1/mobile/*` and `/companion.html` so phones on Wi-Fi/VPN never need direct network access to a Domain Controller.
+
+### Fixed
+- **Eliminated Use-After-Free / LogonUI Crash Risk in First-Login QR Window (`QrModalWindow.h`, `QrModalWindow.cpp`, `DomainGateCredential.h`, `DomainGateCredential.cpp`):**
+  - Replaced the blocking modal message loop inside `GetSerialization` with a non-blocking **modeless** QR window running on a dedicated detached thread (holding its own `HMODULE` ref released via `FreeLibraryAndExitThread` and zero raw pointers to `DomainGateCredential`).
+  - `GetSerialization` now returns immediately with `FID_MFA_CODE` focused, while `UnAdvise`, `SetDeselected`, `SetStringValue`, logon completion, and `~DomainGateCredential` post a non-blocking `WM_CLOSE` via `QrWindowHandle::Close()`.
+- Added regression tests covering `ExtraPrivilegedGroups` DI binding, fast `hmac-sha256-v1$` machine/device token hashing, and cookie-free one-time `/api/v1/mobile/pair` + single-use replay rejection (`52/52` `.NET` tests + `10/10` native COM harness checks passing).
+
 ## [1.5.7] - 2026-12-16
 
 ### Fixed

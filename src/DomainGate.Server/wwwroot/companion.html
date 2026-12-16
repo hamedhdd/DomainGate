@@ -22,11 +22,19 @@
         <h1 class="panel-title">Pair this device for Push approvals</h1>
       </div>
       <div class="panel-body">
-        <p class="page-subtitle">Generates a non-extractable ECDSA P-256 signing key in this browser's Web Crypto store to cryptographically sign Windows login approvals.</p>
+        <p class="page-subtitle">Generates a non-extractable ECDSA P-256 signing key in this browser's Web Crypto store using a one-time pairing code issued by IT. No admin login is required on this device.</p>
         <form id="pairForm" class="field">
           <div class="field">
-            <label for="pairUserId">User ID (from Admin Console)</label>
-            <input id="pairUserId" class="input mono" type="text" placeholder="00000000-0000-0000-0000-000000000000" required>
+            <label for="pairDomain">Domain</label>
+            <input id="pairDomain" class="input" type="text" placeholder="CORP" autocomplete="organization" required>
+          </div>
+          <div class="field">
+            <label for="pairUsername">Username</label>
+            <input id="pairUsername" class="input" type="text" placeholder="jdoe" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label for="pairCode">One-time pairing code (from IT)</label>
+            <input id="pairCode" class="input mono" type="text" placeholder="XXXXX-XXXXX" autocomplete="one-time-code" required>
           </div>
           <div class="field">
             <label for="pairDeviceName">Device label</label>

@@ -331,6 +331,11 @@
         btnRec.addEventListener('click', () => provisionRecoveryCodes(u));
         acts.appendChild(btnRec);
 
+        const btnPair = el('button', 'btn btn-sm', 'Phone pairing code');
+        btnPair.type = 'button';
+        btnPair.addEventListener('click', () => issuePushPairingCode(u));
+        acts.appendChild(btnPair);
+
         const btnBg = el('button', 'btn btn-sm', u.isBreakGlass ? 'Remove break-glass' : 'Set break-glass');
         btnBg.type = 'button';
         btnBg.addEventListener('click', async () => {
@@ -441,6 +446,24 @@
       if (res.anyPolicyAllowsLoginEnrollment === false) {
         box.appendChild(el('div', 'tag tag-warn', 'Action required: No enabled policy rule currently allows login-screen QR enrollment. Open Domain policies and click "Enable login QR" on the matching rule.'));
       }
+      loadUsers();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  async function issuePushPairingCode(user) {
+    try {
+      const res = await apiFetch(`/api/v1/admin/users/${user.id}/push-pairing-code`, {
+        method: 'POST',
+        body: JSON.stringify({ validMinutes: 15 })
+      });
+      const box = els.enrollmentResult;
+      clearChildren(box);
+      box.classList.remove('hidden');
+      box.appendChild(el('div', 'panel-title', `One-time phone push pairing code for ${user.domain}\\${user.samAccountName}`));
+      box.appendChild(el('div', 'mono', `Pairing code (shown once): ${res.pairingCode}`));
+      box.appendChild(el('div', 'stat-meta', `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Give this code to the user; they open /companion.html on their phone and enter Domain (${res.domain}), Username (${res.username}), and this code — no admin login on their phone is needed.`));
       loadUsers();
     } catch (err) {
       showBanner(err.message, true);

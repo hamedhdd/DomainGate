@@ -20,6 +20,12 @@ public sealed class UserAccount
     public DateTimeOffset? LoginEnrollmentCodeExpiresAtUtc { get; set; }
     public int LoginEnrollmentFailedAttempts { get; set; }
 
+    // Time-limited, single-use, Argon2id-hashed pairing code issued by an admin for Companion PWA push device pairing
+    // (avoids ever signing an admin into a user's mobile browser).
+    public string? PushPairingCodeHash { get; set; }
+    public DateTimeOffset? PushPairingCodeExpiresAtUtc { get; set; }
+    public int PushPairingCodeFailedAttempts { get; set; }
+
     public ICollection<TotpEnrollment> TotpEnrollments { get; set; } = [];
     public ICollection<PushDevice> PushDevices { get; set; } = [];
     public ICollection<RecoveryCode> RecoveryCodes { get; set; } = [];
@@ -28,6 +34,11 @@ public sealed class UserAccount
         !string.IsNullOrWhiteSpace(LoginEnrollmentCodeHash)
         && LoginEnrollmentCodeExpiresAtUtc is not null
         && LoginEnrollmentCodeExpiresAtUtc > utcNow;
+
+    public bool HasActivePushPairingCode(DateTimeOffset utcNow) =>
+        !string.IsNullOrWhiteSpace(PushPairingCodeHash)
+        && PushPairingCodeExpiresAtUtc is not null
+        && PushPairingCodeExpiresAtUtc > utcNow;
 }
 
 public sealed class TotpEnrollment

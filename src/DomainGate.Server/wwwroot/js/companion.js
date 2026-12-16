@@ -232,7 +232,9 @@
   document.getElementById('pairForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
-      const userId = document.getElementById('pairUserId').value.trim();
+      const domain = document.getElementById('pairDomain').value.trim();
+      const username = document.getElementById('pairUsername').value.trim();
+      const pairingCode = document.getElementById('pairCode').value.trim();
       const deviceName = document.getElementById('pairDeviceName').value.trim();
 
       const keyPair = await crypto.subtle.generateKey(
@@ -243,19 +245,23 @@
 
       const spkiPem = await exportPublicKeySpkiPem(keyPair.publicKey);
 
-      const res = await fetch(`/api/v1/admin/users/${encodeURIComponent(userId)}/push-devices`, {
+      const res = await fetch('/api/v1/mobile/pair', {
         method: 'POST',
-        credentials: 'same-origin',
         headers: {
-          'Content-Type': 'application/json',
-          'X-DomainGate-Csrf': '1'
+          'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ deviceName, publicKeySpkiPem: spkiPem })
+        body: JSON.stringify({
+          domain,
+          username,
+          pairingCode,
+          deviceName,
+          publicKeySpkiPem: spkiPem
+        })
       });
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Ensure you are signed into the Admin Console in this browser before pairing.');
+        throw new Error(data.message || data.error || 'Pairing failed. Check your domain, username, and one-time pairing code.');
       }
 
       const binding = {
@@ -265,6 +271,7 @@
         privateKey: keyPair.privateKey
       };
       await saveBinding(binding);
+      document.getElementById('pairCode').value = '';
       showBanner('Device paired with non-extractable ECDSA P-256 key', false);
       startPairedMode(binding);
     } catch (err) {

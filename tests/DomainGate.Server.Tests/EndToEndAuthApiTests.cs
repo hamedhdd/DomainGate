@@ -813,4 +813,99 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             Assert.Equal(HttpStatusCode.Forbidden, (await opClient.SendAsync(req)).StatusCode);
         }
     }
+
+    [Fact]
+    public async Task ExtraPrivilegedGroups_Is_Bound_From_Configuration_In_DI()
+    {
+        const string customGroup = "CN=DomainGate-Tier0-Operators,OU=Security,DC=corp,DC=local";
+        await using var customFactory = _factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("ActiveDirectory:ExtraPrivilegedGroups:0", customGroup);
+        });
+
+        using var _ = customFactory.CreateClient();
+        var adOpts = customFactory.Services.GetRequiredService<DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions>();
+        Assert.Contains(customGroup, adOpts.ExtraPrivilegedGroups);
+    }
+
+    [Fact]
+    public async Task Machine_And_Device_Tokens_Use_Fast_HmacSha256_And_Mobile_Pairing_Works_Without_Admin_Cookie()
+    {
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        // 1. Register a machine and verify ApiKeyHash uses fast hmac-sha256-v1$ (never 32 MiB Argon2id)
+        Guid userId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            var reg = await machSvc.RegisterOrRotateMachineAsync("CORP", "FAST-PC-01");
+            var db = scope.ServiceProvider.GetRequiredService<DomainGate.Infrastructure.Persistence.DomainGateDbContext>();
+            var saved = await db.RegisteredMachines.FindAsync(reg.MachineId);
+            Assert.NotNull(saved);
+            Assert.StartsWith("hmac-sha256-v1$", saved!.ApiKeyHash);
+
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            userId = (await enroll.EnsureUserAsync("CORP", "mobilepairuser", "Mobile Pair User")).Id;
+        }
+
+        // 2. Admin issues a one-time mobile push pairing code
+        string pairingCode;
+        using (var req = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{userId}/push-pairing-code")
+        {
+            Content = JsonContent.Create(new { validMinutes = 15 })
+        })
+        {
+            req.Headers.Add("X-DomainGate-Csrf", "1");
+            var resp = await _client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            pairingCode = doc.RootElement.GetProperty("pairingCode").GetString()!;
+            Assert.False(string.IsNullOrWhiteSpace(pairingCode));
+        }
+
+        // 3. Unauthenticated phone client (NO admin cookie!) pairs via POST /api/v1/mobile/pair
+        using var phoneClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = false });
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string spkiPem = ecdsa.ExportSubjectPublicKeyInfoPem();
+
+        var pairResp = await phoneClient.PostAsJsonAsync("/api/v1/mobile/pair", new
+        {
+            domain = "CORP",
+            username = "mobilepairuser",
+            pairingCode,
+            deviceName = "Pixel 9 Work",
+            publicKeySpkiPem = spkiPem
+        });
+        Assert.Equal(HttpStatusCode.OK, pairResp.StatusCode);
+        using var pairDoc = JsonDocument.Parse(await pairResp.Content.ReadAsStringAsync());
+        Guid deviceId = pairDoc.RootElement.GetProperty("deviceId").GetGuid();
+        string bearer = pairDoc.RootElement.GetProperty("deviceBearerToken").GetString()!;
+
+        // Verify DeviceTokenHash uses fast hmac-sha256-v1$ (never Argon2id)
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGate.Infrastructure.Persistence.DomainGateDbContext>();
+            var dev = await db.PushDevices.FindAsync(deviceId);
+            Assert.NotNull(dev);
+            Assert.StartsWith("hmac-sha256-v1$", dev!.DeviceTokenHash);
+        }
+
+        // 4. Replaying the same one-time pairing code MUST fail with 401
+        var replayResp = await phoneClient.PostAsJsonAsync("/api/v1/mobile/pair", new
+        {
+            domain = "CORP",
+            username = "mobilepairuser",
+            pairingCode,
+            deviceName = "Attacker Phone",
+            publicKeySpkiPem = spkiPem
+        });
+        Assert.Equal(HttpStatusCode.Unauthorized, replayResp.StatusCode);
+
+        // 5. Paired phone polls /api/v1/mobile/challenges/pending with fast token auth -> 200 OK
+        using var pollReq = new HttpRequestMessage(HttpMethod.Get, "/api/v1/mobile/challenges/pending");
+        pollReq.Headers.Add("X-DomainGate-Device-Id", deviceId.ToString());
+        pollReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer);
+        var pollResp = await phoneClient.SendAsync(pollReq);
+        Assert.Equal(HttpStatusCode.OK, pollResp.StatusCode);
+    }
 }

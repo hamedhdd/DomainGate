@@ -70,6 +70,13 @@ public static class MasterKeyProvider
 
     public static (byte[] VaultKey, byte[] TokenSigningKey) LoadOrProvisionKeys(string dataDirectory, string? envMasterKeyB64 = null)
     {
+        var (vaultKey, signingKey, tokenHashKey) = LoadOrProvisionAllKeys(dataDirectory, envMasterKeyB64);
+        CryptographicOperations.ZeroMemory(tokenHashKey);
+        return (vaultKey, signingKey);
+    }
+
+    public static (byte[] VaultKey, byte[] TokenSigningKey, byte[] TokenHashKey) LoadOrProvisionAllKeys(string dataDirectory, string? envMasterKeyB64 = null)
+    {
         byte[] rootMaster;
 
         if (!string.IsNullOrWhiteSpace(envMasterKeyB64))
@@ -103,8 +110,9 @@ public static class MasterKeyProvider
         // Purpose-separated subkeys derived via HKDF-SHA256 (CodeGuard: separate keys by purpose)
         byte[] vaultKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, rootMaster, 32, info: Encoding.UTF8.GetBytes("DomainGate:VaultDEK:v1"));
         byte[] signingKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, rootMaster, 32, info: Encoding.UTF8.GetBytes("DomainGate:DecisionToken:v1"));
+        byte[] tokenHashKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, rootMaster, 32, info: Encoding.UTF8.GetBytes("DomainGate:TokenHash:v1"));
         CryptographicOperations.ZeroMemory(rootMaster);
-        return (vaultKey, signingKey);
+        return (vaultKey, signingKey, tokenHashKey);
     }
 
     [SupportedOSPlatform("windows")]

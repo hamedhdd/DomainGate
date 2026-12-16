@@ -18,9 +18,10 @@ public static class InfrastructureServiceCollectionExtensions
     {
         var dataDir = Path.Combine(contentRootPath, "data");
         var envKey = configuration["DomainGate:MasterKeyBase64"] ?? Environment.GetEnvironmentVariable("DOMAINGATE_MASTER_KEY_B64");
-        var (vaultKey, tokenSigningKey) = MasterKeyProvider.LoadOrProvisionKeys(dataDir, envKey);
+        var (vaultKey, tokenSigningKey, tokenHashKey) = MasterKeyProvider.LoadOrProvisionAllKeys(dataDir, envKey);
 
         services.AddSingleton<ISecretProtector>(_ => new AesGcmSecretProtector(vaultKey));
+        services.AddSingleton<ITokenHasher>(_ => new HmacTokenHasher(tokenHashKey));
         services.AddScoped<IConsumedTokenStore, EfConsumedTokenStore>();
         services.AddScoped<IDecisionTokenService>(sp => new HmacDecisionTokenService(
             tokenSigningKey,
@@ -68,7 +69,12 @@ public static class InfrastructureServiceCollectionExtensions
             DnsDomainName = adSec["DnsDomainName"] ?? "corp.local",
             BindUsername = adSec["BindUsername"],
             BindPassword = adSec["BindPassword"],
-            UseKerberosServiceAccount = !bool.TryParse(adSec["UseKerberosServiceAccount"], out bool useKerb) || useKerb
+            UseKerberosServiceAccount = !bool.TryParse(adSec["UseKerberosServiceAccount"], out bool useKerb) || useKerb,
+            ExtraPrivilegedGroups = adSec.GetSection("ExtraPrivilegedGroups").GetChildren()
+                .Select(c => c.Value)
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Select(v => v!.Trim())
+                .ToArray()
         };
         services.AddSingleton(adOptions);
         services.AddSingleton<IDomainCanonicalizer, ActiveDirectoryDomainCanonicalizer>();

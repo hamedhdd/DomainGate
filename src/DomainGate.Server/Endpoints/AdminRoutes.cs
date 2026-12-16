@@ -41,6 +41,7 @@ public static class AdminRoutes
         bool IsEnabled,
         bool AllowLoginScreenEnrollment = false);
     public sealed record IssueLoginInviteRequest(int TtlHours = 24);
+    public sealed record IssuePushPairingCodeRequest(int ValidMinutes = 15);
     public sealed record RegisterMachineRequest(string Domain, string MachineName, string? ClientCertThumbprint);
 
     public static void MapAdminRoutes(this WebApplication app)
@@ -562,6 +563,57 @@ public static class AdminRoutes
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
             bool ok = await enrollment.RevokeLoginEnrollmentInviteAsync(id, session.Username, ct);
             return ok ? Results.Ok(new { revoked = true }) : Results.NotFound();
+        });
+
+        adminOperator.MapPost("/users/{id:guid}/push-pairing-code", async (
+            Guid id,
+            IssuePushPairingCodeRequest? body,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            EnrollmentService enrollment,
+            CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
+
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
+            if (deny is not null) return deny;
+
+            try
+            {
+                var result = await enrollment.IssuePushPairingCodeAsync(id, body?.ValidMinutes ?? 15, session.Username, ct);
+                return Results.Ok(new
+                {
+                    pairingCode = result.PairingCode,
+                    expiresAtUtc = result.ExpiresAtUtc,
+                    domain = user.Domain,
+                    username = user.SamAccountName
+                });
+            }
+            catch (KeyNotFoundException) { return Results.NotFound(); }
+        });
+
+        adminOperator.MapDelete("/users/{id:guid}/push-pairing-code", async (
+            Guid id,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            EnrollmentService enrollment,
+            CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
+
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, adOptions, ct);
+            if (deny is not null) return deny;
+
+            await enrollment.RevokePushPairingCodeAsync(id, session.Username, ct);
+            return Results.Ok(new { revoked = true });
         });
 
         adminOperator.MapPost("/users/{id:guid}/recovery-codes", async (

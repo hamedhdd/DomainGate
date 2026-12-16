@@ -14,6 +14,17 @@ public interface IPasswordHasher
     bool Verify(string secret, string encodedHash);
 }
 
+/// <summary>
+/// Fast server-keyed HMAC-SHA256 hasher for high-entropy random tokens (machine API keys,
+/// mobile device bearer tokens) so unauthenticated requests cannot trigger 32 MiB Argon2id DoS.
+/// </summary>
+public interface ITokenHasher
+{
+    bool IsSupportedFormat(string? encodedHash);
+    string Hash(string token);
+    bool Verify(string token, string encodedHash);
+}
+
 public interface ITotpAlgorithm
 {
     byte[] GenerateSecret(int byteLength = 20);

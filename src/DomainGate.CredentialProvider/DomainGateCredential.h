@@ -7,9 +7,11 @@
 #include <credentialprovider.h>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include "Config.h"
+#include "QrModalWindow.h"
 #include "SecureMemory.h"
 
 namespace DomainGate {
@@ -35,6 +37,7 @@ struct PendingEnrollmentState {
     std::string qrModules;
     SecureWString groupedManualKey;
     HBITMAP qrBitmap = nullptr;
+    std::shared_ptr<QrWindowHandle> qrWindow;
 
     void Clear() noexcept {
         enrollmentId.clear();
@@ -47,6 +50,10 @@ struct PendingEnrollmentState {
             qrModules.clear();
         }
         groupedManualKey.scrub();
+        if (qrWindow) {
+            qrWindow->Close();
+            qrWindow.reset();
+        }
         if (qrBitmap) {
             DeleteObject(qrBitmap);
             qrBitmap = nullptr;

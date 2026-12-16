@@ -21,23 +21,48 @@ public sealed class MachineAuthMiddleware(RequestDelegate next)
         }
 
         var machineService = http.RequestServices.GetRequiredService<MachineRegistrationService>();
+        var rateLimiter = http.RequestServices.GetRequiredService<IRateLimiter>();
         var audit = http.RequestServices.GetRequiredService<IAuditLogger>();
         var correlationId = http.Items["CorrelationId"]?.ToString() ?? "unknown";
+        var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+        // Pre-auth per-IP rate limit prevents unauthenticated request floods from hitting DB/crypto paths.
+        var ipRate = rateLimiter.CheckAndConsume($"machine-auth-ip:{clientIp}", 300, TimeSpan.FromMinutes(1));
+        if (!ipRate.Allowed)
+        {
+            http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+            return;
+        }
 
         string? certThumbprint = http.Connection.ClientCertificate?.Thumbprint;
         string? apiKey = http.Request.Headers["X-DomainGate-Machine-Key"].FirstOrDefault();
         string? timestamp = http.Request.Headers["X-DomainGate-Timestamp"].FirstOrDefault();
         string? signature = http.Request.Headers["X-DomainGate-Signature"].FirstOrDefault();
 
-        byte[] bodyBytes = [];
-        http.Request.EnableBuffering();
+        const int maxBodyBytes = 65536;
+        if (http.Request.ContentLength is > maxBodyBytes)
+        {
+            http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            return;
+        }
+
+        byte[] bodyBytes;
+        http.Request.EnableBuffering(bufferThreshold: maxBodyBytes, bufferLimit: maxBodyBytes + 1);
         using (var ms = new MemoryStream())
         {
-            await http.Request.Body.CopyToAsync(ms, http.RequestAborted);
-            if (ms.Length > 65536)
+            var chunk = new byte[8192];
+            int total = 0;
+            while (true)
             {
-                http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
-                return;
+                int read = await http.Request.Body.ReadAsync(chunk.AsMemory(0, Math.Min(chunk.Length, (maxBodyBytes + 1) - total)), http.RequestAborted);
+                if (read == 0) break;
+                total += read;
+                if (total > maxBodyBytes)
+                {
+                    http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                    return;
+                }
+                ms.Write(chunk, 0, read);
             }
             bodyBytes = ms.ToArray();
         }
@@ -60,7 +85,7 @@ public sealed class MachineAuthMiddleware(RequestDelegate next)
         {
             await audit.WriteAsync(new AuditEventEntry(
                 correlationId, "MachineAuth", "Rejected", "-", "SYSTEM", "UNKNOWN",
-                http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                clientIp,
                 LogonScenario.Unknown, null, "Endpoint authentication failed (invalid mTLS cert, machine key, or mandatory HMAC signature)."), http.RequestAborted);
             http.Response.StatusCode = StatusCodes.Status401Unauthorized;
             return;

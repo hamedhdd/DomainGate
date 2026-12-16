@@ -370,7 +370,7 @@
     try {
       const res = await apiFetch(`/api/v1/admin/users/${user.id}/totp`, {
         method: 'POST',
-        body: JSON.stringify({ label: 'DomainGate Authenticator', autoConfirm: false })
+        body: JSON.stringify({ label: 'DomainGate Authenticator' })
       });
 
       const box = els.enrollmentResult;

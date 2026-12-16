@@ -613,4 +613,140 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             new { domain = "CORP", username = "bob", enrollmentCode = inviteCode, scenario = "RemoteDesktop" });
         Assert.Equal(HttpStatusCode.Forbidden, (await _client.SendAsync(reEnroll)).StatusCode);
     }
+
+    [Fact]
+    public async Task Operator_Rbac_Admin_Lifecycle_Live_Session_Revocation_And_Audit_Attribution_Enforced()
+    {
+        // 1. SuperAdmin logs in and creates an Operator account + an already-enrolled regular user + an unenrolled Domain Admin
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        Guid opId;
+        using (var createOp = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/accounts")
+        {
+            Content = JsonContent.Create(new { username = "op_rbac", password = "Operator-Strong-Password!26", role = "Operator" })
+        })
+        {
+            createOp.Headers.Add("X-DomainGate-Csrf", "1");
+            var res = await _client.SendAsync(createOp);
+            Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            opId = doc.RootElement.GetProperty("id").GetGuid();
+        }
+
+        // Add enrolled user 'alice' (with confirmed TOTP) and unenrolled Tier-0 user 'administrator' (Domain Admins)
+        Guid aliceId, domAdminId, bobId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var alice = await enroll.EnsureUserAsync("CORP", "alice", "Alice");
+            await enroll.BeginTotpEnrollmentAsync(alice.Id, "Phone", autoConfirm: true);
+            aliceId = alice.Id;
+
+            var da = await enroll.EnsureUserAsync("CORP", "administrator", "Domain Admin");
+            domAdminId = da.Id;
+
+            var bob = await enroll.EnsureUserAsync("CORP", "bob", "Bob");
+            bobId = bob.Id;
+        }
+
+        // 2. Operator logs in + enrolls own admin MFA
+        using var opClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        await CompleteAdminLoginAndMfaEnrollAsync(opClient, "op_rbac", "Operator-Strong-Password!26");
+
+        // Operator MUST be blocked (403) from adding TOTP or generating recovery codes for already-enrolled 'alice'
+        using (var opAliceTotp = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{aliceId}/totp")
+        {
+            Content = JsonContent.Create(new { label = "RoguePhone", autoConfirm = true })
+        })
+        {
+            opAliceTotp.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await opClient.SendAsync(opAliceTotp)).StatusCode);
+        }
+        using (var opAliceRec = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{aliceId}/recovery-codes"))
+        {
+            opAliceRec.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await opClient.SendAsync(opAliceRec)).StatusCode);
+        }
+
+        // Operator MUST be blocked (403) from touching unenrolled Domain Admin ('administrator')
+        using (var opDaTotp = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{domAdminId}/totp")
+        {
+            Content = JsonContent.Create(new { label = "RogueDA" })
+        })
+        {
+            opDaTotp.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await opClient.SendAsync(opDaTotp)).StatusCode);
+        }
+
+        // Operator CAN onboard unenrolled regular user 'bob', and autoConfirm in JSON is ignored (stays unconfirmed!)
+        using (var opBobTotp = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{bobId}/totp")
+        {
+            Content = JsonContent.Create(new { label = "BobPhone", autoConfirm = true })
+        })
+        {
+            opBobTotp.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await opClient.SendAsync(opBobTotp)).StatusCode);
+        }
+        var usersJson = await (await _client.GetAsync("/api/v1/admin/users")).Content.ReadAsStringAsync();
+        using (var usersDoc = JsonDocument.Parse(usersJson))
+        {
+            var bobEntry = usersDoc.RootElement.EnumerateArray().First(u => u.GetProperty("samAccountName").GetString() == "bob");
+            Assert.Equal(0, bobEntry.GetProperty("totpCount").GetInt32());
+            Assert.Equal(1, bobEntry.GetProperty("pendingTotpCount").GetInt32());
+        }
+
+        // 3. SuperAdmin resets Operator MFA -> Operator's existing session MUST be rejected immediately (401)!
+        using (var resetReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/accounts/{opId}/reset-mfa"))
+        {
+            resetReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(resetReq)).StatusCode);
+        }
+        Assert.Equal(HttpStatusCode.Unauthorized, (await opClient.GetAsync("/api/v1/admin/users")).StatusCode);
+
+        // 4. SuperAdmin disables Operator via PATCH /accounts/{id} and cannot disable sole remaining SuperAdmin
+        using (var disReq = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/admin/accounts/{opId}")
+        {
+            Content = JsonContent.Create(new { isActive = false })
+        })
+        {
+            disReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(disReq)).StatusCode);
+        }
+        var acctsText = await (await _client.GetAsync("/api/v1/admin/accounts")).Content.ReadAsStringAsync();
+        using var acctsDoc = JsonDocument.Parse(acctsText);
+        Guid superId = acctsDoc.RootElement.EnumerateArray().First(a => a.GetProperty("username").GetString() == "secadmin").GetProperty("id").GetGuid();
+        using (var selfDisable = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/admin/accounts/{superId}")
+        {
+            Content = JsonContent.Create(new { isActive = false })
+        })
+        {
+            selfDisable.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.BadRequest, (await _client.SendAsync(selfDisable)).StatusCode);
+        }
+
+        // 5. Verify audit log attributes admin actions (TotpEnroll by op_rbac, AdminAccountCreated/AdminMfaReset/AdminAccountUpdated by secadmin)
+        var auditAll = await (await _client.GetAsync("/api/v1/admin/audit?limit=100")).Content.ReadAsStringAsync();
+        Assert.Contains("Admin 'op_rbac' created TOTP enrollment", auditAll);
+        Assert.Contains("AdminAccountCreated", auditAll);
+        Assert.Contains("AdminMfaReset", auditAll);
+        Assert.Contains("AdminAccountUpdated", auditAll);
+    }
+
+    [Fact]
+    public async Task Admin_Network_Allowlist_Blocks_Non_Allowlisted_Clients_Before_Login()
+    {
+        await using var restrictedFactory = _factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, cfg) =>
+            {
+                cfg.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["DomainGate:AdminAllowedCidrs:0"] = "203.0.113.0/24"
+                });
+            });
+        });
+        using var blockedClient = restrictedFactory.CreateClient();
+        var res = await blockedClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "secadmin", password = "WrongPassword!" });
+        Assert.Equal(HttpStatusCode.Forbidden, res.StatusCode);
+    }
 }

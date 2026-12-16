@@ -62,6 +62,7 @@ builder.Services.AddSingleton<AdminSessionStore>();
 var app = builder.Build();
 
 app.UseMiddleware<SecurityHeadersMiddleware>();
+app.UseMiddleware<AdminNetworkAllowlistMiddleware>();
 app.UseMiddleware<MachineAuthMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();

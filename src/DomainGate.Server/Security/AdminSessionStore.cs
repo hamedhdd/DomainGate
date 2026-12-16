@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using DomainGate.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
 
 namespace DomainGate.Server.Security;
 
@@ -85,13 +88,22 @@ public sealed class AdminSessionStore
         _sessions.TryRemove(HashToken(rawToken), out _);
     }
 
+    public void RevokeAllForAdmin(Guid adminId)
+    {
+        foreach (var kv in _sessions)
+        {
+            if (kv.Value.AdminId == adminId)
+                _sessions.TryRemove(kv.Key, out _);
+        }
+    }
+
     private static string HashToken(string token) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 }
 
 /// <summary>
-/// Enforces valid session cookie, CSRF custom header + Origin check on mutations,
-/// and mandatory MFA verification on all privileged admin endpoints.
+/// Enforces valid session cookie, live database re-validation (disabled/role-changed/MFA-reset admins are
+/// rejected immediately), CSRF custom header + Origin check on mutations, and mandatory MFA verification.
 /// </summary>
 public sealed class AdminAuthEndpointFilter : IEndpointFilter
 {
@@ -106,6 +118,7 @@ public sealed class AdminAuthEndpointFilter : IEndpointFilter
     {
         var http = context.HttpContext;
         var store = http.RequestServices.GetRequiredService<AdminSessionStore>();
+        var db = http.RequestServices.GetRequiredService<DomainGateDbContext>();
 
         if (!http.Request.Cookies.TryGetValue(AdminSessionStore.CookieName, out var token))
             return Results.Unauthorized();
@@ -113,6 +126,20 @@ public sealed class AdminAuthEndpointFilter : IEndpointFilter
         var session = store.ValidateAndTouch(token);
         if (session is null)
             return Results.Unauthorized();
+
+        // Live database check: immediately reject disabled, locked-out, role-changed, or MFA-reset admins
+        var dbAdmin = await db.AdminAccounts.AsNoTracking()
+            .FirstOrDefaultAsync(a => a.Id == session.AdminId, http.RequestAborted);
+        var now = DateTimeOffset.UtcNow;
+        if (dbAdmin is null ||
+            !dbAdmin.IsActive ||
+            (dbAdmin.LockoutUntilUtc is not null && dbAdmin.LockoutUntilUtc > now) ||
+            !dbAdmin.Role.Equals(session.Role, StringComparison.OrdinalIgnoreCase) ||
+            (session.MfaVerified && !dbAdmin.IsMfaEnrolled))
+        {
+            store.Revoke(token);
+            return Results.Unauthorized();
+        }
 
         if (_requireMfaVerified && !session.MfaVerified)
             return Results.Problem("Admin MFA verification is required.", statusCode: StatusCodes.Status403Forbidden);
@@ -134,6 +161,63 @@ public sealed class AdminAuthEndpointFilter : IEndpointFilter
         http.Items["AdminSession"] = session;
         http.Items["AdminSessionToken"] = token;
         return await next(context);
+    }
+}
+
+/// <summary>
+/// Optional CIDR network allowlist for /api/v1/admin/* (configured via DomainGate:AdminAllowedCidrs).
+/// When configured, rejects non-allowlisted client IPs with 403 before reaching login/lockout handlers.
+/// </summary>
+public sealed class AdminNetworkAllowlistMiddleware
+{
+    private readonly RequestDelegate _next;
+    private readonly List<IPNetwork> _allowedNetworks = [];
+
+    public AdminNetworkAllowlistMiddleware(RequestDelegate next, IConfiguration configuration, ILogger<AdminNetworkAllowlistMiddleware> logger)
+    {
+        _next = next;
+        var raw = configuration.GetSection("DomainGate:AdminAllowedCidrs").Get<string[]>();
+        if (raw is { Length: > 0 })
+        {
+            foreach (var entry in raw)
+            {
+                if (string.IsNullOrWhiteSpace(entry)) continue;
+                var trimmed = entry.Trim();
+                if (IPNetwork.TryParse(trimmed, out var net))
+                {
+                    _allowedNetworks.Add(net);
+                }
+                else if (IPAddress.TryParse(trimmed, out var ip))
+                {
+                    int prefix = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128;
+                    _allowedNetworks.Add(new IPNetwork(ip, prefix));
+                }
+                else
+                {
+                    logger.LogWarning("Ignoring invalid CIDR entry '{Entry}' in DomainGate:AdminAllowedCidrs.", trimmed);
+                }
+            }
+        }
+    }
+
+    public async Task InvokeAsync(HttpContext context)
+    {
+        if (_allowedNetworks.Count > 0 && context.Request.Path.StartsWithSegments("/api/v1/admin", StringComparison.OrdinalIgnoreCase))
+        {
+            var remote = context.Connection.RemoteIpAddress;
+            if (remote is not null && remote.IsIPv4MappedToIPv6)
+                remote = remote.MapToIPv4();
+
+            bool allowed = remote is not null && _allowedNetworks.Any(n => n.Contains(remote));
+            if (!allowed)
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new { error = "Admin API access is restricted to allowlisted management networks." });
+                return;
+            }
+        }
+
+        await _next(context);
     }
 }
 

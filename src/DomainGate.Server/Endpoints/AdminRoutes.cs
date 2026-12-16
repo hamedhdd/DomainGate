@@ -15,13 +15,15 @@ public static class AdminRoutes
 {
     private const int MaxAdminFailures = 5;
     private static readonly TimeSpan AdminLockoutDuration = TimeSpan.FromMinutes(15);
+    private static string? _dummyPasswordHash;
 
     public sealed record AdminLoginRequest(string Username, string Password);
     public sealed record AdminMfaVerifyRequest(string Code);
     public sealed record CreateAdminAccountRequest(string Username, string Password, string Role);
+    public sealed record UpdateAdminAccountRequest(string? Role, bool? IsActive, bool? UnlockAccount);
     public sealed record CreateUserRequest(string Domain, string SamAccountName, string? DisplayName, bool IsBreakGlass);
     public sealed record UpdateUserRequest(bool? IsBreakGlass, bool? IsDisabled, bool? UnlockAccount, AuthCompletionMode? PreferredCompletionMode);
-    public sealed record BeginTotpRequest(string? Label, bool AutoConfirm = false);
+    public sealed record BeginTotpRequest(string? Label);
     public sealed record ConfirmTotpRequest(string Code);
     public sealed record RegisterPushDeviceRequest(string DeviceName, string PublicKeySpkiPem);
     public sealed record PolicyUpsertRequest(
@@ -70,7 +72,13 @@ public static class AdminRoutes
                 return Results.Problem("Account temporarily locked.", statusCode: StatusCodes.Status423Locked);
             }
 
-            if (admin is null || !hasher.Verify(body.Password ?? string.Empty, admin.PasswordHash))
+            // Constant-time Argon2id work even when username does not exist to prevent admin username enumeration timing oracle.
+            string dummyHash = _dummyPasswordHash ??= hasher.Hash("DomainGate-Dummy-Timing-Guard-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)));
+            bool passwordOk = admin is not null
+                ? hasher.Verify(body.Password ?? string.Empty, admin.PasswordHash)
+                : hasher.Verify(body.Password ?? string.Empty, dummyHash) && false;
+
+            if (admin is null || !passwordOk)
             {
                 if (admin is not null)
                 {
@@ -373,13 +381,14 @@ public static class AdminRoutes
         adminAnyRole.MapGet("/audit", async (string? username, string? machineName, string? outcome, int? limit, IAuditRepository audits, CancellationToken ct) =>
             Results.Ok(await audits.QueryRecentAsync(username, machineName, outcome, limit ?? 100, ct)));
 
-        // Operator + SuperAdmin routes (user enrollment & endpoint registration)
+        // Operator + SuperAdmin routes (user onboarding & endpoint registration; Operators restricted from already-enrolled & Tier-0 users)
         adminOperator.MapPost("/users", async (
             CreateUserRequest body,
             HttpContext http,
             EnrollmentService enrollment,
             IActiveDirectoryService adService,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            IAuditLogger audit,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(body.SamAccountName))
@@ -399,10 +408,21 @@ public static class AdminRoutes
 
             string resolvedDisplay = !string.IsNullOrWhiteSpace(body.DisplayName) ? body.DisplayName : adUser.DisplayName;
             var user = await enrollment.EnsureUserAsync(canonicalDomain, adUser.SamAccountName, resolvedDisplay, body.IsBreakGlass, ct, adUser.UserPrincipalName);
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "AdminUserCreated", "Succeeded",
+                user.Domain, user.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' ({session.Role}) added/enabled user (breakGlass={user.IsBreakGlass})."), ct);
             return Results.Created($"/api/v1/admin/users/{user.Id}", new { user.Id, user.Domain, user.SamAccountName, user.DisplayName, user.IsBreakGlass });
         });
 
-        adminOperator.MapPatch("/users/{id:guid}", async (Guid id, UpdateUserRequest body, HttpContext http, IUserRepository users, CancellationToken ct) =>
+        adminOperator.MapPatch("/users/{id:guid}", async (
+            Guid id,
+            UpdateUserRequest body,
+            HttpContext http,
+            IUserRepository users,
+            IAuditLogger audit,
+            CancellationToken ct) =>
         {
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
             if (body.IsBreakGlass.HasValue && !session.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase))
@@ -417,49 +437,106 @@ public static class AdminRoutes
             if (body.PreferredCompletionMode.HasValue) user.PreferredCompletionMode = body.PreferredCompletionMode.Value;
 
             await users.SaveChangesAsync(ct);
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "AdminUserUpdated", "Succeeded",
+                user.Domain, user.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' ({session.Role}) updated user (disabled={user.IsDisabled}, breakGlass={user.IsBreakGlass}, unlocked={body.UnlockAccount == true})."), ct);
             return Results.Ok(new { user.Id, user.IsBreakGlass, user.IsDisabled, user.LockoutUntilUtc });
         });
 
-        adminOperator.MapPost("/users/{id:guid}/totp", async (Guid id, BeginTotpRequest body, EnrollmentService enrollment, CancellationToken ct) =>
+        adminOperator.MapPost("/users/{id:guid}/totp", async (
+            Guid id,
+            BeginTotpRequest body,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            EnrollmentService enrollment,
+            CancellationToken ct) =>
         {
-            try
-            {
-                var prov = await enrollment.BeginTotpEnrollmentAsync(id, body.Label ?? "Authenticator", "DomainGate", body.AutoConfirm, ct);
-                using var qrGen = new QRCodeGenerator();
-                using var qrData = qrGen.CreateQrCode(prov.OtpAuthUri, QRCodeGenerator.ECCLevel.M);
-                var svgQr = new SvgQRCode(qrData).GetGraphic(5, "#111827", "#ffffff", drawQuietZones: true);
-                var qrDataUri = "data:image/svg+xml;base64," + Convert.ToBase64String(Encoding.UTF8.GetBytes(svgQr));
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
 
-                return Results.Ok(new
-                {
-                    enrollmentId = prov.EnrollmentId,
-                    base32Secret = prov.Base32Secret,
-                    otpAuthUri = prov.OtpAuthUri,
-                    qrDataUri
-                });
-            }
-            catch (KeyNotFoundException) { return Results.NotFound(); }
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            if (deny is not null) return deny;
+
+            var prov = await enrollment.BeginTotpEnrollmentAsync(id, body.Label ?? "Authenticator", "DomainGate", autoConfirm: false, ct, session.Username);
+            using var qrGen = new QRCodeGenerator();
+            using var qrData = qrGen.CreateQrCode(prov.OtpAuthUri, QRCodeGenerator.ECCLevel.M);
+            var svgQr = new SvgQRCode(qrData).GetGraphic(5, "#111827", "#ffffff", drawQuietZones: true);
+            var qrDataUri = "data:image/svg+xml;base64," + Convert.ToBase64String(Encoding.UTF8.GetBytes(svgQr));
+
+            return Results.Ok(new
+            {
+                enrollmentId = prov.EnrollmentId,
+                base32Secret = prov.Base32Secret,
+                otpAuthUri = prov.OtpAuthUri,
+                qrDataUri
+            });
         });
 
-        adminOperator.MapPost("/users/{id:guid}/totp/{enrollmentId:guid}/confirm", async (Guid id, Guid enrollmentId, ConfirmTotpRequest body, EnrollmentService enrollment, CancellationToken ct) =>
+        adminOperator.MapPost("/users/{id:guid}/totp/{enrollmentId:guid}/confirm", async (
+            Guid id,
+            Guid enrollmentId,
+            ConfirmTotpRequest body,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            EnrollmentService enrollment,
+            CancellationToken ct) =>
         {
-            bool ok = await enrollment.ConfirmTotpEnrollmentAsync(id, enrollmentId, body.Code ?? string.Empty, ct);
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
+
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            if (deny is not null) return deny;
+
+            bool ok = await enrollment.ConfirmTotpEnrollmentAsync(id, enrollmentId, body.Code ?? string.Empty, ct, session.Username);
             return ok ? Results.Ok(new { confirmed = true }) : Results.BadRequest(new { confirmed = false, error = "Invalid TOTP verification code." });
         });
 
-        adminOperator.MapDelete("/users/{id:guid}/totp/{enrollmentId:guid}", async (Guid id, Guid enrollmentId, IUserRepository users, CancellationToken ct) =>
+        // Factor revocation is strictly SuperAdmin-only so Operators cannot strip a user's existing factor to take over MFA.
+        adminSuper.MapDelete("/users/{id:guid}/totp/{enrollmentId:guid}", async (
+            Guid id,
+            Guid enrollmentId,
+            HttpContext http,
+            IUserRepository users,
+            IAuditLogger audit,
+            CancellationToken ct) =>
         {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
             var user = await users.FindByIdAsync(id, ct);
             var item = user?.TotpEnrollments.FirstOrDefault(e => e.Id == enrollmentId);
-            if (item is null) return Results.NotFound();
+            if (user is null || item is null) return Results.NotFound();
             item.IsActive = false;
             await users.SaveChangesAsync(ct);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "TotpRevoked", "Revoked",
+                user.Domain, user.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, "Totp",
+                $"Admin '{session.Username}' ({session.Role}) revoked TOTP enrollment {enrollmentId:N}."), ct);
             return Results.Ok(new { revoked = true });
         });
 
-        adminOperator.MapPost("/users/{id:guid}/login-enrollment-invite", async (Guid id, IssueLoginInviteRequest? body, HttpContext http, EnrollmentService enrollment, CancellationToken ct) =>
+        adminOperator.MapPost("/users/{id:guid}/login-enrollment-invite", async (
+            Guid id,
+            IssueLoginInviteRequest? body,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            EnrollmentService enrollment,
+            CancellationToken ct) =>
         {
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
+
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            if (deny is not null) return deny;
+
             try
             {
                 var invite = await enrollment.IssueLoginEnrollmentInviteAsync(id, body?.TtlHours ?? 24, session.Username, ct);
@@ -476,21 +553,44 @@ public static class AdminRoutes
             return ok ? Results.Ok(new { revoked = true }) : Results.NotFound();
         });
 
-        adminOperator.MapPost("/users/{id:guid}/recovery-codes", async (Guid id, EnrollmentService enrollment, CancellationToken ct) =>
+        adminOperator.MapPost("/users/{id:guid}/recovery-codes", async (
+            Guid id,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            EnrollmentService enrollment,
+            CancellationToken ct) =>
         {
-            try
-            {
-                var codes = await enrollment.GenerateRecoveryCodesAsync(id, 10, ct);
-                return Results.Ok(new { codes });
-            }
-            catch (KeyNotFoundException) { return Results.NotFound(); }
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
+
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            if (deny is not null) return deny;
+
+            var codes = await enrollment.GenerateRecoveryCodesAsync(id, 10, ct, session.Username);
+            return Results.Ok(new { codes });
         });
 
-        adminOperator.MapPost("/users/{id:guid}/push-devices", async (Guid id, RegisterPushDeviceRequest body, EnrollmentService enrollment, CancellationToken ct) =>
+        adminOperator.MapPost("/users/{id:guid}/push-devices", async (
+            Guid id,
+            RegisterPushDeviceRequest body,
+            HttpContext http,
+            IUserRepository users,
+            IActiveDirectoryService adService,
+            EnrollmentService enrollment,
+            CancellationToken ct) =>
         {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var user = await users.FindByIdAsync(id, ct);
+            if (user is null) return Results.NotFound();
+
+            var deny = await EnforceFactorModificationRbacAsync(session, user, adService, ct);
+            if (deny is not null) return deny;
+
             try
             {
-                var (device, bearer) = await enrollment.RegisterPushDeviceAsync(id, body.DeviceName, body.PublicKeySpkiPem, ct);
+                var (device, bearer) = await enrollment.RegisterPushDeviceAsync(id, body.DeviceName, body.PublicKeySpkiPem, ct, session.Username);
                 return Results.Ok(new
                 {
                     deviceId = device.Id,
@@ -505,20 +605,35 @@ public static class AdminRoutes
             }
         });
 
-        adminOperator.MapDelete("/users/{id:guid}/push-devices/{deviceId:guid}", async (Guid id, Guid deviceId, IUserRepository users, CancellationToken ct) =>
+        adminSuper.MapDelete("/users/{id:guid}/push-devices/{deviceId:guid}", async (
+            Guid id,
+            Guid deviceId,
+            HttpContext http,
+            IUserRepository users,
+            IAuditLogger audit,
+            CancellationToken ct) =>
         {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
             var user = await users.FindByIdAsync(id, ct);
             var dev = user?.PushDevices.FirstOrDefault(d => d.Id == deviceId);
-            if (dev is null) return Results.NotFound();
+            if (user is null || dev is null) return Results.NotFound();
             dev.IsActive = false;
             await users.SaveChangesAsync(ct);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "PushDeviceRevoked", "Revoked",
+                user.Domain, user.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, "Push",
+                $"Admin '{session.Username}' ({session.Role}) revoked push device '{dev.DeviceName}' ({deviceId:N})."), ct);
             return Results.Ok(new { revoked = true });
         });
 
         adminOperator.MapPost("/machines", async (
             RegisterMachineRequest body,
+            HttpContext http,
             MachineRegistrationService svc,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            IAuditLogger audit,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(body.MachineName))
@@ -528,7 +643,14 @@ public static class AdminRoutes
             if (!string.IsNullOrWhiteSpace(body.Domain) && !adOptions.IsManagedDomain(body.Domain))
                 return Results.BadRequest(new { error = $"Domain must match the configured Active Directory domain '{canonicalDomain}'." });
 
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
             var reg = await svc.RegisterOrRotateMachineAsync(canonicalDomain, body.MachineName, body.ClientCertThumbprint, ct);
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "MachineRegistered", "Succeeded",
+                canonicalDomain, session.Username, LogSanitizer.Sanitize(body.MachineName, 128),
+                http.Connection.RemoteIpAddress?.ToString() ?? "unknown", LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' ({session.Role}) registered/rotated workstation '{LogSanitizer.Sanitize(body.MachineName, 128)}' (prefix={reg.ApiKeyPrefix})."), ct);
+
             return Results.Ok(new
             {
                 machineId = reg.MachineId,
@@ -539,7 +661,7 @@ public static class AdminRoutes
         });
 
         // SuperAdmin-only routes (domain policies, machine revocation, admin accounts)
-        adminSuper.MapPost("/policies", async (PolicyUpsertRequest body, IPolicyRepository policies, CancellationToken ct) =>
+        adminSuper.MapPost("/policies", async (PolicyUpsertRequest body, HttpContext http, IPolicyRepository policies, IAuditLogger audit, CancellationToken ct) =>
         {
             string rawGroup = LogSanitizer.Sanitize(body.TargetAdGroup, 256);
             if (!PolicyEngine.IsValidGroupTarget(rawGroup))
@@ -574,10 +696,17 @@ public static class AdminRoutes
             };
             await policies.AddAsync(rule, ct);
             await policies.SaveChangesAsync(ct);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "PolicyCreated", "Succeeded",
+                "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' created policy '{rule.Name}' (priority={rule.Priority}, group={rule.TargetAdGroup}, loginEnroll={rule.AllowLoginScreenEnrollment})."), ct);
             return Results.Created($"/api/v1/admin/policies/{rule.Id}", rule);
         });
 
-        adminSuper.MapPut("/policies/{id:guid}", async (Guid id, PolicyUpsertRequest body, IPolicyRepository policies, CancellationToken ct) =>
+        adminSuper.MapPut("/policies/{id:guid}", async (Guid id, PolicyUpsertRequest body, HttpContext http, IPolicyRepository policies, IAuditLogger audit, CancellationToken ct) =>
         {
             string rawGroup = LogSanitizer.Sanitize(body.TargetAdGroup, 256);
             if (!PolicyEngine.IsValidGroupTarget(rawGroup))
@@ -609,19 +738,52 @@ public static class AdminRoutes
             rule.UpdatedAtUtc = DateTimeOffset.UtcNow;
 
             await policies.SaveChangesAsync(ct);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "PolicyUpdated", "Succeeded",
+                "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' updated policy '{rule.Name}' ({rule.Id:N}, enabled={rule.IsEnabled}, loginEnroll={rule.AllowLoginScreenEnrollment})."), ct);
             return Results.Ok(rule);
         });
 
-        adminSuper.MapDelete("/machines/{id:guid}", async (Guid id, DomainGateDbContext db, CancellationToken ct) =>
+        adminSuper.MapDelete("/machines/{id:guid}", async (Guid id, HttpContext http, DomainGateDbContext db, IAuditLogger audit, CancellationToken ct) =>
         {
             var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == id, ct);
             if (machine is null) return Results.NotFound();
             machine.IsActive = false;
             await db.SaveChangesAsync(ct);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "MachineRevoked", "Revoked",
+                machine.Domain, session.Username, machine.MachineName,
+                http.Connection.RemoteIpAddress?.ToString() ?? "unknown", LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' revoked workstation '{machine.Domain}\\{machine.MachineName}' ({machine.Id:N})."), ct);
             return Results.Ok(new { revoked = true });
         });
 
-        adminSuper.MapPost("/accounts", async (CreateAdminAccountRequest body, DomainGateDbContext db, IPasswordHasher hasher, CancellationToken ct) =>
+        adminSuper.MapGet("/accounts", async (DomainGateDbContext db, CancellationToken ct) =>
+        {
+            var list = await db.AdminAccounts.AsNoTracking()
+                .OrderBy(a => a.Username)
+                .Select(a => new
+                {
+                    a.Id,
+                    a.Username,
+                    a.Role,
+                    a.IsActive,
+                    a.IsMfaEnrolled,
+                    a.LockoutUntilUtc,
+                    a.LastLoginAtUtc,
+                    a.CreatedAtUtc
+                })
+                .ToListAsync(ct);
+            return Results.Ok(list);
+        });
+
+        adminSuper.MapPost("/accounts", async (CreateAdminAccountRequest body, HttpContext http, DomainGateDbContext db, IPasswordHasher hasher, IAuditLogger audit, CancellationToken ct) =>
         {
             var role = body.Role?.Trim();
             if (role is not ("SuperAdmin" or "Operator" or "Auditor"))
@@ -643,8 +805,179 @@ public static class AdminRoutes
             };
             db.AdminAccounts.Add(acct);
             await db.SaveChangesAsync(ct);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "AdminAccountCreated", "Succeeded",
+                "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' created admin account '{acct.Username}' with role '{acct.Role}'."), ct);
             return Results.Created($"/api/v1/admin/accounts/{acct.Id}", new { acct.Id, acct.Username, acct.Role });
         });
+
+        adminSuper.MapPatch("/accounts/{id:guid}", async (
+            Guid id,
+            UpdateAdminAccountRequest body,
+            HttpContext http,
+            DomainGateDbContext db,
+            AdminSessionStore sessions,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            var acct = await db.AdminAccounts.FirstOrDefaultAsync(a => a.Id == id, ct);
+            if (acct is null) return Results.NotFound();
+
+            string? newRole = body.Role?.Trim();
+            if (newRole is not null && newRole is not ("SuperAdmin" or "Operator" or "Auditor"))
+                return Results.BadRequest(new { error = "Role must be SuperAdmin, Operator, or Auditor." });
+
+            bool demotingOrDisablingSuperAdmin =
+                acct.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase) &&
+                acct.IsActive &&
+                ((body.IsActive == false) || (newRole is not null && !newRole.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase)));
+
+            if (demotingOrDisablingSuperAdmin)
+            {
+                int activeSuperCount = await db.AdminAccounts.CountAsync(a => a.IsActive && a.Role == "SuperAdmin" && a.Id != acct.Id, ct);
+                if (activeSuperCount == 0)
+                    return Results.BadRequest(new { error = "Cannot disable or demote the last active SuperAdmin account." });
+            }
+
+            bool revokeSessions = false;
+            if (newRole is not null && !newRole.Equals(acct.Role, StringComparison.OrdinalIgnoreCase))
+            {
+                acct.Role = newRole;
+                revokeSessions = true;
+            }
+            if (body.IsActive.HasValue && body.IsActive.Value != acct.IsActive)
+            {
+                acct.IsActive = body.IsActive.Value;
+                if (!acct.IsActive) revokeSessions = true;
+            }
+            if (body.UnlockAccount == true)
+            {
+                acct.FailedAttempts = 0;
+                acct.LockoutUntilUtc = null;
+            }
+
+            await db.SaveChangesAsync(ct);
+            if (revokeSessions)
+                sessions.RevokeAllForAdmin(acct.Id);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "AdminAccountUpdated", "Succeeded",
+                "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' updated admin '{acct.Username}' (role={acct.Role}, active={acct.IsActive}, sessionsRevoked={revokeSessions})."), ct);
+
+            return Results.Ok(new { acct.Id, acct.Username, acct.Role, acct.IsActive, acct.IsMfaEnrolled, acct.LockoutUntilUtc });
+        });
+
+        adminSuper.MapPost("/accounts/{id:guid}/reset-mfa", async (
+            Guid id,
+            HttpContext http,
+            DomainGateDbContext db,
+            AdminSessionStore sessions,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            var acct = await db.AdminAccounts.FirstOrDefaultAsync(a => a.Id == id, ct);
+            if (acct is null) return Results.NotFound();
+
+            acct.IsMfaEnrolled = false;
+            acct.EncryptedTotpSecretBase64 = null;
+            acct.TotpNonceBase64 = null;
+            acct.TotpTagBase64 = null;
+            acct.TotpLastUsedTimeStep = -1;
+            await db.SaveChangesAsync(ct);
+
+            sessions.RevokeAllForAdmin(acct.Id);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "AdminMfaReset", "Succeeded",
+                "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, "Totp",
+                $"Admin '{session.Username}' reset MFA and revoked active sessions for admin '{acct.Username}'."), ct);
+
+            return Results.Ok(new { acct.Id, acct.Username, mfaReset = true });
+        });
+    }
+
+    private static readonly string[] PrivilegedGroupCnPrefixes =
+    [
+        "CN=Domain Admins,",
+        "CN=Enterprise Admins,",
+        "CN=Schema Admins,",
+        "CN=Administrators,",
+        "CN=Account Operators,",
+        "CN=Backup Operators,",
+        "CN=Server Operators,"
+    ];
+
+    private static readonly string[] PrivilegedWellKnownSids =
+    [
+        "S-1-5-32-544", // Administrators
+        "S-1-5-32-548", // Account Operators
+        "S-1-5-32-549", // Server Operators
+        "S-1-5-32-551"  // Backup Operators
+    ];
+
+    private static readonly string[] PrivilegedDomainRidSuffixes =
+    [
+        "-512", // Domain Admins
+        "-518", // Schema Admins
+        "-519"  // Enterprise Admins
+    ];
+
+    private static bool IsPrivilegedAdUser(AdUserInfo adUser)
+    {
+        foreach (var g in adUser.MemberOfGroups)
+        {
+            if (string.IsNullOrWhiteSpace(g)) continue;
+            string t = g.Trim();
+            if (PrivilegedWellKnownSids.Any(s => t.Equals(s, StringComparison.OrdinalIgnoreCase)))
+                return true;
+            if (t.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) &&
+                PrivilegedDomainRidSuffixes.Any(sfx => t.EndsWith(sfx, StringComparison.OrdinalIgnoreCase)))
+                return true;
+            if (PrivilegedGroupCnPrefixes.Any(p => t.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Enforces least-privilege RBAC for MFA factor management:
+    /// - SuperAdmin may manage any user.
+    /// - Operator may ONLY onboard unenrolled, non-break-glass, non-Tier-0 users (cannot touch already-enrolled or privileged AD accounts).
+    /// </summary>
+    private static async Task<IResult?> EnforceFactorModificationRbacAsync(
+        AdminSessionInfo session,
+        UserAccount user,
+        IActiveDirectoryService adService,
+        CancellationToken ct)
+    {
+        if (session.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        bool alreadyEnrolled =
+            user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) ||
+            user.PushDevices.Any(d => d.IsActive) ||
+            user.RecoveryCodes.Any(r => !r.IsUsed);
+
+        if (alreadyEnrolled)
+            return Results.Problem("Only SuperAdmin may modify or add MFA factors for already-enrolled users.", statusCode: StatusCodes.Status403Forbidden);
+
+        if (user.IsBreakGlass)
+            return Results.Problem("Only SuperAdmin may manage MFA factors for break-glass accounts.", statusCode: StatusCodes.Status403Forbidden);
+
+        var adUser = await adService.ResolveUserAsync(user.Domain, user.SamAccountName, ct);
+        if (adUser is null || !adUser.TokenGroupsResolved || IsPrivilegedAdUser(adUser))
+            return Results.Problem("Only SuperAdmin may manage MFA factors for privileged or unresolved AD accounts.", statusCode: StatusCodes.Status403Forbidden);
+
+        return null;
     }
 
     private static async Task<IResult> VerifyAndUpgradeAdminMfaAsync(

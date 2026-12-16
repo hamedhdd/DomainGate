@@ -73,7 +73,7 @@ public sealed class EnrollmentService
         return user;
     }
 
-    public async Task<TotpEnrollmentProvisionResult> BeginTotpEnrollmentAsync(Guid userId, string label, string issuer = "DomainGate", bool autoConfirm = false, CancellationToken ct = default)
+    public async Task<TotpEnrollmentProvisionResult> BeginTotpEnrollmentAsync(Guid userId, string label, string issuer = "DomainGate", bool autoConfirm = false, CancellationToken ct = default, string? performedByAdmin = null)
     {
         var user = await _users.FindByIdAsync(userId, ct)
             ?? throw new KeyNotFoundException("User not found.");
@@ -106,10 +106,11 @@ public sealed class EnrollmentService
             string escapedIssuer = Uri.EscapeDataString(issuer);
             string uri = $"otpauth://totp/{escapedIssuer}:{accountLabel}?secret={base32}&issuer={escapedIssuer}&algorithm=SHA1&digits=6&period=30";
 
+            string actor = string.IsNullOrWhiteSpace(performedByAdmin) ? "system" : LogSanitizer.NormalizeUsername(performedByAdmin);
             await _audit.WriteAsync(new AuditEventEntry(
                 Guid.NewGuid().ToString("N")[..12], "TotpEnroll", autoConfirm ? "Confirmed" : "Pending",
-                user.Domain, user.SamAccountName, "SERVER", "local", LogonScenario.Unknown, "Totp",
-                $"Created TOTP enrollment {enrollment.Id:N}."), ct);
+                user.Domain, user.SamAccountName, string.IsNullOrWhiteSpace(performedByAdmin) ? "SERVER" : "CONSOLE", actor, LogonScenario.Unknown, "Totp",
+                $"Admin '{actor}' created TOTP enrollment {enrollment.Id:N}."), ct);
 
             return new TotpEnrollmentProvisionResult(enrollment.Id, base32, uri);
         }
@@ -119,7 +120,7 @@ public sealed class EnrollmentService
         }
     }
 
-    public async Task<bool> ConfirmTotpEnrollmentAsync(Guid userId, Guid enrollmentId, string verificationCode, CancellationToken ct = default)
+    public async Task<bool> ConfirmTotpEnrollmentAsync(Guid userId, Guid enrollmentId, string verificationCode, CancellationToken ct = default, string? performedByAdmin = null)
     {
         var user = await _users.FindByIdAsync(userId, ct);
         var enrollment = user?.TotpEnrollments.FirstOrDefault(e => e.Id == enrollmentId && e.IsActive);
@@ -141,10 +142,11 @@ public sealed class EnrollmentService
             enrollment.LastUsedTimeStep = step;
             await _users.SaveChangesAsync(ct);
 
+            string actor = string.IsNullOrWhiteSpace(performedByAdmin) ? "system" : LogSanitizer.NormalizeUsername(performedByAdmin);
             await _audit.WriteAsync(new AuditEventEntry(
                 Guid.NewGuid().ToString("N")[..12], "TotpConfirm", "Succeeded",
-                user.Domain, user.SamAccountName, "SERVER", "local", LogonScenario.Unknown, "Totp",
-                $"Confirmed TOTP enrollment {enrollment.Id:N}."), ct);
+                user.Domain, user.SamAccountName, string.IsNullOrWhiteSpace(performedByAdmin) ? "SERVER" : "CONSOLE", actor, LogonScenario.Unknown, "Totp",
+                $"Admin '{actor}' confirmed TOTP enrollment {enrollment.Id:N}."), ct);
             return true;
         }
         finally
@@ -394,7 +396,7 @@ public sealed class EnrollmentService
         }
     }
 
-    public async Task<IReadOnlyList<string>> GenerateRecoveryCodesAsync(Guid userId, int count = 10, CancellationToken ct = default)
+    public async Task<IReadOnlyList<string>> GenerateRecoveryCodesAsync(Guid userId, int count = 10, CancellationToken ct = default, string? performedByAdmin = null)
     {
         var user = await _users.FindByIdAsync(userId, ct)
             ?? throw new KeyNotFoundException("User not found.");
@@ -423,10 +425,11 @@ public sealed class EnrollmentService
 
         await _users.SaveChangesAsync(ct);
 
+        string actor = string.IsNullOrWhiteSpace(performedByAdmin) ? "system" : LogSanitizer.NormalizeUsername(performedByAdmin);
         await _audit.WriteAsync(new AuditEventEntry(
             Guid.NewGuid().ToString("N")[..12], "RecoveryCodesGenerated", "Succeeded",
-            user.Domain, user.SamAccountName, "SERVER", "local", LogonScenario.Unknown, "RecoveryCode",
-            $"Generated {count} single-use Argon2id-hashed recovery codes."), ct);
+            user.Domain, user.SamAccountName, string.IsNullOrWhiteSpace(performedByAdmin) ? "SERVER" : "CONSOLE", actor, LogonScenario.Unknown, "RecoveryCode",
+            $"Admin '{actor}' generated {count} single-use Argon2id-hashed recovery codes."), ct);
 
         return plaintextCodes;
     }
@@ -435,7 +438,8 @@ public sealed class EnrollmentService
         Guid userId,
         string deviceName,
         string publicKeySpkiPem,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? performedByAdmin = null)
     {
         var user = await _users.FindByIdAsync(userId, ct)
             ?? throw new KeyNotFoundException("User not found.");
@@ -461,10 +465,11 @@ public sealed class EnrollmentService
         user.PushDevices.Add(device);
         await _users.SaveChangesAsync(ct);
 
+        string actor = string.IsNullOrWhiteSpace(performedByAdmin) ? "system" : LogSanitizer.NormalizeUsername(performedByAdmin);
         await _audit.WriteAsync(new AuditEventEntry(
             Guid.NewGuid().ToString("N")[..12], "PushDeviceEnroll", "Succeeded",
-            user.Domain, user.SamAccountName, "SERVER", "local", LogonScenario.Unknown, "Push",
-            $"Enrolled push device '{device.DeviceName}' ({device.Id:N})."), ct);
+            user.Domain, user.SamAccountName, string.IsNullOrWhiteSpace(performedByAdmin) ? "SERVER" : "CONSOLE", actor, LogonScenario.Unknown, "Push",
+            $"Admin '{actor}' enrolled push device '{device.DeviceName}' ({device.Id:N})."), ct);
 
         return (device, bearer);
     }

@@ -2,6 +2,22 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.5.2] - 2026-12-16
+
+### Security
+- **Eliminated Operator MFA Takeover & Removed `autoConfirm` (`AdminRoutes.cs`, `admin.js`):**
+  - Removed `autoConfirm` from `POST /api/v1/admin/users/{id}/totp` (API enrollments always require live 6-digit TOTP confirmation).
+  - Restricted `Operator` accounts to onboarding **unenrolled, non-break-glass, non-privileged** AD users only (`EnforceFactorModificationRbacAsync`). Managing factors/recovery codes/invites for already-enrolled users, break-glass accounts, or Tier-0 AD groups (`Domain Admins`, `Enterprise Admins`, `Schema Admins`, `Administrators`, `Account/Backup/Server Operators`, or unresolved AD/tokenGroups) is strictly **SuperAdmin-only** (`HTTP 403`).
+  - Moved factor revocation (`DELETE /users/{id}/totp/{enrollmentId}` and `DELETE /users/{id}/push-devices/{deviceId}`) to **SuperAdmin-only**.
+- **Full Admin Attribution in Audit Logs (`AdminRoutes.cs`, `EnrollmentAndMachineServices.cs`):** Every mutating admin action (`AdminUserCreated`, `AdminUserUpdated`, `TotpEnroll`, `TotpConfirm`, `TotpRevoked`, `RecoveryCodesGenerated`, `PushDeviceEnroll`, `PushDeviceRevoked`, `MachineRegistered`, `MachineRevoked`, `PolicyCreated`, `PolicyUpdated`, `AdminAccountCreated`, `AdminAccountUpdated`, `AdminMfaReset`) now records the acting admin's username and role.
+- **Admin Lifecycle Management & Live Database Session Re-Validation (`AdminSessionStore.cs`, `AdminRoutes.cs`):**
+  - Added `GET /api/v1/admin/accounts`, `PATCH /api/v1/admin/accounts/{id}` (change role, disable/enable, unlock; prevents disabling/demoting the last active `SuperAdmin`), and `POST /api/v1/admin/accounts/{id}/reset-mfa`.
+  - Updated `AdminAuthEndpointFilter` to re-validate every admin request against `AdminAccounts` in the database and added `AdminSessionStore.RevokeAllForAdmin`, so disabled, role-changed, or MFA-reset admins lose access immediately instead of keeping an 8-hour cached session.
+- **Constant-Time Unknown-Admin Login & Optional Admin CIDR Allowlist (`AdminRoutes.cs`, `AdminSessionStore.cs`, `Program.cs`):**
+  - Executed a dummy Argon2id verification on unknown admin usernames to eliminate username-enumeration timing differences.
+  - Added `AdminNetworkAllowlistMiddleware` (`DomainGate:AdminAllowedCidrs`) to restrict `/api/v1/admin/*` (including `/login`) to management CIDR subnets before lockout logic runs.
+- Added two new security integration tests covering Operator RBAC, `autoConfirm` removal, admin lifecycle & instant session revocation, audit attribution, and CIDR allowlist enforcement (`49/49` `.NET` tests passing).
+
 ## [1.5.1] - 2026-12-16
 
 ### Security

@@ -378,19 +378,59 @@ bool ShowQrEnrollmentModal(
         const int posX = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
         const int posY = workArea.top + ((workArea.bottom - workArea.top) - winH) / 2;
 
-        HWND hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
-            kQrWindowClassName,
-            L"DomainGate 2FA Setup",
-            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
-            posX,
-            posY,
-            winW,
-            winH,
-            hwndOwner,
-            nullptr,
-            hMod,
-            &st);
+        using GetWindowBandFn = BOOL(WINAPI*)(HWND, PDWORD);
+        using CreateWindowInBandFn = HWND(WINAPI*)(
+            DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int,
+            HWND, HMENU, HINSTANCE, LPVOID, DWORD);
+
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        auto pGetWindowBand = hUser32 ? reinterpret_cast<GetWindowBandFn>(GetProcAddress(hUser32, "GetWindowBand")) : nullptr;
+        auto pCreateWindowInBand = hUser32 ? reinterpret_cast<CreateWindowInBandFn>(GetProcAddress(hUser32, "CreateWindowInBand")) : nullptr;
+
+        DWORD targetBand = 0;
+        if (pGetWindowBand && hwndOwner && IsWindow(hwndOwner)) {
+            (void)pGetWindowBand(hwndOwner, &targetBand);
+        }
+
+        const DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+        const DWORD style = WS_POPUP | WS_BORDER | WS_CLIPCHILDREN;
+        HWND hwnd = nullptr;
+
+        // On Windows 10/11/Server 2025, LogonUI.exe runs its XAML CoreWindow in a restricted Z-order band
+        // (ZBID_LOCK / ZBID_ABOVELOCK_UX). Standard CreateWindowExW creates in ZBID_DESKTOP (1), which
+        // either fails with ERROR_ACCESS_DENIED when owned by a higher-band CoreWindow or renders behind it.
+        // Because DomainGateCP.dll runs in-process inside LogonUI.exe, CreateWindowInBand places the QR
+        // dialog in LogonUI's exact Z-order band so it renders crisply above the logon screen.
+        if (pCreateWindowInBand && targetBand > 1) {
+            hwnd = pCreateWindowInBand(
+                exStyle, kQrWindowClassName, L"DomainGate 2FA Setup", style,
+                posX, posY, winW, winH, hwndOwner, nullptr, hMod, &st, targetBand);
+            if (!hwnd) {
+                hwnd = pCreateWindowInBand(
+                    exStyle, kQrWindowClassName, L"DomainGate 2FA Setup", style,
+                    posX, posY, winW, winH, nullptr, nullptr, hMod, &st, targetBand);
+            }
+        }
+        if (!hwnd && pCreateWindowInBand && IsInteractiveLogonHostProcess()) {
+            // Fallback bands for Windows 10/11/Server 2025 LogonUI when owner band wasn't resolved
+            constexpr DWORD kLogonBands[] = { 18 /*ZBID_ABOVELOCK_UX*/, 17 /*ZBID_LOCK*/, 16 /*ZBID_SYSTEM_TOOLS*/, 2 /*ZBID_UIACCESS*/ };
+            for (DWORD b : kLogonBands) {
+                hwnd = pCreateWindowInBand(
+                    exStyle, kQrWindowClassName, L"DomainGate 2FA Setup", style,
+                    posX, posY, winW, winH, nullptr, nullptr, hMod, &st, b);
+                if (hwnd) break;
+            }
+        }
+        if (!hwnd) {
+            hwnd = CreateWindowExW(
+                exStyle, kQrWindowClassName, L"DomainGate 2FA Setup", style,
+                posX, posY, winW, winH, hwndOwner, nullptr, hMod, &st);
+        }
+        if (!hwnd && hwndOwner) {
+            hwnd = CreateWindowExW(
+                exStyle, kQrWindowClassName, L"DomainGate 2FA Setup", style,
+                posX, posY, winW, winH, nullptr, nullptr, hMod, &st);
+        }
 
         if (!hwnd) {
             return false;

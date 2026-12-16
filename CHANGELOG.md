@@ -2,6 +2,13 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.5.7] - 2026-12-16
+
+### Fixed
+- **Winlogon Z-Order Band Placement for First-Login QR Modal (`QrModalWindow.cpp`):**
+  - On Windows 10/11/Server 2025, `LogonUI.exe` hosts its XAML `CoreWindow` in a restricted Z-order band (`ZBID_ABOVELOCK_UX` / `ZBID_LOCK`). Standard `CreateWindowExW` always creates windows in `ZBID_DESKTOP` (band 1), which either fails with `ERROR_ACCESS_DENIED` when owned by a higher-band `CoreWindow` or renders behind LogonUI.
+  - Resolved `GetWindowBand` and `CreateWindowInBand` dynamically from `user32.dll` inside `LogonUI.exe` so the QR enrollment dialog is created in `LogonUI.exe`'s exact Z-order band (with ordered fallback through `ZBID_ABOVELOCK_UX`, `ZBID_LOCK`, `ZBID_SYSTEM_TOOLS`, `ZBID_UIACCESS`, and `CreateWindowExW` for CredUI/UAC).
+
 ## [1.5.6] - 2026-12-16
 
 ### Fixed

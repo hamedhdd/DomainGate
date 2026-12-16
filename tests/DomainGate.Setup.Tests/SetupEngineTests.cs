@@ -895,7 +895,8 @@ public sealed class SetupEngineTests : IDisposable
             "DomainGateCrashSvc",
             @"NT SERVICE\DomainGateAuthServer",
             Path.Combine(liveInstall, "DomainGate.Server.exe"),
-            1);
+            1,
+            "delayed-auto");
 
         // First StartAndVerifyRunningAsync (new crashing binary) succeeds boot, then health-check fails -> rollback stops, restores, and restarts (2nd start succeeds)
         var lifecycle = new FakeServiceLifecycle(
@@ -944,14 +945,14 @@ public sealed class SetupEngineTests : IDisposable
         int idxDisableRecovery = scCalls.FindLastIndex(c => c.StartsWith("failure DomainGateCrashSvc reset= 0 actions=", StringComparison.Ordinal));
         int idxDisableStart = scCalls.FindIndex(c => c == "config DomainGateCrashSvc start= disabled");
         int idxRestorePrevAcct = scCalls.FindIndex(c => c.Contains(@"NT SERVICE\DomainGateAuthServer", StringComparison.Ordinal));
-        int idxReenableStart = scCalls.FindIndex(c => c == "config DomainGateCrashSvc start= auto");
+        int idxReenableStart = scCalls.FindIndex(c => c == "config DomainGateCrashSvc start= delayed-auto");
         int idxReenableRecovery = scCalls.FindLastIndex(c => c.StartsWith("failure DomainGateCrashSvc reset= 86400 actions= restart/5000", StringComparison.Ordinal));
 
         Assert.True(idxDisableRecovery >= 0, "Expected rollback to disarm SCM failure actions");
         Assert.True(idxDisableStart > idxDisableRecovery, "Expected rollback to set start= disabled after disarming failure actions");
         Assert.True(idxRestorePrevAcct > idxDisableStart, "Expected previous service account restore after disabling start");
-        Assert.True(idxReenableStart > idxRestorePrevAcct, "Expected start= auto re-enabled after restoring previous service account");
-        Assert.True(idxReenableRecovery > idxReenableStart, "Expected SCM failure recovery re-armed after start= auto");
+        Assert.True(idxReenableStart > idxRestorePrevAcct, "Expected previous start= delayed-auto re-enabled after restoring previous service account");
+        Assert.True(idxReenableRecovery > idxReenableStart, "Expected SCM failure recovery re-armed after start= delayed-auto");
 
         // Original binary and config restored cleanly
         RestoreOwnerAccessRecursive(liveInstall);

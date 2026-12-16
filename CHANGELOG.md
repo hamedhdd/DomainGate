@@ -2,6 +2,22 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.5.1] - 2026-12-16
+
+### Security
+- **Eliminated TOFU / Passwordless MFA Takeover on Login-Screen Enrollment (`Entities.cs`, `PolicyEngine.cs`, `EnrollmentAndMachineServices.cs`, `EndpointAuthRoutes.cs`, `AdminRoutes.cs`, `DatabaseInitializer.cs`, `DomainGateCredential.cpp`):**
+  - Made login-screen QR enrollment strictly **opt-in per policy rule (`DomainPolicyRule.AllowLoginScreenEnrollment`, default `false`)** with automatic idempotent SQLite schema migration on startup.
+  - Gated `/api/v1/auth/enroll/totp/begin` and `/confirm` on a **time-limited, single-use, Argon2id-hashed per-user invitation code** (`XXXXX-XXXXX`, 24h default TTL, auto-burned after 5 failed attempts) issued out-of-band by an admin (`POST /api/v1/admin/users/{id}/login-enrollment-invite`). Neither a stolen AD password alone nor a compromised workstation API+HMAC key can enroll an unenrolled user without the admin-issued invite code.
+  - Emits a high-visibility security audit alert (`SecurityAlert_LoginScreenMfaEnrolled` in DB + `LogWarning` in structured logs/Event Log) whenever login-screen enrollment completes.
+- **Restricted RDP Password Pre-Check Deferral Strictly to NLA-Enforced Hosts (`DomainGateCredential.cpp`):**
+  - Added `IsRdpNlaEnforcedOnHost()` checking GPO (`HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\UserAuthentication`) and local `RDP-Tcp\UserAuthentication == 1`; `CanDeferPasswordVerifyToLsa()` now fails closed (`false`) on any non-NLA host.
+  - Prohibited initiating **Send Push Approval** (`CommandLinkClicked`) or **Login-Screen Enrollment** (`EnrollRequired`) while the password is still unverified locally (`deferPwdToLsa`); the Credential Provider reveals `FID_PASSWORD` to force local `LogonUserW` verification before Push or Enrollment.
+- **Hardened `/api/v1/admin/ad/users` RBAC & Error Handling (`AdminRoutes.cs`):** Restricted directory enumeration to `SuperAdmin` and `Operator` roles (blocking read-only `Auditor` accounts with `HTTP 403`) and replaced raw exception messages with a generic `502` response while logging details server-side.
+
+### Fixed
+- **Preserved Previous Service Start Type on Upgrade Rollback (`ISetupServices.cs`, `WindowsSecurityHelpers.cs`, `SetupOrchestrator.cs`, `Install-DomainGateDC.ps1`):** Snapshots pre-upgrade `Start` + `DelayedAutostart` (`delayed-auto`, `auto`, `demand`, `disabled`) and restores the exact previous start type during rollback instead of hardcoding `start= auto`.
+- Extended `EndToEndAuthApiTests.cs` and `SetupEngineTests.cs` to cover opt-in policy enforcement, per-user invite verification & burning, `SecurityAlert_LoginScreenMfaEnrolled` audit emission, `Auditor` `403` on `/admin/ad/users`, and `delayed-auto` rollback restoration (`47/47` `.NET` tests + all native COM harness checks passing).
+
 ## [1.5.0] - 2026-12-16
 
 ### Added

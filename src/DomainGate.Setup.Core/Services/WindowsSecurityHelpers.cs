@@ -232,7 +232,17 @@ public sealed class WindowsServiceLifecycle(IProcessRunner runner) : IWindowsSer
             string? account = svcKey.GetValue("ObjectName")?.ToString();
             string? binPath = svcKey.GetValue("ImagePath")?.ToString();
             int? sidType = svcKey.GetValue("ServiceSidType") is int st ? st : null;
-            return new ServiceConfigSnapshot(serviceName, account, binPath, sidType);
+            int? startVal = svcKey.GetValue("Start") is int sv ? sv : null;
+            int delayedVal = svcKey.GetValue("DelayedAutostart") is int dv ? dv : 0;
+            string? startType = startVal switch
+            {
+                2 when delayedVal == 1 => "delayed-auto",
+                2 => "auto",
+                3 => "demand",
+                4 => "disabled",
+                _ => null
+            };
+            return new ServiceConfigSnapshot(serviceName, account, binPath, sidType, startType);
         }
         catch
         {

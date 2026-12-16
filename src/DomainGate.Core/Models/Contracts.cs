@@ -36,7 +36,8 @@ public sealed record PolicyEvaluationResult(
     AuthCompletionMode CompletionMode,
     IReadOnlyList<MfaFactorType> AvailableFactors,
     string? MatchedRuleName,
-    string Message);
+    string Message,
+    bool LoginEnrollmentEligible = false);
 
 public sealed record MfaVerificationRequest(
     string Domain,

@@ -15,9 +15,19 @@ public sealed class UserAccount
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastAuthenticatedAtUtc { get; set; }
 
+    // Time-limited, single-use, Argon2id-hashed invitation code issued by an admin for first-time login-screen QR enrollment.
+    public string? LoginEnrollmentCodeHash { get; set; }
+    public DateTimeOffset? LoginEnrollmentCodeExpiresAtUtc { get; set; }
+    public int LoginEnrollmentFailedAttempts { get; set; }
+
     public ICollection<TotpEnrollment> TotpEnrollments { get; set; } = [];
     public ICollection<PushDevice> PushDevices { get; set; } = [];
     public ICollection<RecoveryCode> RecoveryCodes { get; set; } = [];
+
+    public bool HasActiveLoginEnrollmentInvite(DateTimeOffset utcNow) =>
+        !string.IsNullOrWhiteSpace(LoginEnrollmentCodeHash)
+        && LoginEnrollmentCodeExpiresAtUtc is not null
+        && LoginEnrollmentCodeExpiresAtUtc > utcNow;
 }
 
 public sealed class TotpEnrollment
@@ -117,6 +127,11 @@ public sealed class DomainPolicyRule
     public bool RequireForRdp { get; set; } = true;
     public bool RequireForUac { get; set; } = true;
     public bool AllowUnenrolledGrace { get; set; }
+    /// <summary>
+    /// Opt-in per policy rule (default false): permits first-time QR enrollment on the Windows/RDP logon screen
+    /// ONLY when the user also holds a valid, time-limited, single-use invitation code issued by an admin.
+    /// </summary>
+    public bool AllowLoginScreenEnrollment { get; set; }
     public bool BypassBreakGlass { get; set; } = true;
     public FailBehavior FailBehavior { get; set; } = FailBehavior.FailClosed;
     public bool IsEnabled { get; set; } = true;

@@ -273,12 +273,15 @@ public sealed class SetupOrchestrator
                 }
                 finally
                 {
-                    // 5. Re-enable service startup & SCM crash recovery, then ALWAYS attempt to restart the previous service
+                    // 5. Re-enable previous service start type (preserving delayed-auto/demand/etc.) & SCM crash recovery, then restart
+                    string restoredStartType = !string.IsNullOrWhiteSpace(_rollbackContext?.PreviousServiceSnapshot?.StartType)
+                        ? _rollbackContext!.PreviousServiceSnapshot!.StartType!
+                        : "auto";
                     if (_rollbackRunner is not null)
                     {
                         try
                         {
-                            await _rollbackRunner.RunAsync("sc.exe", ["config", options.ServiceName, "start=", "auto"], rct);
+                            await _rollbackRunner.RunAsync("sc.exe", ["config", options.ServiceName, "start=", restoredStartType], rct);
                             await _rollbackRunner.RunAsync("sc.exe", ["failure", options.ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/30000"], rct);
                         }
                         catch (Exception ex)

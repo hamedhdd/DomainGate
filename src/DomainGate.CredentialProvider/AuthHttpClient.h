@@ -14,6 +14,7 @@ struct PolicyResponse {
     bool supportsTotp = false;
     bool supportsPush = false;
     bool supportsRecovery = false;
+    bool loginEnrollmentEligible = false;
 };
 
 struct VerifyResponse {
@@ -100,6 +101,7 @@ public:
     EnrollBeginResponse BeginTotpEnrollment(
         const std::wstring& domain,
         const std::wstring& username,
+        const SecureWString& enrollmentCode,
         const std::wstring& scenario) const noexcept;
 
     EnrollConfirmResponse ConfirmTotpEnrollment(

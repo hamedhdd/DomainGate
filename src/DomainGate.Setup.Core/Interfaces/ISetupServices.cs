@@ -40,7 +40,8 @@ public sealed record ServiceConfigSnapshot(
     string ServiceName,
     string? ServiceAccount,
     string? BinPath,
-    int? ServiceSidType);
+    int? ServiceSidType,
+    string? StartType = null);
 
 public interface IWindowsServiceLifecycle
 {

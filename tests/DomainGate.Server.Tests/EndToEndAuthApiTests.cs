@@ -426,7 +426,7 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Admin_Ad_User_Search_And_First_Login_Qr_Enrollment_Work_End_To_End()
+    public async Task Admin_Ad_User_Search_And_Invite_Gated_Login_Screen_Enrollment_Work_End_To_End()
     {
         // 1. Admin logs in + completes MFA, queries live AD directory picker, and verifies typo/wrong-domain rejection
         await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
@@ -439,6 +439,21 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             var users = searchDoc.RootElement.GetProperty("users");
             Assert.True(users.GetArrayLength() >= 1);
             Assert.Equal("bob", users[0].GetProperty("samAccountName").GetString());
+        }
+
+        // Verify read-only Auditor role is blocked (403) from enumerating Active Directory via /admin/ad/users
+        using (var createAud = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/accounts")
+        {
+            Content = JsonContent.Create(new { username = "ad_auditor", password = "Auditor-Strong-Password!26", role = "Auditor" })
+        })
+        {
+            createAud.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Created, (await _client.SendAsync(createAud)).StatusCode);
+        }
+        using (var audClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true }))
+        {
+            await CompleteAdminLoginAndMfaEnrollAsync(audClient, "ad_auditor", "Auditor-Strong-Password!26");
+            Assert.Equal(HttpStatusCode.Forbidden, (await audClient.GetAsync("/api/v1/admin/ad/users")).StatusCode);
         }
 
         // Reject wrong domain & non-existent AD user
@@ -459,7 +474,7 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             Assert.Equal(HttpStatusCode.BadRequest, (await _client.SendAsync(badUser)).StatusCode);
         }
 
-        // Register workstation + add bob (unenrolled -> will enroll on first Windows/RDP login)
+        // Register workstation + add bob (unenrolled)
         string machineKey, hmacKey;
         using (var scope = _factory.Services.CreateScope())
         {
@@ -469,27 +484,85 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             hmacKey = reg.HmacSecretBase64;
         }
 
+        Guid bobId;
         using (var addBob = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/users")
         {
             Content = JsonContent.Create(new { domain = "CORP", samAccountName = "bob", displayName = "Bob Example", isBreakGlass = false })
         })
         {
             addBob.Headers.Add("X-DomainGate-Csrf", "1");
-            Assert.Equal(HttpStatusCode.Created, (await _client.SendAsync(addBob)).StatusCode);
+            var addRes = await _client.SendAsync(addBob);
+            Assert.Equal(HttpStatusCode.Created, addRes.StatusCode);
+            using var addDoc = JsonDocument.Parse(await addRes.Content.ReadAsStringAsync());
+            bobId = addDoc.RootElement.GetProperty("id").GetGuid();
         }
 
-        // 2. First login: /policy returns EnrollRequired -> /enroll/totp/begin issues QR matrix + secret
-        using var polReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", machineKey, hmacKey,
-            new { domain = "CORP", username = "bob", scenario = "RemoteDesktop" });
-        var polRes = await _client.SendAsync(polReq);
-        Assert.Equal(HttpStatusCode.OK, polRes.StatusCode);
-        using (var polDoc = JsonDocument.Parse(await polRes.Content.ReadAsStringAsync()))
+        // 2. Default policy has AllowLoginScreenEnrollment=false -> /policy reports loginEnrollmentEligible=false & /begin returns 403!
+        using (var polDefault = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", machineKey, hmacKey,
+            new { domain = "CORP", username = "bob", scenario = "RemoteDesktop" }))
         {
+            using var polDoc = JsonDocument.Parse(await (await _client.SendAsync(polDefault)).Content.ReadAsStringAsync());
             Assert.Equal("EnrollRequired", polDoc.RootElement.GetProperty("decision").GetString());
+            Assert.False(polDoc.RootElement.GetProperty("loginEnrollmentEligible").GetBoolean());
+        }
+        using (var beginBlocked = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/enroll/totp/begin", machineKey, hmacKey,
+            new { domain = "CORP", username = "bob", enrollmentCode = "AAAAA-BBBBB", scenario = "RemoteDesktop" }))
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, (await _client.SendAsync(beginBlocked)).StatusCode);
+        }
+
+        // 3. Opt-in policy rule with AllowLoginScreenEnrollment=true -> STILL blocked (403) until admin issues per-user invite!
+        using (var optInPol = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/policies")
+        {
+            Content = JsonContent.Create(new
+            {
+                name = "Opt-In Login QR", priority = 10, targetAdGroup = "*", requireForLogon = true,
+                requireForUnlock = true, requireForRdp = true, requireForUac = true,
+                allowUnenrolledGrace = false, bypassBreakGlass = true, failBehavior = "FailClosed",
+                isEnabled = true, allowLoginScreenEnrollment = true
+            })
+        })
+        {
+            optInPol.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Created, (await _client.SendAsync(optInPol)).StatusCode);
+        }
+        using (var beginNoInvite = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/enroll/totp/begin", machineKey, hmacKey,
+            new { domain = "CORP", username = "bob", enrollmentCode = "AAAAA-BBBBB", scenario = "RemoteDesktop" }))
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, (await _client.SendAsync(beginNoInvite)).StatusCode);
+        }
+
+        // 4. Admin issues one-time login-screen QR invite -> wrong invite code rejected (401); valid invite returns QR matrix!
+        string inviteCode;
+        using (var issueReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{bobId}/login-enrollment-invite")
+        {
+            Content = JsonContent.Create(new { ttlHours = 24 })
+        })
+        {
+            issueReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var issueRes = await _client.SendAsync(issueReq);
+            Assert.Equal(HttpStatusCode.OK, issueRes.StatusCode);
+            using var issueDoc = JsonDocument.Parse(await issueRes.Content.ReadAsStringAsync());
+            inviteCode = issueDoc.RootElement.GetProperty("inviteCode").GetString()!;
+            Assert.Contains("-", inviteCode);
+        }
+
+        using (var polReady = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", machineKey, hmacKey,
+            new { domain = "CORP", username = "bob", scenario = "RemoteDesktop" }))
+        {
+            using var polDoc = JsonDocument.Parse(await (await _client.SendAsync(polReady)).Content.ReadAsStringAsync());
+            Assert.Equal("EnrollRequired", polDoc.RootElement.GetProperty("decision").GetString());
+            Assert.True(polDoc.RootElement.GetProperty("loginEnrollmentEligible").GetBoolean());
+        }
+
+        using (var badInvite = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/enroll/totp/begin", machineKey, hmacKey,
+            new { domain = "CORP", username = "bob", enrollmentCode = "WRONG-CODE1", scenario = "RemoteDesktop" }))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(badInvite)).StatusCode);
         }
 
         using var beginReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/enroll/totp/begin", machineKey, hmacKey,
-            new { domain = "CORP", username = "bob", scenario = "RemoteDesktop" });
+            new { domain = "CORP", username = "bob", enrollmentCode = inviteCode, scenario = "RemoteDesktop" });
         var beginRes = await _client.SendAsync(beginReq);
         Assert.Equal(HttpStatusCode.OK, beginRes.StatusCode);
         using var beginDoc = JsonDocument.Parse(await beginRes.Content.ReadAsStringAsync());
@@ -507,7 +580,7 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             new { domain = "CORP", username = "bob", enrollmentId, code = "000000", scenario = "RemoteDesktop" });
         Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(badConf)).StatusCode);
 
-        // Valid live 6-digit TOTP code -> 200 + single-use decisionToken
+        // Valid live 6-digit TOTP code -> 200 + single-use decisionToken + consumes invite + writes SecurityAlert audit!
         string liveCode = new TotpAlgorithm().ComputeCode(Base32Encoder.Decode(base32), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
         using var okConf = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/enroll/totp/confirm", machineKey, hmacKey,
             new { domain = "CORP", username = "bob", enrollmentId, code = liveCode, scenario = "RemoteDesktop" });
@@ -524,7 +597,11 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             new { domain = "CORP", username = "bob", scenario = "RemoteDesktop", decisionToken });
         Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(c2)).StatusCode);
 
-        // 3. Subsequent login: policy is now RequireMfa, and /enroll/totp/begin MUST be rejected (403 Forbidden)!
+        // Verify SecurityAlert audit event was recorded
+        var auditText = await (await _client.GetAsync("/api/v1/admin/audit?username=bob")).Content.ReadAsStringAsync();
+        Assert.Contains("SecurityAlert_LoginScreenMfaEnrolled", auditText);
+
+        // 5. Subsequent login: policy is now RequireMfa, and /enroll/totp/begin MUST be rejected (403 Forbidden)!
         using var polAfter = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", machineKey, hmacKey,
             new { domain = "CORP", username = "bob", scenario = "RemoteDesktop" });
         using (var polAfterDoc = JsonDocument.Parse(await (await _client.SendAsync(polAfter)).Content.ReadAsStringAsync()))
@@ -533,7 +610,7 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         }
 
         using var reEnroll = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/enroll/totp/begin", machineKey, hmacKey,
-            new { domain = "CORP", username = "bob", scenario = "RemoteDesktop" });
+            new { domain = "CORP", username = "bob", enrollmentCode = inviteCode, scenario = "RemoteDesktop" });
         Assert.Equal(HttpStatusCode.Forbidden, (await _client.SendAsync(reEnroll)).StatusCode);
     }
 }

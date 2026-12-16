@@ -91,6 +91,37 @@ std::wstring FormatBase32Groups(const std::wstring& secret) {
     }
     return out;
 }
+
+/// Returns true ONLY when this host enforces RDP Network Level Authentication (UserAuthentication == 1)
+/// via Group Policy or the local RDP-Tcp listener. Fail-closed (false) if unset, 0, or unreadable.
+bool IsRdpNlaEnforcedOnHost() noexcept {
+    auto readDword = [](const wchar_t* subKey, const wchar_t* valueName, DWORD& outVal) noexcept -> bool {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+            return false;
+        }
+        DWORD type = 0;
+        DWORD cb = sizeof(DWORD);
+        DWORD val = 0;
+        LONG rc = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<BYTE*>(&val), &cb);
+        RegCloseKey(hKey);
+        if (rc == ERROR_SUCCESS && type == REG_DWORD) {
+            outVal = val;
+            return true;
+        }
+        return false;
+    };
+
+    DWORD val = 0;
+    // GPO overrides local RDP-Tcp setting when present
+    if (readDword(L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", L"UserAuthentication", val)) {
+        return val == 1;
+    }
+    if (readDword(L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp", L"UserAuthentication", val)) {
+        return val == 1;
+    }
+    return false;
+}
 } // namespace
 
 DomainGateCredential::DomainGateCredential(
@@ -397,7 +428,27 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
             return S_OK;
         }
 
-        if (!skipPwd && !deferPwdToLsa && !VerifyWindowsPassword(domain, user, pwdCopy)) {
+        // SECURITY: Never send a Push notification while the password has not been locally verified via LogonUserW.
+        // If an opaque CredProtect blob could not be decrypted in LogonUI, reveal the password field or let the user use TOTP.
+        if (!skipPwd && deferPwdToLsa) {
+            ICredentialProviderCredentialEvents* ev = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _remotePreAuthOnly = false;
+                _remotePasswordIsCredProtected = false;
+                ev = _events;
+                if (ev) ev->AddRef();
+            }
+            if (ev) {
+                ev->SetFieldState(this, FID_PASSWORD, CPFS_DISPLAY_IN_SELECTED_TILE);
+                ev->SetFieldInteractiveState(this, FID_PASSWORD, CPFIS_FOCUSED);
+                ev->Release();
+            }
+            UpdateStatusText(L"Enter your password to send a Push approval, or enter a 6-digit TOTP code.", myGen);
+            return S_OK;
+        }
+
+        if (!skipPwd && !VerifyWindowsPassword(domain, user, pwdCopy)) {
             UpdateStatusText(L"Invalid username or password.", myGen);
             return S_OK;
         }
@@ -634,10 +685,43 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             } else if (policy.decision == L"Bypass") {
                 mfaSatisfied = true;
             } else if (policy.decision == L"EnrollRequired") {
-                // First-time in-login-screen QR code enrollment: AD password is already verified (Step 1 / CredSSP).
-                EnrollBeginResponse eb = client.BeginTotpEnrollment(domain, user, scenario);
+                if (!policy.loginEnrollmentEligible) {
+                    if (ppszOptionalStatusText) AllocCoTaskString(policy.message.empty() ? L"MFA enrollment is required before login." : policy.message, ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                    return S_OK;
+                }
+
+                // SECURITY: Never initiate login-screen enrollment while the password is still unverified locally.
+                if (!skipPwd && deferPwdToLsa) {
+                    ICredentialProviderCredentialEvents* ev = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(_mutex);
+                        _remotePreAuthOnly = false;
+                        _remotePasswordIsCredProtected = false;
+                        ev = _events;
+                        if (ev) ev->AddRef();
+                    }
+                    if (ev) {
+                        ev->SetFieldState(this, FID_PASSWORD, CPFS_DISPLAY_IN_SELECTED_TILE);
+                        ev->SetFieldInteractiveState(this, FID_PASSWORD, CPFIS_FOCUSED);
+                        ev->Release();
+                    }
+                    if (ppszOptionalStatusText) AllocCoTaskString(L"First-time 2FA setup requires verifying your password. Enter your password and IT enrollment invite code.", ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_WARNING;
+                    return S_OK;
+                }
+
+                if (mfaCode.empty()) {
+                    UpdateStatusText(L"First-time 2FA setup: Enter the one-time enrollment invite code from IT in the code box, then press Enter.");
+                    if (ppszOptionalStatusText) AllocCoTaskString(L"Enter your one-time IT enrollment invite code to display your setup QR code.", ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_WARNING;
+                    return S_OK;
+                }
+
+                // First-time in-login-screen QR enrollment: requires verified AD password + policy opt-in + admin-issued one-time invite code.
+                EnrollBeginResponse eb = client.BeginTotpEnrollment(domain, user, mfaCode, scenario);
                 if (eb.networkUnreachable || !eb.succeeded || eb.enrollmentId.empty()) {
-                    if (ppszOptionalStatusText) AllocCoTaskString(eb.message.empty() ? L"MFA enrollment is required before login." : eb.message, ppszOptionalStatusText);
+                    if (ppszOptionalStatusText) AllocCoTaskString(eb.message.empty() ? L"Invalid or expired enrollment invite code." : eb.message, ppszOptionalStatusText);
                     if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
                     return S_OK;
                 }
@@ -864,7 +948,9 @@ bool DomainGateCredential::CanDeferPasswordVerifyToLsa() const noexcept {
 #ifdef DOMAINGATE_ENABLE_TEST_HOOKS
     return true;
 #else
-    return GetSystemMetrics(SM_REMOTESESSION) != 0;
+    // Deferring LogonUserW pre-check to LSASS is strictly restricted to remote sessions
+    // on hosts where RDP NLA (UserAuthentication=1) is enforced so CredSSP already verified the password.
+    return (GetSystemMetrics(SM_REMOTESESSION) != 0) && IsRdpNlaEnforcedOnHost();
 #endif
 }
 

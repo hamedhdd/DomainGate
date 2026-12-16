@@ -14,7 +14,7 @@ public static class EndpointAuthRoutes
     public sealed record VerifyHttpRequest(string Domain, string Username, MfaFactorType Factor, string Code, LogonScenario Scenario);
     public sealed record PushInitiateHttpRequest(string Domain, string Username, LogonScenario Scenario);
     public sealed record ConsumeDecisionHttpRequest(string Domain, string Username, LogonScenario Scenario, string DecisionToken);
-    public sealed record EnrollBeginHttpRequest(string Domain, string Username, LogonScenario Scenario);
+    public sealed record EnrollBeginHttpRequest(string Domain, string Username, string EnrollmentCode, LogonScenario Scenario);
     public sealed record EnrollConfirmHttpRequest(string Domain, string Username, Guid EnrollmentId, string Code, LogonScenario Scenario);
     public sealed record PkinitHttpRequest(string Domain, string Username, string UserPrincipalName, string CsrDerBase64);
 
@@ -24,7 +24,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "1.5.0",
+            version = "1.5.1",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -59,6 +59,7 @@ public static class EndpointAuthRoutes
                 completionMode = result.CompletionMode.ToString(),
                 availableFactors = result.AvailableFactors.Select(f => f.ToString()).ToArray(),
                 matchedRule = result.MatchedRuleName,
+                loginEnrollmentEligible = result.LoginEnrollmentEligible,
                 message = result.Message,
                 correlationId
             });
@@ -207,19 +208,19 @@ public static class EndpointAuthRoutes
             return Results.Ok(new { consumed = true, correlationId });
         });
 
-        // First-time in-login-screen TOTP QR enrollment (strictly gated on PolicyDecision.EnrollRequired + authenticated workstation)
+        // First-time in-login-screen TOTP QR enrollment: strictly gated on opt-in policy rule (AllowLoginScreenEnrollment=true)
+        // AND a valid, unexpired, single-use, Argon2id-hashed per-user invitation code issued by an admin.
         auth.MapPost("/enroll/totp/begin", async (
             EnrollBeginHttpRequest body,
             HttpContext http,
             IPolicyEngine policyEngine,
-            IActiveDirectoryService adService,
             IDomainCanonicalizer canonicalizer,
             EnrollmentService enrollmentService,
             IRateLimiter rateLimiter,
             CancellationToken ct) =>
         {
-            if (string.IsNullOrWhiteSpace(body.Username))
-                return Results.BadRequest(new { succeeded = false, message = "Username is required." });
+            if (string.IsNullOrWhiteSpace(body.Username) || string.IsNullOrWhiteSpace(body.EnrollmentCode))
+                return Results.BadRequest(new { succeeded = false, message = "Username and enrollment invite code are required." });
 
             var machine = (RegisteredMachine)http.Items["AuthenticatedMachine"]!;
             var correlationId = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
@@ -232,27 +233,16 @@ public static class EndpointAuthRoutes
             if (!rlUser.Allowed || !rlMach.Allowed)
                 return Results.Json(new { succeeded = false, message = "Too many enrollment attempts. Please wait and try again.", correlationId }, statusCode: StatusCodes.Status429TooManyRequests);
 
-            // Re-evaluate policy server-side: ONLY unenrolled users subject to EnrollRequired may enroll from the login screen.
+            // Re-evaluate policy server-side: requires EnrollRequired + policy AllowLoginScreenEnrollment=true + active admin invite.
             var policy = await policyEngine.EvaluateAsync(new PolicyEvaluationRequest(
                 domain, normUser, machine.MachineName, clientIp, body.Scenario, correlationId), ct);
 
-            if (policy.Decision != PolicyDecision.EnrollRequired)
+            if (policy.Decision != PolicyDecision.EnrollRequired || !policy.LoginEnrollmentEligible)
             {
                 return Results.Json(new
                 {
                     succeeded = false,
-                    message = "First-time enrollment is not permitted for this account.",
-                    correlationId
-                }, statusCode: StatusCodes.Status403Forbidden);
-            }
-
-            var adUser = await adService.ResolveUserAsync(domain, normUser, ct);
-            if (adUser is null || !adUser.IsEnabled)
-            {
-                return Results.Json(new
-                {
-                    succeeded = false,
-                    message = "Account is not active in Active Directory.",
+                    message = "Login-screen enrollment is not enabled or no active admin invite exists for this account.",
                     correlationId
                 }, statusCode: StatusCodes.Status403Forbidden);
             }
@@ -260,7 +250,7 @@ public static class EndpointAuthRoutes
             try
             {
                 var prov = await enrollmentService.BeginLoginScreenTotpEnrollmentAsync(
-                    domain, adUser.SamAccountName, adUser.DisplayName, adUser.UserPrincipalName,
+                    domain, normUser, body.EnrollmentCode,
                     machine.MachineName, clientIp, body.Scenario, correlationId, ct);
 
                 using var qrGen = new QRCodeGenerator();
@@ -286,6 +276,10 @@ public static class EndpointAuthRoutes
                     correlationId
                 });
             }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Results.Json(new { succeeded = false, message = ex.Message, correlationId }, statusCode: StatusCodes.Status401Unauthorized);
+            }
             catch (InvalidOperationException ex)
             {
                 return Results.Json(new { succeeded = false, message = ex.Message, correlationId }, statusCode: StatusCodes.Status403Forbidden);
@@ -300,6 +294,7 @@ public static class EndpointAuthRoutes
             EnrollmentService enrollmentService,
             IDecisionTokenService decisionTokens,
             IRateLimiter rateLimiter,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(body.Username) || body.EnrollmentId == Guid.Empty || string.IsNullOrWhiteSpace(body.Code))
@@ -318,12 +313,12 @@ public static class EndpointAuthRoutes
             var policy = await policyEngine.EvaluateAsync(new PolicyEvaluationRequest(
                 domain, normUser, machine.MachineName, clientIp, body.Scenario, correlationId), ct);
 
-            if (policy.Decision != PolicyDecision.EnrollRequired)
+            if (policy.Decision != PolicyDecision.EnrollRequired || !policy.LoginEnrollmentEligible)
             {
                 return Results.Json(new
                 {
                     succeeded = false,
-                    message = "Account is not eligible for first-time enrollment confirmation.",
+                    message = "Account is not eligible for login-screen enrollment confirmation.",
                     correlationId
                 }, statusCode: StatusCodes.Status403Forbidden);
             }
@@ -341,6 +336,10 @@ public static class EndpointAuthRoutes
                     correlationId
                 }, statusCode: StatusCodes.Status401Unauthorized);
             }
+
+            loggerFactory.CreateLogger("DomainGate.SecurityAlert").LogWarning(
+                "SECURITY ALERT [{CorrelationId}]: First-time login-screen TOTP enrollment completed for {Domain}\\{User} on {Machine} ({Scenario}, IP {ClientIp}).",
+                correlationId, domain, normUser, machine.MachineName, body.Scenario, clientIp);
 
             var (token, expiresUtc) = decisionTokens.IssueDecisionToken(
                 domain, normUser, machine.MachineName, body.Scenario, MfaFactorType.Totp);

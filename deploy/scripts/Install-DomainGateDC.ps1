@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  DomainGate v1.5.0 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
+  DomainGate v1.5.1 — Domain Controller & Active Directory Installation Wizard (PowerShell / Server Core)
 .DESCRIPTION
   Interactive or unattended setup wizard for Windows Server Core and Windows Server Desktop Experience.
   Automates AD domain detection, optional gMSA provisioning, LDAPS (636) pre-flight testing,
@@ -269,7 +269,7 @@ if (-not $ServiceAccount) {
 if (-not $ServerSourceDir) {
     $candidates = @(
         (Join-Path $repoRoot 'server'),
-        (Join-Path $repoRoot 'out\publish\server-1.5.0'),
+        (Join-Path $repoRoot 'out\publish\server-1.5.1'),
         (Join-Path $repoRoot 'out\publish\server-1.3.12'),
         (Join-Path $repoRoot 'out\publish\server-1.3.11'),
         (Join-Path $repoRoot 'out\publish\server-1.3.10'),
@@ -614,6 +614,7 @@ if ($DryRun) {
     $prevSvcAccount = $null
     $prevBinPath    = $null
     $prevSidType    = $null
+    $prevStartType  = 'auto'
     $prevThumbprint = $null
     $svcRegKeyPath  = 'HKLM:\SYSTEM\CurrentControlSet\Services\DomainGateAuthServer'
     if (Test-Path $svcRegKeyPath) {
@@ -621,6 +622,11 @@ if ($DryRun) {
         if ($svcProps.PSObject.Properties.Name -contains 'ObjectName')     { $prevSvcAccount = $svcProps.ObjectName }
         if ($svcProps.PSObject.Properties.Name -contains 'ImagePath')      { $prevBinPath    = $svcProps.ImagePath }
         if ($svcProps.PSObject.Properties.Name -contains 'ServiceSidType') { $prevSidType    = [int]$svcProps.ServiceSidType }
+        if ($svcProps.PSObject.Properties.Name -contains 'Start') {
+            $sv = [int]$svcProps.Start
+            $dv = if ($svcProps.PSObject.Properties.Name -contains 'DelayedAutostart') { [int]$svcProps.DelayedAutostart } else { 0 }
+            $prevStartType = if ($sv -eq 2 -and $dv -eq 1) { 'delayed-auto' } elseif ($sv -eq 2) { 'auto' } elseif ($sv -eq 3) { 'demand' } elseif ($sv -eq 4) { 'disabled' } else { 'auto' }
+        }
     }
     $existingCfgPath = Join-Path $InstallDir 'appsettings.Production.json'
     if (Test-Path $existingCfgPath) {
@@ -876,7 +882,7 @@ if ($DryRun) {
             }
         }
         try {
-            & sc.exe config DomainGateAuthServer start= auto | Out-Null
+            & sc.exe config DomainGateAuthServer start= $prevStartType | Out-Null
             & sc.exe failure DomainGateAuthServer reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
         } catch { Write-Warning "Rollback SCM re-enable warning: $($_.Exception.Message)" }
         if ($wasRunning) {

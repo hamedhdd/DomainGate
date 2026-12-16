@@ -153,30 +153,126 @@ public sealed class EnrollmentService
         }
     }
 
+    public sealed record LoginEnrollmentInviteResult(string InviteCode, DateTimeOffset ExpiresAtUtc);
+
+    private static string NormalizeInviteCode(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        return new string(raw.Trim().ToUpperInvariant().Where(char.IsLetterOrDigit).ToArray());
+    }
+
+    /// <summary>
+    /// Issues a time-limited, single-use, Argon2id-hashed invitation code allowing an unenrolled user
+    /// to complete first-time QR enrollment on the Windows/RDP logon screen (when permitted by policy).
+    /// </summary>
+    public async Task<LoginEnrollmentInviteResult> IssueLoginEnrollmentInviteAsync(
+        Guid userId,
+        int ttlHours = 24,
+        string issuedByAdmin = "admin",
+        CancellationToken ct = default)
+    {
+        var user = await _users.FindByIdAsync(userId, ct)
+            ?? throw new KeyNotFoundException("User not found.");
+
+        if (user.IsDisabled ||
+            user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) ||
+            user.PushDevices.Any(d => d.IsActive))
+        {
+            throw new InvalidOperationException("User is disabled or already has active MFA factors.");
+        }
+
+        int clampedHours = Math.Clamp(ttlHours, 1, 168);
+        var chars = new char[10];
+        for (int i = 0; i < chars.Length; i++)
+            chars[i] = RecoveryAlphabet[RandomNumberGenerator.GetInt32(RecoveryAlphabet.Length)];
+
+        string formatted = $"{new string(chars, 0, 5)}-{new string(chars, 5, 5)}";
+        string normalized = new string(chars);
+        DateTimeOffset expiresAt = DateTimeOffset.UtcNow.AddHours(clampedHours);
+
+        user.LoginEnrollmentCodeHash = _hasher.Hash(normalized);
+        user.LoginEnrollmentCodeExpiresAtUtc = expiresAt;
+        user.LoginEnrollmentFailedAttempts = 0;
+        await _users.SaveChangesAsync(ct);
+
+        await _audit.WriteAsync(new AuditEventEntry(
+            Guid.NewGuid().ToString("N")[..12], "LoginEnrollmentInviteIssued", "Issued",
+            user.Domain, user.SamAccountName, "CONSOLE", "admin", LogonScenario.Unknown, "Totp",
+            $"Admin '{LogSanitizer.NormalizeUsername(issuedByAdmin)}' issued a {clampedHours}h login-screen QR enrollment invite."), ct);
+
+        return new LoginEnrollmentInviteResult(formatted, expiresAt);
+    }
+
+    public async Task<bool> RevokeLoginEnrollmentInviteAsync(Guid userId, string revokedByAdmin = "admin", CancellationToken ct = default)
+    {
+        var user = await _users.FindByIdAsync(userId, ct);
+        if (user is null) return false;
+
+        user.LoginEnrollmentCodeHash = null;
+        user.LoginEnrollmentCodeExpiresAtUtc = null;
+        user.LoginEnrollmentFailedAttempts = 0;
+        await _users.SaveChangesAsync(ct);
+
+        await _audit.WriteAsync(new AuditEventEntry(
+            Guid.NewGuid().ToString("N")[..12], "LoginEnrollmentInviteRevoked", "Revoked",
+            user.Domain, user.SamAccountName, "CONSOLE", "admin", LogonScenario.Unknown, "Totp",
+            $"Admin '{LogSanitizer.NormalizeUsername(revokedByAdmin)}' revoked login-screen enrollment invite."), ct);
+        return true;
+    }
+
     /// <summary>
     /// Initiates a first-time TOTP enrollment directly from the Windows/RDP login screen.
-    /// Strictly refuses if the user is disabled or already has ANY confirmed/active MFA factor.
+    /// Strictly requires a valid, unexpired, admin-issued invitation code and zero existing confirmed MFA factors.
     /// </summary>
     public async Task<TotpEnrollmentProvisionResult> BeginLoginScreenTotpEnrollmentAsync(
         string domain,
         string samAccountName,
-        string? displayName,
-        string? userPrincipalName,
+        string enrollmentCode,
         string machineName,
         string clientIp,
         LogonScenario scenario,
         string correlationId,
         CancellationToken ct = default)
     {
-        var user = await EnsureUserAsync(domain, samAccountName, displayName, isBreakGlass: false, ct, userPrincipalName);
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normUser = LogSanitizer.NormalizeUsername(samAccountName);
+        var user = await _users.FindByDomainUserAsync(normDomain, normUser, ct);
+        var now = DateTimeOffset.UtcNow;
 
-        if (user.IsDisabled ||
+        if (user is null ||
+            user.IsDisabled ||
             user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) ||
             user.PushDevices.Any(d => d.IsActive) ||
-            user.RecoveryCodes.Any(r => !r.IsUsed))
+            user.RecoveryCodes.Any(r => !r.IsUsed) ||
+            !user.HasActiveLoginEnrollmentInvite(now))
         {
-            throw new InvalidOperationException("User already has active MFA factors or is disabled.");
+            throw new InvalidOperationException("First-time login-screen enrollment is not authorized for this account.");
         }
+
+        string normalizedCode = NormalizeInviteCode(enrollmentCode);
+        if (string.IsNullOrEmpty(normalizedCode) || !_hasher.Verify(normalizedCode, user.LoginEnrollmentCodeHash!))
+        {
+            user.LoginEnrollmentFailedAttempts++;
+            bool burned = user.LoginEnrollmentFailedAttempts >= 5;
+            if (burned)
+            {
+                user.LoginEnrollmentCodeHash = null;
+                user.LoginEnrollmentCodeExpiresAtUtc = null;
+                user.LoginEnrollmentFailedAttempts = 0;
+            }
+            await _users.SaveChangesAsync(ct);
+
+            await _audit.WriteAsync(new AuditEventEntry(
+                correlationId, "LoginScreenTotpEnrollInviteFailed", burned ? "InviteRevoked" : "Failed",
+                user.Domain, user.SamAccountName, LogSanitizer.Sanitize(machineName, 128),
+                LogSanitizer.Sanitize(clientIp, 64), scenario, "Totp",
+                burned
+                    ? "5 invalid login-screen enrollment invite attempts; invitation revoked."
+                    : "Invalid login-screen enrollment invite code."), ct);
+            throw new UnauthorizedAccessException("Invalid or expired enrollment invite code.");
+        }
+
+        user.LoginEnrollmentFailedAttempts = 0;
 
         // Revoke any stale unconfirmed pending enrollments so only one QR secret is active at a time.
         foreach (var stale in user.TotpEnrollments.Where(t => t.IsActive && !t.IsConfirmed))
@@ -216,7 +312,7 @@ public sealed class EnrollmentService
                 correlationId, "LoginScreenTotpEnrollBegin", "Pending",
                 user.Domain, user.SamAccountName, LogSanitizer.Sanitize(machineName, 128),
                 LogSanitizer.Sanitize(clientIp, 64), scenario, "Totp",
-                $"Issued first-login TOTP QR enrollment {enrollment.Id:N}."), ct);
+                $"Issued first-login TOTP QR enrollment {enrollment.Id:N} using valid admin invite."), ct);
 
             return new TotpEnrollmentProvisionResult(enrollment.Id, base32, uri);
         }
@@ -227,8 +323,8 @@ public sealed class EnrollmentService
     }
 
     /// <summary>
-    /// Confirms a pending first-time login-screen TOTP enrollment with a live 6-digit code.
-    /// Strictly refuses if the user already has confirmed factors or the enrollment is inactive.
+    /// Confirms a pending first-time login-screen TOTP enrollment with a live 6-digit code,
+    /// atomically consumes the one-time admin invite, and writes a high-visibility security alert.
     /// </summary>
     public async Task<bool> ConfirmLoginScreenTotpEnrollmentAsync(
         string domain,
@@ -244,7 +340,8 @@ public sealed class EnrollmentService
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(samAccountName);
         var user = await _users.FindByDomainUserAsync(normDomain, normUser, ct);
-        if (user is null || user.IsDisabled)
+        var now = DateTimeOffset.UtcNow;
+        if (user is null || user.IsDisabled || !user.HasActiveLoginEnrollmentInvite(now))
             return false;
 
         if (user.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) ||
@@ -265,7 +362,7 @@ public sealed class EnrollmentService
 
         try
         {
-            if (!_totp.TryVerify(secret, verificationCode, DateTimeOffset.UtcNow, enrollment.LastUsedTimeStep, out long step, enrollment.Digits, enrollment.PeriodSeconds, 1, enrollment.HashAlgorithm))
+            if (!_totp.TryVerify(secret, verificationCode, now, enrollment.LastUsedTimeStep, out long step, enrollment.Digits, enrollment.PeriodSeconds, 1, enrollment.HashAlgorithm))
             {
                 await _audit.WriteAsync(new AuditEventEntry(
                     correlationId, "LoginScreenTotpEnrollConfirm", "Failed",
@@ -277,14 +374,18 @@ public sealed class EnrollmentService
 
             enrollment.IsConfirmed = true;
             enrollment.LastUsedTimeStep = step;
-            user.LastAuthenticatedAtUtc = DateTimeOffset.UtcNow;
+            user.LastAuthenticatedAtUtc = now;
+            // Consume the one-time admin invitation code so it can never be reused.
+            user.LoginEnrollmentCodeHash = null;
+            user.LoginEnrollmentCodeExpiresAtUtc = null;
+            user.LoginEnrollmentFailedAttempts = 0;
             await _users.SaveChangesAsync(ct);
 
             await _audit.WriteAsync(new AuditEventEntry(
-                correlationId, "LoginScreenTotpEnrollConfirm", "Succeeded",
+                correlationId, "SecurityAlert_LoginScreenMfaEnrolled", "AlertEnrolled",
                 user.Domain, user.SamAccountName, LogSanitizer.Sanitize(machineName, 128),
                 LogSanitizer.Sanitize(clientIp, 64), scenario, "Totp",
-                $"Confirmed first-login TOTP enrollment {enrollment.Id:N}."), ct);
+                $"ALERT: User completed first-time login-screen TOTP enrollment {enrollment.Id:N} on {LogSanitizer.Sanitize(machineName, 128)} ({scenario}); one-time invite consumed."), ct);
             return true;
         }
         finally

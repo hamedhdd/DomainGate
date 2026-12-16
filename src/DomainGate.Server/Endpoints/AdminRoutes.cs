@@ -36,7 +36,9 @@ public static class AdminRoutes
         bool AllowUnenrolledGrace,
         bool BypassBreakGlass,
         FailBehavior FailBehavior,
-        bool IsEnabled);
+        bool IsEnabled,
+        bool AllowLoginScreenEnrollment = false);
+    public sealed record IssueLoginInviteRequest(int TtlHours = 24);
     public sealed record RegisterMachineRequest(string Domain, string MachineName, string? ClientCertThumbprint);
 
     public static void MapAdminRoutes(this WebApplication app)
@@ -263,12 +265,14 @@ public static class AdminRoutes
             });
         });
 
-        adminAnyRole.MapGet("/ad/users", async (
+        // Operator + SuperAdmin only (read-only Auditors cannot enumerate Active Directory; raw exception text is never returned)
+        adminOperator.MapGet("/ad/users", async (
             string? q,
             int? limit,
             IActiveDirectoryService adService,
             IUserRepository users,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
             string canonicalDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain);
@@ -307,9 +311,10 @@ public static class AdminRoutes
             }
             catch (Exception ex)
             {
+                loggerFactory.CreateLogger("DomainGate.AdminAdSearch").LogWarning(ex, "Active Directory user search failed.");
                 return Results.Json(new
                 {
-                    error = $"Active Directory query failed: {ex.Message}",
+                    error = "Unable to query Active Directory. Check server logs for details.",
                     domain = canonicalDomain,
                     dnsDomainName = adOptions.DnsDomainName,
                     adMode = adOptions.Mode,
@@ -321,6 +326,7 @@ public static class AdminRoutes
         adminAnyRole.MapGet("/users", async (IUserRepository users, CancellationToken ct) =>
         {
             var list = await users.ListAllAsync(ct);
+            var now = DateTimeOffset.UtcNow;
             return Results.Ok(list.Select(u => new
             {
                 u.Id,
@@ -337,6 +343,8 @@ public static class AdminRoutes
                 pendingTotpCount = u.TotpEnrollments.Count(t => t.IsActive && !t.IsConfirmed),
                 pushDeviceCount = u.PushDevices.Count(d => d.IsActive),
                 unusedRecoveryCodes = u.RecoveryCodes.Count(r => !r.IsUsed),
+                hasActiveLoginInvite = u.HasActiveLoginEnrollmentInvite(now),
+                loginInviteExpiresAtUtc = u.HasActiveLoginEnrollmentInvite(now) ? u.LoginEnrollmentCodeExpiresAtUtc : null,
                 totpEnrollments = u.TotpEnrollments.Where(t => t.IsActive).Select(t => new { t.Id, t.Label, t.IsConfirmed, t.CreatedAtUtc }),
                 pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.CreatedAtUtc, d.LastSeenAtUtc })
             }));
@@ -449,6 +457,25 @@ public static class AdminRoutes
             return Results.Ok(new { revoked = true });
         });
 
+        adminOperator.MapPost("/users/{id:guid}/login-enrollment-invite", async (Guid id, IssueLoginInviteRequest? body, HttpContext http, EnrollmentService enrollment, CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            try
+            {
+                var invite = await enrollment.IssueLoginEnrollmentInviteAsync(id, body?.TtlHours ?? 24, session.Username, ct);
+                return Results.Ok(new { inviteCode = invite.InviteCode, expiresAtUtc = invite.ExpiresAtUtc });
+            }
+            catch (KeyNotFoundException) { return Results.NotFound(); }
+            catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        });
+
+        adminOperator.MapDelete("/users/{id:guid}/login-enrollment-invite", async (Guid id, HttpContext http, EnrollmentService enrollment, CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            bool ok = await enrollment.RevokeLoginEnrollmentInviteAsync(id, session.Username, ct);
+            return ok ? Results.Ok(new { revoked = true }) : Results.NotFound();
+        });
+
         adminOperator.MapPost("/users/{id:guid}/recovery-codes", async (Guid id, EnrollmentService enrollment, CancellationToken ct) =>
         {
             try
@@ -539,6 +566,7 @@ public static class AdminRoutes
                 RequireForRdp = body.RequireForRdp,
                 RequireForUac = body.RequireForUac,
                 AllowUnenrolledGrace = body.AllowUnenrolledGrace,
+                AllowLoginScreenEnrollment = body.AllowLoginScreenEnrollment,
                 BypassBreakGlass = body.BypassBreakGlass,
                 FailBehavior = body.FailBehavior,
                 IsEnabled = body.IsEnabled,
@@ -574,6 +602,7 @@ public static class AdminRoutes
             rule.RequireForRdp = body.RequireForRdp;
             rule.RequireForUac = body.RequireForUac;
             rule.AllowUnenrolledGrace = body.AllowUnenrolledGrace;
+            rule.AllowLoginScreenEnrollment = body.AllowLoginScreenEnrollment;
             rule.BypassBreakGlass = body.BypassBreakGlass;
             rule.FailBehavior = body.FailBehavior;
             rule.IsEnabled = body.IsEnabled;

@@ -441,6 +441,7 @@ PolicyResponse AuthHttpClient::EvaluatePolicy(
         resp.supportsTotp = (raw.find("\"Totp\"") != std::string::npos);
         resp.supportsPush = (raw.find("\"Push\"") != std::string::npos);
         resp.supportsRecovery = (raw.find("\"RecoveryCode\"") != std::string::npos);
+        resp.loginEnrollmentEligible = ExtractJsonBool(raw, "loginEnrollmentEligible");
     } catch (...) {}
     return resp;
 }
@@ -597,17 +598,24 @@ int ExtractJsonPositiveInt(const std::string& json, const char* key) {
 EnrollBeginResponse AuthHttpClient::BeginTotpEnrollment(
     const std::wstring& domain,
     const std::wstring& username,
+    const SecureWString& enrollmentCode,
     const std::wstring& scenario) const noexcept
 {
     EnrollBeginResponse resp;
     try {
+        std::string codeUtf8 = WideToUtf8(enrollmentCode.str());
         std::string body = "{\"domain\":\"" + JsonEscape(WideToUtf8(domain)) +
             "\",\"username\":\"" + JsonEscape(WideToUtf8(username)) +
+            "\",\"enrollmentCode\":\"" + JsonEscape(codeUtf8) +
             "\",\"scenario\":\"" + JsonEscape(WideToUtf8(scenario)) + "\"}";
+
+        if (!codeUtf8.empty()) SecureZeroMemory(codeUtf8.data(), codeUtf8.size());
 
         DWORD status = 0;
         std::string raw;
-        if (!SendJsonRequest(L"POST", L"/api/v1/auth/enroll/totp/begin", body, status, raw)) {
+        bool reached = SendJsonRequest(L"POST", L"/api/v1/auth/enroll/totp/begin", body, status, raw);
+        if (!body.empty()) SecureZeroMemory(body.data(), body.size());
+        if (!reached) {
             resp.networkUnreachable = true;
             resp.message = L"Unable to contact DomainGate Authentication Server for first-time 2FA setup.";
             return resp;

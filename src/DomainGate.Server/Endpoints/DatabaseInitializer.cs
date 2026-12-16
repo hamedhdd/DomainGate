@@ -22,6 +22,7 @@ public static class DatabaseInitializer
         if (db.Database.IsSqlite())
         {
             await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
+            await EnsureSqliteSchemaColumnsAsync(db, logger);
         }
 
         if (adOptions is not null)
@@ -136,6 +137,42 @@ public static class DatabaseInitializer
             logger.LogInformation(
                 "Canonicalized {UserCount} user(s) and {MachineCount} machine(s) from DNS domain '{DnsAlias}' to NetBIOS domain '{Canonical}'.",
                 migratedUsers, migratedMachines, dnsAlias, canonical);
+        }
+    }
+
+    private static async Task EnsureSqliteSchemaColumnsAsync(DomainGateDbContext db, ILogger logger)
+    {
+        var conn = db.Database.GetDbConnection();
+        bool wasClosed = conn.State != System.Data.ConnectionState.Open;
+        if (wasClosed) await conn.OpenAsync();
+        try
+        {
+            async Task EnsureColumnAsync(string table, string column, string sqlDef)
+            {
+                using var pragma = conn.CreateCommand();
+                pragma.CommandText = $"PRAGMA table_info(\"{table}\");";
+                using var reader = await pragma.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+                await reader.CloseAsync();
+
+                using var alter = conn.CreateCommand();
+                alter.CommandText = $"ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {sqlDef};";
+                await alter.ExecuteNonQueryAsync();
+                logger.LogInformation("Applied SQLite schema migration: added {Table}.{Column}.", table, column);
+            }
+
+            await EnsureColumnAsync("PolicyRules", "AllowLoginScreenEnrollment", "INTEGER NOT NULL DEFAULT 0");
+            await EnsureColumnAsync("Users", "LoginEnrollmentCodeHash", "TEXT NULL");
+            await EnsureColumnAsync("Users", "LoginEnrollmentCodeExpiresAtUtc", "INTEGER NULL");
+            await EnsureColumnAsync("Users", "LoginEnrollmentFailedAttempts", "INTEGER NOT NULL DEFAULT 0");
+        }
+        finally
+        {
+            if (wasClosed) await conn.CloseAsync();
         }
     }
 }

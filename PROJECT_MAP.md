@@ -114,9 +114,10 @@ DomainGate/
 | `/api/v1/auth/push/initiate` | `POST` | Machine mTLS or `X-DomainGate-Machine-Key` | Start Push challenge & return 2-digit `matchNumber` |
 | `/api/v1/auth/push/{id}/status` | `GET` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Poll Push challenge state (strictly bound to authenticated machine) |
 | `/api/v1/auth/decision/consume` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Single-use verification & consumption of decision token bound to `(domain, user, machine, scenario)` |
-| `/api/v1/auth/enroll/totp/begin` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | First-time login-screen TOTP QR matrix provisioning (strictly gated on `EnrollRequired`) |
-| `/api/v1/auth/enroll/totp/confirm` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Confirm first-time login-screen TOTP code and issue single-use decision token |
-| `/api/v1/admin/ad/users` | `GET` | MFA-verified Admin session (any role) | Live RFC 4515-escaped Active Directory user search for Admin Console picker |
+| `/api/v1/auth/enroll/totp/begin` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | First-time login-screen TOTP QR matrix provisioning (requires opt-in policy `AllowLoginScreenEnrollment=true` + admin-issued invite code) |
+| `/api/v1/auth/enroll/totp/confirm` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Confirm first-time login-screen TOTP code, consume invite, emit security alert & issue single-use decision token |
+| `/api/v1/admin/ad/users` | `GET` | MFA-verified Admin session (`SuperAdmin` / `Operator` only) | Live RFC 4515-escaped Active Directory user search for Admin Console picker |
+| `/api/v1/admin/users/{id}/login-enrollment-invite` | `POST` / `DELETE` | MFA-verified Admin session (`SuperAdmin` / `Operator` + CSRF) | Issue or revoke time-limited, single-use Argon2id-hashed login-screen QR enrollment invite |
 | `/api/v1/auth/pkinit/issue` | `POST` | Machine mTLS or API Key + Mandatory HMAC-SHA256 | Phase 2 seam: request short-lived AD CS logon cert |
 | `/api/v1/mobile/challenges/pending` | `GET` | `X-DomainGate-Device-Id` + `Bearer <deviceToken>` | List active Push challenges (omits `matchNumber`) |
 | `/api/v1/mobile/challenges/{id}/respond` | `POST` | `X-DomainGate-Device-Id` + `Bearer <deviceToken>` | Submit ECDSA-signed Push approval/denial + match number |

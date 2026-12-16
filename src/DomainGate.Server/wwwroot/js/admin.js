@@ -295,6 +295,7 @@
         if (u.totpCount > 0) facWrap.appendChild(el('span', 'tag tag-ok', `TOTP (${u.totpCount})`));
         if (u.pendingTotpCount > 0) facWrap.appendChild(el('span', 'tag tag-warn', `TOTP pending (${u.pendingTotpCount})`));
         if (u.pushDeviceCount > 0) facWrap.appendChild(el('span', 'tag tag-accent', `Push (${u.pushDeviceCount})`));
+        if (u.hasActiveLoginInvite) facWrap.appendChild(el('span', 'tag tag-accent', 'Login QR invite'));
         if (!u.totpCount && !u.pendingTotpCount && !u.pushDeviceCount) {
           facWrap.appendChild(el('span', 'tag', 'Unenrolled'));
         }
@@ -317,6 +318,13 @@
         btnTotp.type = 'button';
         btnTotp.addEventListener('click', () => provisionTotp(u));
         acts.appendChild(btnTotp);
+
+        if (!u.totpCount && !u.pushDeviceCount && !u.isDisabled) {
+          const btnInvite = el('button', 'btn btn-sm', u.hasActiveLoginInvite ? 'Rotate QR invite' : 'Issue login QR invite');
+          btnInvite.type = 'button';
+          btnInvite.addEventListener('click', () => issueLoginInvite(u));
+          acts.appendChild(btnInvite);
+        }
 
         const btnRec = el('button', 'btn btn-sm', 'Recovery codes');
         btnRec.type = 'button';
@@ -412,6 +420,24 @@
       details.appendChild(confirmForm);
       layout.appendChild(details);
       box.appendChild(layout);
+      loadUsers();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  async function issueLoginInvite(user) {
+    try {
+      const res = await apiFetch(`/api/v1/admin/users/${user.id}/login-enrollment-invite`, {
+        method: 'POST',
+        body: JSON.stringify({ ttlHours: 24 })
+      });
+      const box = els.enrollmentResult;
+      clearChildren(box);
+      box.classList.remove('hidden');
+      box.appendChild(el('div', 'panel-title', `One-time login-screen QR invite for ${user.domain}\\${user.samAccountName}`));
+      box.appendChild(el('div', 'mono', `Invite code (shown once): ${res.inviteCode}`));
+      box.appendChild(el('div', 'stat-meta', `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Give this code to the user out-of-band; they enter it on the Windows/RDP sign-in screen to reveal their first-time QR code (policy must opt in to login-screen enrollment).`));
       loadUsers();
     } catch (err) {
       showBanner(err.message, true);
@@ -647,6 +673,7 @@
           requireForRdp: document.getElementById('polRdp').checked,
           requireForUac: document.getElementById('polUac').checked,
           allowUnenrolledGrace: document.getElementById('polGrace').checked,
+          allowLoginScreenEnrollment: document.getElementById('polLoginEnroll')?.checked || false,
           bypassBreakGlass: true,
           failBehavior: 'FailClosed',
           isEnabled: true

@@ -247,7 +247,7 @@
                 <button class="btn btn-primary" type="submit">Enable 2FA for user</button>
               </div>
             </form>
-            <p class="stat-meta" style="margin-top: 12px;">Users covered by an MFA policy without a confirmed factor automatically receive a first-time QR code enrollment prompt on their next Windows or RDP sign-in.</p>
+            <p class="stat-meta" style="margin-top: 12px;">To allow first-time QR enrollment on the Windows/RDP logon screen, enable the policy opt-in and issue a time-limited one-time invite code for the user below.</p>
             <div id="enrollmentResult" class="result-box hidden"></div>
           </div>
         </div>
@@ -318,6 +318,9 @@
               </div>
               <div class="field">
                 <label class="checkbox-row"><input id="polGrace" type="checkbox"><span>Allow unenrolled grace</span></label>
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polLoginEnroll" type="checkbox"><span>Allow login-screen QR enrollment (requires admin invite)</span></label>
               </div>
               <div>
                 <button class="btn btn-primary" type="submit">Save policy</button>

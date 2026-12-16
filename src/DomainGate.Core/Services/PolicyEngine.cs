@@ -143,8 +143,23 @@ public sealed class PolicyEngine : IPolicyEngine
                 return new PolicyEvaluationResult(PolicyDecision.Bypass, completionMode, [], matchedRule.Name, "Grace period active; enroll in self-service portal.");
             }
 
-            await WriteAuditAsync(request, "PolicyEvaluated", "EnrollRequired", $"No MFA factors enrolled under '{matchedRule.Name}'.", ct);
-            return new PolicyEvaluationResult(PolicyDecision.EnrollRequired, completionMode, [], matchedRule.Name, "MFA enrollment is required before login.");
+            bool loginEnrollEligible = matchedRule.AllowLoginScreenEnrollment
+                && localUser is not null
+                && localUser.HasActiveLoginEnrollmentInvite(DateTimeOffset.UtcNow);
+
+            await WriteAuditAsync(request, "PolicyEvaluated", "EnrollRequired",
+                loginEnrollEligible
+                    ? $"No MFA factors enrolled under '{matchedRule.Name}'; admin login-screen enrollment invite active."
+                    : $"No MFA factors enrolled under '{matchedRule.Name}'.", ct);
+            return new PolicyEvaluationResult(
+                PolicyDecision.EnrollRequired,
+                completionMode,
+                [],
+                matchedRule.Name,
+                loginEnrollEligible
+                    ? "Enter your one-time IT enrollment invite code to set up 2FA."
+                    : "MFA enrollment is required before login.",
+                LoginEnrollmentEligible: loginEnrollEligible);
         }
 
         await WriteAuditAsync(request, "PolicyEvaluated", "RequireMfa", $"Matched rule '{matchedRule.Name}'; {availableFactors.Count} factor(s) ready.", ct);

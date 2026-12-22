@@ -241,7 +241,7 @@ public static partial class SetupWizardHelpers
     /// Creates %ProgramData%\DomainGate\Setup and strips inherited BUILTIN\Users read access when elevated
     /// so setup logs (containing hostnames, accounts, and paths) are readable only by SYSTEM and Administrators.
     /// </summary>
-    public static string EnsureHardenedSetupLogDirectory()
+    public static string EnsureHardenedSetupLogDirectory(Action<string>? onWarning = null)
     {
         string dir = GetSetupLogDirectory();
         Directory.CreateDirectory(dir);
@@ -253,7 +253,10 @@ public static partial class SetupWizardHelpers
                 NtfsAclHardener.HardenDataDirectory(dir, @"NT AUTHORITY\SYSTEM", []);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            onWarning?.Invoke($"Could not harden log directory ACLs for '{dir}': {ex.Message}");
+        }
         return dir;
     }
 }

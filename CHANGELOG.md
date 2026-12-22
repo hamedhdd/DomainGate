@@ -2,6 +2,17 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.4] - 2026-12-22
+
+### Fixed & Polish
+- **QR Window `WM_NCDESTROY` Fallthrough (`QrModalWindow.cpp`):** Replaced `return 0;` with `break;` after clearing `GWLP_USERDATA` so `DefWindowProcW` runs and frees internal Win32 window structures cleanly.
+- **Setup Log Directory ACL Warning (`SetupWizardHelpers.cs`, `App.xaml.cs`, `MainWindow.xaml.cs`):** Surfaced a warning (`"Could not harden log directory ACLs..."`) to the console/GUI log if restricting `%ProgramData%\DomainGate\Setup` fails instead of silently swallowing the exception.
+- **Database Upgrade Lock & Test Reporting (`DatabaseSchemaUpgrader.cs`, `DatabaseInitializer.cs`, `DatabaseUpgradeAndSchemaGuardTests.cs`):**
+  - Moved `EnsureCreatedAsync` inside the database-wide exclusive lock (`EnsureCreatedAndUpgradeAsync`) on SQL Server and PostgreSQL so simultaneous multi-node startups on an empty database never race on `CREATE TABLE`.
+  - Replaced blocking `pg_advisory_lock` with a 60-second `pg_try_advisory_lock` retry loop throwing `TimeoutException` on lock timeout.
+  - Marked real SQL Server / PostgreSQL upgrade tests with `[EnvVarFact]` so they report explicitly as **Skipped** (not silently Passed) when their environment variables are unset.
+- **Updated README Admin Console Screenshot (`docs/screenshots/admin-console-overview.jpg`):** Refreshed to reflect the v2.2.4 Graphite Operate-mode console (System Health strip, Admin Accounts tab, Change Password, version footer).
+
 ## [2.2.3] - 2026-12-22
 
 ### Security & Fixed

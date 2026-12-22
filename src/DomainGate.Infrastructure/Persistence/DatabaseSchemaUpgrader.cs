@@ -103,6 +103,52 @@ public static class DatabaseSchemaUpgrader
         return DatabaseProviderKind.Sqlite;
     }
 
+    /// <summary>
+    /// Runs EnsureCreatedAsync and idempotent schema upgrades under a single database-wide exclusive lock
+    /// (sp_getapplock on SQL Server; timed pg_try_advisory_lock on PostgreSQL) so simultaneous multi-node
+    /// startups against either an empty or legacy database never race on CREATE TABLE or ALTER TABLE.
+    /// </summary>
+    public static async Task EnsureCreatedAndUpgradeAsync(
+        DomainGateDbContext db,
+        ILogger logger,
+        CancellationToken ct = default)
+    {
+        var provider = DetectProvider(db);
+        if (provider == DatabaseProviderKind.Sqlite)
+        {
+            await db.Database.EnsureCreatedAsync(ct);
+            await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;", ct);
+            await UpgradeSchemaAsync(db, logger, ct);
+            return;
+        }
+
+        // For SQL Server and PostgreSQL, ensure the database itself can be connected to, then hold
+        // the database-wide lock across BOTH EnsureCreatedAsync and UpgradeSchemaAsync.
+        var conn = db.Database.GetDbConnection();
+        bool wasClosed = conn.State != ConnectionState.Open;
+        if (wasClosed) await conn.OpenAsync(ct);
+
+        bool lockAcquired = false;
+        try
+        {
+            lockAcquired = await AcquireSchemaLockAsync(conn, provider, ct);
+            await db.Database.EnsureCreatedAsync(ct);
+            await UpgradeSchemaCoreAsync(conn, provider, logger, ct);
+        }
+        catch (Exception ex) when (IsDdlPermissionException(ex, out string detail))
+        {
+            ThrowDdlPermissionException(provider, detail, ex, logger);
+        }
+        finally
+        {
+            if (lockAcquired)
+            {
+                await ReleaseSchemaLockAsync(conn, provider, logger);
+            }
+            if (wasClosed) await conn.CloseAsync();
+        }
+    }
+
     public static async Task UpgradeSchemaAsync(
         DomainGateDbContext db,
         ILogger logger,
@@ -116,45 +162,12 @@ public static class DatabaseSchemaUpgrader
         bool lockAcquired = false;
         try
         {
-            // Hold a database-wide exclusive lock across multi-node startups so two nodes never race on ALTER TABLE.
             lockAcquired = await AcquireSchemaLockAsync(conn, provider, ct);
-
-            // 1. Ensure all tables added since v1.0 / v2.0.2 exist first (so subsequent column checks see them).
-            foreach (var stmt in BuildCreateMissingTableStatements(provider))
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = stmt;
-                await cmd.ExecuteNonQueryAsync(ct);
-            }
-
-            // 2. Ensure all columns added across versions exist on every provider.
-            foreach (var col in ColumnMigrations)
-            {
-                if (await ColumnExistsAsync(conn, provider, col.Table, col.Column, ct))
-                    continue;
-
-                using var alter = conn.CreateCommand();
-                alter.CommandText = BuildAddColumnSql(provider, col);
-                await alter.ExecuteNonQueryAsync(ct);
-                logger.LogInformation(
-                    "Applied {Provider} schema migration: added {Table}.{Column}.",
-                    provider, col.Table, col.Column);
-            }
+            await UpgradeSchemaCoreAsync(conn, provider, logger, ct);
         }
         catch (Exception ex) when (IsDdlPermissionException(ex, out string detail))
         {
-            string providerArg = provider switch
-            {
-                DatabaseProviderKind.SqlServer => "sqlserver",
-                DatabaseProviderKind.PostgreSql => "postgres",
-                _ => "sqlite"
-            };
-            string message =
-                $"Database schema upgrade failed due to insufficient permissions ({provider}: {detail}). " +
-                $"The DomainGate service account needs db_ddladmin (SQL Server) or table-owner rights (PostgreSQL) for this upgrade, " +
-                $"or run 'DomainGate.Server.exe --print-schema-upgrade-sql {providerArg}' and have a DBA apply the script manually.";
-            logger.LogCritical(ex, "{Message}", message);
-            throw new InvalidOperationException(message, ex);
+            ThrowDdlPermissionException(provider, detail, ex, logger);
         }
         finally
         {
@@ -164,6 +177,55 @@ public static class DatabaseSchemaUpgrader
             }
             if (wasClosed) await conn.CloseAsync();
         }
+    }
+
+    private static async Task UpgradeSchemaCoreAsync(
+        DbConnection conn,
+        DatabaseProviderKind provider,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        // 1. Ensure all tables added since v1.0 / v2.0.2 exist first (so subsequent column checks see them).
+        foreach (var stmt in BuildCreateMissingTableStatements(provider))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = stmt;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        // 2. Ensure all columns added across versions exist on every provider.
+        foreach (var col in ColumnMigrations)
+        {
+            if (await ColumnExistsAsync(conn, provider, col.Table, col.Column, ct))
+                continue;
+
+            using var alter = conn.CreateCommand();
+            alter.CommandText = BuildAddColumnSql(provider, col);
+            await alter.ExecuteNonQueryAsync(ct);
+            logger.LogInformation(
+                "Applied {Provider} schema migration: added {Table}.{Column}.",
+                provider, col.Table, col.Column);
+        }
+    }
+
+    private static void ThrowDdlPermissionException(
+        DatabaseProviderKind provider,
+        string detail,
+        Exception ex,
+        ILogger logger)
+    {
+        string providerArg = provider switch
+        {
+            DatabaseProviderKind.SqlServer => "sqlserver",
+            DatabaseProviderKind.PostgreSql => "postgres",
+            _ => "sqlite"
+        };
+        string message =
+            $"Database schema upgrade failed due to insufficient permissions ({provider}: {detail}). " +
+            $"The DomainGate service account needs db_ddladmin (SQL Server) or table-owner rights (PostgreSQL) for this upgrade, " +
+            $"or run 'DomainGate.Server.exe --print-schema-upgrade-sql {providerArg}' and have a DBA apply the script manually.";
+        logger.LogCritical(ex, "{Message}", message);
+        throw new InvalidOperationException(message, ex);
     }
 
     public static bool IsDdlPermissionException(Exception ex, out string detail)
@@ -208,10 +270,22 @@ public static class DatabaseSchemaUpgrader
 
         if (provider == DatabaseProviderKind.PostgreSql)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = $"SELECT pg_advisory_lock({PostgreSqlAdvisoryLockKey});";
-            await cmd.ExecuteNonQueryAsync(ct);
-            return true;
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(60);
+            while (true)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"SELECT pg_try_advisory_lock({PostgreSqlAdvisoryLockKey});";
+                var obj = await cmd.ExecuteScalarAsync(ct);
+                if (obj is bool acquired && acquired)
+                    return true;
+
+                if (DateTimeOffset.UtcNow >= deadline)
+                {
+                    throw new TimeoutException(
+                        $"Could not acquire PostgreSQL schema upgrade advisory lock ({PostgreSqlAdvisoryLockKey}) within 60s.");
+                }
+                await Task.Delay(250, ct);
+            }
         }
 
         return false;

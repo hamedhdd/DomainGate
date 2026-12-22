@@ -17,15 +17,8 @@ public static class DatabaseInitializer
         var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
         var adOptions = scope.ServiceProvider.GetService<ActiveDirectoryOptions>();
 
-        await db.Database.EnsureCreatedAsync();
-
-        if (db.Database.IsSqlite())
-        {
-            await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
-        }
-
-        // Apply idempotent multi-provider schema upgrades (SQLite, SQL Server, PostgreSQL) BEFORE any query.
-        await DatabaseSchemaUpgrader.UpgradeSchemaAsync(db, logger);
+        // Run EnsureCreatedAsync + idempotent multi-provider schema upgrades under a single DB lock BEFORE any query.
+        await DatabaseSchemaUpgrader.EnsureCreatedAndUpgradeAsync(db, logger);
 
         // Startup schema guard: probe every DbSet so missing tables/columns fail fast at startup.
         await DatabaseSchemaUpgrader.VerifyAllDbSetsAsync(db, logger);

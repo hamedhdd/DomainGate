@@ -17,6 +17,18 @@ using Xunit;
 
 namespace DomainGate.Server.Tests;
 
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
+internal sealed class EnvVarFactAttribute : FactAttribute
+{
+    public EnvVarFactAttribute(string envVarName, string providerLabel)
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(envVarName)))
+        {
+            Skip = $"Skipped: set {envVarName} to run against a real {providerLabel} instance.";
+        }
+    }
+}
+
 public sealed class DatabaseUpgradeAndSchemaGuardTests
 {
     [Fact]
@@ -67,12 +79,10 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
         }
     }
 
-    [Fact]
+    [EnvVarFact("DOMAINGATE_TEST_SQLSERVER_CONNSTR", "SQL Server")]
     public async Task UpgradeFromV202Schema_RealSqlServer_AppliesAllTablesAndColumns_AndMachineAuthSucceeds()
     {
-        string? adminConnStr = Environment.GetEnvironmentVariable("DOMAINGATE_TEST_SQLSERVER_CONNSTR");
-        if (string.IsNullOrWhiteSpace(adminConnStr))
-            return; // Set DOMAINGATE_TEST_SQLSERVER_CONNSTR (or run in CI db-upgrade-tests workflow) to execute against real SQL Server.
+        string adminConnStr = Environment.GetEnvironmentVariable("DOMAINGATE_TEST_SQLSERVER_CONNSTR")!;
 
         string dbName = "DomainGateV202_" + Guid.NewGuid().ToString("N")[..10];
         string tempDir = Path.Combine(Path.GetTempPath(), dbName);
@@ -162,12 +172,10 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
         }
     }
 
-    [Fact]
+    [EnvVarFact("DOMAINGATE_TEST_POSTGRES_CONNSTR", "PostgreSQL")]
     public async Task UpgradeFromV202Schema_RealPostgreSql_AppliesAllTablesAndColumns_AndMachineAuthSucceeds()
     {
-        string? adminConnStr = Environment.GetEnvironmentVariable("DOMAINGATE_TEST_POSTGRES_CONNSTR");
-        if (string.IsNullOrWhiteSpace(adminConnStr))
-            return; // Set DOMAINGATE_TEST_POSTGRES_CONNSTR (or run in CI db-upgrade-tests workflow) to execute against real PostgreSQL.
+        string adminConnStr = Environment.GetEnvironmentVariable("DOMAINGATE_TEST_POSTGRES_CONNSTR")!;
 
         string dbName = "domaingate_v202_" + Guid.NewGuid().ToString("N")[..10];
         string tempDir = Path.Combine(Path.GetTempPath(), dbName);

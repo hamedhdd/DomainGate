@@ -478,8 +478,15 @@ public partial class MainWindow : Window
             return;
         }
 
-        string logDir = SetupWizardHelpers.EnsureHardenedSetupLogDirectory();
+        string? aclWarning = null;
+        string logDir = SetupWizardHelpers.EnsureHardenedSetupLogDirectory(w => aclWarning = w);
         _currentLogPath = Path.Combine(logDir, $"setup-{DateTime.UtcNow:yyyyMMdd-HHmmss}.log");
+        if (!string.IsNullOrWhiteSpace(aclWarning))
+        {
+            string warnLine = $"[{DateTime.Now:HH:mm:ss}] [WARN] {aclWarning}";
+            ExecutionLogBox.AppendText(warnLine + Environment.NewLine);
+            try { File.AppendAllText(_currentLogPath, warnLine + Environment.NewLine); } catch { }
+        }
 
         RunInstallBtn.IsEnabled = false;
         CancelInstallBtn.IsEnabled = true;

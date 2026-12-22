@@ -72,8 +72,14 @@ public partial class App : Application
             return 2;
         }
 
-        string logDir = SetupWizardHelpers.EnsureHardenedSetupLogDirectory();
+        string? aclWarning = null;
+        string logDir = SetupWizardHelpers.EnsureHardenedSetupLogDirectory(w => aclWarning = w);
         string logPath = Path.Combine(logDir, $"setup-silent-{DateTime.UtcNow:yyyyMMdd-HHmmss}.log");
+        if (!string.IsNullOrWhiteSpace(aclWarning))
+        {
+            Console.Error.WriteLine($"WARNING: {aclWarning}");
+            try { await File.AppendAllTextAsync(logPath, $"[WARN] {aclWarning}{Environment.NewLine}"); } catch { }
+        }
 
         try
         {

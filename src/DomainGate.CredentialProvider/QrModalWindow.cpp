@@ -282,7 +282,7 @@ LRESULT CALLBACK QrModelessWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         case WM_NCDESTROY:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            return 0;
+            break;
         default:
             break;
     }

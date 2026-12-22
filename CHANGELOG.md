@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.1.2] - 2026-12-22
+
+### Fixed
+- **SQLite Upgrade Migration for `AdminAccounts.LockoutCount` (`DatabaseInitializer.cs`):** Added missing `EnsureColumnAsync("AdminAccounts", "LockoutCount", "INTEGER NOT NULL DEFAULT 0")` migration so existing SQLite databases upgraded from `<= v2.0.2` do not throw `SQLite Error 1: no such column: a.LockoutCount` (`HTTP 500`) on `POST /api/v1/admin/login`.
+
 ## [2.1.1] - 2026-12-22
 
 ### Security & Fixed

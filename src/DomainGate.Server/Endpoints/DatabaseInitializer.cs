@@ -190,6 +190,7 @@ public static class DatabaseInitializer
             await EnsureColumnAsync("RegisteredMachines", "PendingApiKeyNonce", "TEXT NULL");
             await EnsureColumnAsync("RegisteredMachines", "PendingApiKeyTag", "TEXT NULL");
             await EnsureColumnAsync("AdminAccounts", "AuthSource", "TEXT NOT NULL DEFAULT 'Local'");
+            await EnsureColumnAsync("AdminAccounts", "LockoutCount", "INTEGER NOT NULL DEFAULT 0");
             await EnsureColumnAsync("AdminAccounts", "TotpKeyVersion", "INTEGER NOT NULL DEFAULT 1");
 
             using (var createTrusted = conn.CreateCommand())

@@ -8,13 +8,18 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of DomainGate Endpoint is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <!-- Preserve existing SERVERURL and DEFAULTDOMAIN on upgrades/repairs; on fresh installs, write only when supplied -->
-    <Property Id="SERVERURL" Secure="yes">
+    <!-- Preserve existing SERVERURL and DEFAULTDOMAIN on upgrades/repairs without clobbering explicit CLI overrides;
+         on fresh installs without SERVERURL/DEFAULTDOMAIN, nothing is written so GPO remains the source of truth. -->
+    <Property Id="SERVERURL" Secure="yes" />
+    <Property Id="DEFAULTDOMAIN" Secure="yes" />
+    <Property Id="EXISTING_SERVERURL" Secure="yes">
       <RegistrySearch Id="SearchServerUrl" Root="HKLM" Key="SOFTWARE\DomainGate" Name="ServerUrl" Type="raw" Bitness="always64" />
     </Property>
-    <Property Id="DEFAULTDOMAIN" Secure="yes">
+    <Property Id="EXISTING_DEFAULTDOMAIN" Secure="yes">
       <RegistrySearch Id="SearchDefaultDomain" Root="HKLM" Key="SOFTWARE\DomainGate" Name="DefaultDomain" Type="raw" Bitness="always64" />
     </Property>
+    <SetProperty Id="SERVERURL" Value="[EXISTING_SERVERURL]" After="AppSearch" Condition="NOT SERVERURL AND EXISTING_SERVERURL" />
+    <SetProperty Id="DEFAULTDOMAIN" Value="[EXISTING_DEFAULTDOMAIN]" After="AppSearch" Condition="NOT DEFAULTDOMAIN AND EXISTING_DEFAULTDOMAIN" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="DomainGate">
@@ -53,9 +58,9 @@
         </RegistryKey>
       </Component>
 
-      <!-- Default Fail-Closed Endpoint Configuration in NeverOverwrite components so upgrades/repairs never reset local settings.
-           GPO (HKLM\SOFTWARE\Policies\DomainGate) is the recommended source of truth in production. -->
-      <Component Id="EndpointDefaultConfig" Guid="C192A8F1-5E81-40B2-89B6-3A7E4D92F103" Bitness="always64" NeverOverwrite="yes">
+      <!-- Default Fail-Closed Endpoint Configuration in Permanent + NeverOverwrite component so upgrades/repairs
+           never delete or reset local settings. GPO (HKLM\SOFTWARE\Policies\DomainGate) is the recommended source of truth. -->
+      <Component Id="EndpointDefaultConfig" Guid="C192A8F1-5E81-40B2-89B6-3A7E4D92F103" Bitness="always64" NeverOverwrite="yes" Permanent="yes">
         <RegistryKey Root="HKLM" Key="SOFTWARE\DomainGate">
           <RegistryValue Name="EnableForLogon" Type="integer" Value="1" KeyPath="yes" />
           <RegistryValue Name="EnableForUnlock" Type="integer" Value="1" />
@@ -67,11 +72,13 @@
         </RegistryKey>
       </Component>
 
-      <Component Id="EndpointServerUrlConfig" Guid="C192A8F1-5E81-40B2-89B6-3A7E4D92F104" Bitness="always64" NeverOverwrite="yes" Condition="SERVERURL">
+      <!-- Permanent=yes ensures future MajorUpgrades never remove ServerUrl/DefaultDomain; AppSearch preserves them
+           even when upgrading from legacy 2.0.1.0 MSIs where RemoveExistingProducts deleted the old values. -->
+      <Component Id="EndpointServerUrlConfig" Guid="C192A8F1-5E81-40B2-89B6-3A7E4D92F104" Bitness="always64" Permanent="yes" Condition="SERVERURL">
         <RegistryValue Root="HKLM" Key="SOFTWARE\DomainGate" Name="ServerUrl" Type="string" Value="[SERVERURL]" KeyPath="yes" />
       </Component>
 
-      <Component Id="EndpointDefaultDomainConfig" Guid="C192A8F1-5E81-40B2-89B6-3A7E4D92F105" Bitness="always64" NeverOverwrite="yes" Condition="DEFAULTDOMAIN">
+      <Component Id="EndpointDefaultDomainConfig" Guid="C192A8F1-5E81-40B2-89B6-3A7E4D92F105" Bitness="always64" Permanent="yes" Condition="DEFAULTDOMAIN">
         <RegistryValue Root="HKLM" Key="SOFTWARE\DomainGate" Name="DefaultDomain" Type="string" Value="[DEFAULTDOMAIN]" KeyPath="yes" />
       </Component>
     </ComponentGroup>

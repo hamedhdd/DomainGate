@@ -42,7 +42,7 @@ public static class MobilePushRoutes
 
             var normDomain = canonicalizer.Canonicalize(body.Domain);
             var normUser = LogSanitizer.NormalizeUsername(body.Username);
-            var userRl = rateLimiter.CheckAndConsume($"mobile-pair-user:{normDomain}:{normUser}", 5, TimeSpan.FromMinutes(15));
+            var userRl = await rateLimiter.CheckAndConsumeAsync($"mobile-pair-user:{normDomain}:{normUser}", 5, TimeSpan.FromMinutes(15), ct);
             if (!userRl.Allowed)
                 return Results.Json(new { message = "Too many pairing attempts for this account.", correlationId }, statusCode: StatusCodes.Status429TooManyRequests);
 

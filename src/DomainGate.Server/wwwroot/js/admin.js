@@ -724,8 +724,8 @@
         const tdSt = el('td');
         const statusLabel = m.approvalStatus === 'Pending'
           ? `Pending approval${m.enrollmentRequestedFromIp ? ' (' + m.enrollmentRequestedFromIp + ')' : ''}`
-          : (m.isActive ? 'Active' : (m.approvalStatus === 'Rejected' ? 'Rejected' : 'Revoked'));
-        const statusClass = m.approvalStatus === 'Pending' ? 'tag tag-warn' : (m.isActive ? 'tag tag-ok' : 'tag tag-err');
+          : (m.isActive ? 'Active' : (m.quarantinedAtUtc ? 'Quarantined' : (m.approvalStatus === 'Rejected' ? 'Rejected' : 'Revoked')));
+        const statusClass = (m.approvalStatus === 'Pending' || m.quarantinedAtUtc) ? 'tag tag-warn' : (m.isActive ? 'tag tag-ok' : 'tag tag-err');
         tdSt.appendChild(el('span', statusClass, statusLabel));
         tr.appendChild(tdSt);
 
@@ -758,7 +758,7 @@
             loadMachines();
           });
           mActs.appendChild(btnRevoke);
-        } else if (m.approvalStatus === 'Approved') {
+        } else if (m.quarantinedAtUtc && m.approvalStatus === 'Approved') {
           const btnReactivate = el('button', 'btn btn-primary btn-sm', 'Reactivate');
           btnReactivate.type = 'button';
           btnReactivate.addEventListener('click', async () => {

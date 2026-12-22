@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.0.5] - 2026-12-22
+
+### Security & Fixed
+- **Strict Quarantine-Only Machine Reactivation (`Entities.cs`, `DatabaseInitializer.cs`, `MfaOrchestrator.cs`, `AdminRoutes.cs`, `admin.js`):**
+  - Added dedicated `QuarantinedAtUtc` and `QuarantineReason` fields to `RegisteredMachine`, populated exclusively by the spray-quarantine branch and cleared upon reactivation or permanent revocation.
+  - `POST /api/v1/admin/machines/{id}/reactivate` now requires `QuarantinedAtUtc != null && ApprovalStatus == "Approved"` (returning `409 Conflict` for revoked, pending, or rejected machines) and never modifies `ApprovalStatus`.
+  - Admin Console (`admin.js`) displays the `Quarantined` badge and **Reactivate** button exclusively on spray-quarantined approved rows.
+- **Eliminated Remaining Sync-Over-Async DB Rate-Limit Calls (`EndpointAuthRoutes.cs`, `MobilePushRoutes.cs`):**
+  - Switched `login-enroll:`, `login-enroll-mach:`, `login-enroll-confirm:`, and `mobile-pair-user:` rate-limit checks to `await rateLimiter.CheckAndConsumeAsync(..., ct)` so bursts never block thread-pool threads.
+
 ## [2.0.4] - 2026-12-22
 
 ### Fixed & Hardened

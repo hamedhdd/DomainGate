@@ -1468,4 +1468,70 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         }
         Assert.Equal(1, lastMissingUser!.FailedAttempts);
     }
+
+    [Fact]
+    public async Task MachineReactivate_AllowsOnlySprayQuarantined_RejectsRevokedPendingAndRejectedWith409()
+    {
+        using var adminClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        await CompleteAdminLoginAndMfaEnrollAsync(adminClient, "secadmin", "StrongTestAdmin!2026");
+
+        Guid revokedId, pendingId, rejectedId, quarantinedId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var reg = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+
+            var mRevoked = await reg.RegisterOrRotateMachineAsync("CORP", "REVOKED-WS", null);
+            revokedId = mRevoked.MachineId;
+            var rRow = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == revokedId);
+            rRow.IsActive = false;
+
+            var mPending = new RegisteredMachine { Domain = "CORP", MachineName = "PENDING-WS", ApiKeyPrefix = "pnd12345", ApiKeyHash = "h", EncryptedHmacKeyBase64 = "e", HmacNonceBase64 = "n", HmacTagBase64 = "t", IsActive = false, ApprovalStatus = "Pending" };
+            pendingId = mPending.Id;
+            db.RegisteredMachines.Add(mPending);
+
+            var mRejected = new RegisteredMachine { Domain = "CORP", MachineName = "REJECTED-WS", ApiKeyPrefix = "rej12345", ApiKeyHash = "h", EncryptedHmacKeyBase64 = "e", HmacNonceBase64 = "n", HmacTagBase64 = "t", IsActive = false, ApprovalStatus = "Rejected" };
+            rejectedId = mRejected.Id;
+            db.RegisteredMachines.Add(mRejected);
+
+            var mQuar = await reg.RegisterOrRotateMachineAsync("CORP", "QUAR-WS", null);
+            quarantinedId = mQuar.MachineId;
+            var qRow = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == quarantinedId);
+            qRow.IsActive = false;
+            qRow.QuarantinedAtUtc = DateTimeOffset.UtcNow;
+            qRow.QuarantineReason = "Spray detected";
+
+            await db.SaveChangesAsync();
+        }
+
+        async Task<HttpResponseMessage> PostReactivate(Guid id)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/machines/{id}/reactivate");
+            req.Headers.Add("X-DomainGate-Csrf", "1");
+            return await adminClient.SendAsync(req);
+        }
+
+        Assert.Equal(HttpStatusCode.Conflict, (await PostReactivate(revokedId)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await PostReactivate(pendingId)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await PostReactivate(rejectedId)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostReactivate(quarantinedId)).StatusCode);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var rRow = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == revokedId);
+            var pRow = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == pendingId);
+            var jRow = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == rejectedId);
+            var qRow = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == quarantinedId);
+
+            Assert.False(rRow.IsActive);
+            Assert.False(pRow.IsActive);
+            Assert.Equal("Pending", pRow.ApprovalStatus);
+            Assert.False(jRow.IsActive);
+            Assert.Equal("Rejected", jRow.ApprovalStatus);
+            Assert.True(qRow.IsActive);
+            Assert.Null(qRow.QuarantinedAtUtc);
+            Assert.Null(qRow.QuarantineReason);
+        }
+    }
 }

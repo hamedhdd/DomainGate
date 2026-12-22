@@ -29,7 +29,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "2.0.4",
+            version = "2.0.5",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -238,8 +238,8 @@ public static class EndpointAuthRoutes
             var domain = canonicalizer.Canonicalize(body.Domain);
             var normUser = LogSanitizer.NormalizeUsername(body.Username);
 
-            var rlUser = rateLimiter.CheckAndConsume($"login-enroll:{domain}:{normUser}", 5, TimeSpan.FromMinutes(15));
-            var rlMach = rateLimiter.CheckAndConsume($"login-enroll-mach:{machine.MachineName}", 20, TimeSpan.FromMinutes(15));
+            var rlUser = await rateLimiter.CheckAndConsumeAsync($"login-enroll:{domain}:{normUser}", 5, TimeSpan.FromMinutes(15), ct);
+            var rlMach = await rateLimiter.CheckAndConsumeAsync($"login-enroll-mach:{machine.MachineName}", 20, TimeSpan.FromMinutes(15), ct);
             if (!rlUser.Allowed || !rlMach.Allowed)
                 return Results.Json(new { succeeded = false, message = "Too many enrollment attempts. Please wait and try again.", correlationId }, statusCode: StatusCodes.Status429TooManyRequests);
 
@@ -316,7 +316,7 @@ public static class EndpointAuthRoutes
             var domain = canonicalizer.Canonicalize(body.Domain);
             var normUser = LogSanitizer.NormalizeUsername(body.Username);
 
-            var rl = rateLimiter.CheckAndConsume($"login-enroll-confirm:{domain}:{normUser}", 10, TimeSpan.FromMinutes(5));
+            var rl = await rateLimiter.CheckAndConsumeAsync($"login-enroll-confirm:{domain}:{normUser}", 10, TimeSpan.FromMinutes(5), ct);
             if (!rl.Allowed)
                 return Results.Json(new { succeeded = false, message = "Too many confirmation attempts. Please wait and try again.", correlationId }, statusCode: StatusCodes.Status429TooManyRequests);
 

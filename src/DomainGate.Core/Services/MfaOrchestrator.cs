@@ -181,6 +181,8 @@ public sealed class MfaOrchestrator
                         if (regMachine.IsActive)
                         {
                             regMachine.IsActive = false;
+                            regMachine.QuarantinedAtUtc = now;
+                            regMachine.QuarantineReason = $"Spray detected ({sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m)";
                             await _machines.SaveChangesAsync(ct);
                         }
                         quarantined = true;

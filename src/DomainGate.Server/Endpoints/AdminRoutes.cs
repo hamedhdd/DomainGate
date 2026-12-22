@@ -515,6 +515,8 @@ public static class AdminRoutes
                 m.ApiKeyPrefix,
                 m.IsActive,
                 m.ApprovalStatus,
+                m.QuarantinedAtUtc,
+                m.QuarantineReason,
                 m.EnrollmentRequestedFromIp,
                 m.AgentVersion,
                 m.CreatedAtUtc,
@@ -1136,9 +1138,17 @@ public static class AdminRoutes
         {
             var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == id, ct);
             if (machine is null) return Results.NotFound();
+            if (machine.QuarantinedAtUtc is null || !string.Equals(machine.ApprovalStatus, "Approved", StringComparison.Ordinal))
+            {
+                return Results.Conflict(new
+                {
+                    error = "Only spray-quarantined approved machines can be reactivated. Revoked, pending, or rejected machines cannot be reactivated."
+                });
+            }
+
             machine.IsActive = true;
-            if (machine.ApprovalStatus != "Approved")
-                machine.ApprovalStatus = "Approved";
+            machine.QuarantinedAtUtc = null;
+            machine.QuarantineReason = null;
             await db.SaveChangesAsync(ct);
             await failureTracker.ClearMachineSprayFailuresAsync(machine.MachineName, ct);
 
@@ -1156,6 +1166,8 @@ public static class AdminRoutes
             var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == id, ct);
             if (machine is null) return Results.NotFound();
             machine.IsActive = false;
+            machine.QuarantinedAtUtc = null;
+            machine.QuarantineReason = null;
             await db.SaveChangesAsync(ct);
 
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;

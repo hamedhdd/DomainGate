@@ -200,6 +200,87 @@ bool HexToBytes(const std::wstring& hex, std::vector<BYTE>& out) {
     return true;
 }
 
+bool GenerateRandomHexNonce(std::string& outHex) noexcept {
+    BYTE buf[16]{};
+    if (BCryptGenRandom(nullptr, buf, sizeof(buf), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        return false;
+    }
+    bool ok = false;
+    try {
+        outHex = BytesToLowerHex(buf, sizeof(buf));
+        ok = true;
+    } catch (...) {}
+    SecureZeroMemory(buf, sizeof(buf));
+    return ok;
+}
+
+bool ConstantTimeEqualsAsciiIgnoreCase(const std::string& a, const std::string& b) noexcept {
+    if (a.size() != b.size() || a.empty()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        diff |= static_cast<unsigned char>(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+std::string NormalizeHexThumbprint(const std::wstring& raw) {
+    std::string out;
+    for (wchar_t c : raw) {
+        if ((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F')) {
+            char ch = static_cast<char>(c);
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+bool VerifyServerCertIssuerPin(HINTERNET hRequest, const std::vector<std::wstring>& allowedThumbprints) noexcept {
+    if (allowedThumbprints.empty()) return true;
+    PCCERT_CONTEXT pServerCert = nullptr;
+    DWORD cbCert = sizeof(pServerCert);
+    if (!WinHttpQueryOption(hRequest, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &pServerCert, &cbCert) || !pServerCert) {
+        return false;
+    }
+
+    bool matched = false;
+    PCCERT_CHAIN_CONTEXT pChainContext = nullptr;
+    CERT_CHAIN_PARA chainPara{};
+    chainPara.cbSize = sizeof(chainPara);
+    if (CertGetCertificateChain(nullptr, pServerCert, nullptr, pServerCert->hCertStore, &chainPara, 0, nullptr, &pChainContext) && pChainContext) {
+        if (pChainContext->cChain > 0 && pChainContext->rgpChain[0]) {
+            const CERT_SIMPLE_CHAIN* pChain = pChainContext->rgpChain[0];
+            // Check issuing/root CA elements (index >= 1); if self-signed (cElement == 1), allow explicit pin on element 0.
+            DWORD startIdx = (pChain->cElement >= 2) ? 1u : 0u;
+            for (DWORD i = startIdx; i < pChain->cElement && !matched; ++i) {
+                PCCERT_CONTEXT pElem = pChain->rgpElement[i]->pCertContext;
+                BYTE sha1[20]{};
+                DWORD cbSha1 = sizeof(sha1);
+                if (pElem && CertGetCertificateContextProperty(pElem, CERT_HASH_PROP_ID, sha1, &cbSha1) && cbSha1 == sizeof(sha1)) {
+                    try {
+                        std::string elemHex = BytesToLowerHex(sha1, sizeof(sha1));
+                        for (const auto& rawPin : allowedThumbprints) {
+                            std::string normPin = NormalizeHexThumbprint(rawPin);
+                            if (normPin.size() == 40 && ConstantTimeEqualsAsciiIgnoreCase(elemHex, normPin)) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    } catch (...) {}
+                }
+            }
+        }
+        CertFreeCertificateChain(pChainContext);
+    }
+
+    CertFreeCertificateContext(pServerCert);
+    return matched;
+}
+
 #ifdef DOMAINGATE_ENABLE_TEST_HOOKS
 bool IsLocalhostHost(const std::wstring& host) {
     return _wcsicmp(host.c_str(), L"127.0.0.1") == 0
@@ -337,13 +418,22 @@ bool AuthHttpClient::SendJsonRequestToUrl(
         }
 
         std::wstring headers = L"Content-Type: application/json\r\nAccept: application/json\r\n";
+        std::vector<BYTE> hmacKeyBytes;
+        struct HmacKeyScrubber {
+            std::vector<BYTE>& k;
+            ~HmacKeyScrubber() {
+                if (!k.empty()) SecureZeroMemory(k.data(), k.size());
+            }
+        } hmacScrubber{ hmacKeyBytes };
+        std::string requestNonce;
+
         if (!_cfg.machineApiKey.empty()) {
             headers += L"X-DomainGate-Machine-Key: ";
             headers += _cfg.machineApiKey.str();
             headers += L"\r\n";
 
             // Mandatory CNG HMAC-SHA256 request signing over timestamp.METHOD.pathAndQuery.sha256(body)
-            std::vector<BYTE> hmacKeyBytes;
+            // + random X-DomainGate-Request-Nonce for cryptographic server response verification.
             if (DecodeBase64(_cfg.machineHmacKeyB64.str(), hmacKeyBytes)) {
                 std::string bodyHash;
                 if (ComputeSha256Hex(jsonBodyUtf8, bodyHash)) {
@@ -359,8 +449,10 @@ bool AuthHttpClient::SendJsonRequestToUrl(
                         headers += L"X-DomainGate-Timestamp: " + Utf8ToWide(tsStr) + L"\r\n";
                         headers += L"X-DomainGate-Signature: " + Utf8ToWide(sigHex) + L"\r\n";
                     }
+                    if (GenerateRandomHexNonce(requestNonce)) {
+                        headers += L"X-DomainGate-Request-Nonce: " + Utf8ToWide(requestNonce) + L"\r\n";
+                    }
                 }
-                SecureZeroMemory(hmacKeyBytes.data(), hmacKeyBytes.size());
             }
         }
 
@@ -397,30 +489,63 @@ bool AuthHttpClient::SendJsonRequestToUrl(
 
         bool transportReachedServer = false;
         if (received) {
-            DWORD statusCode = 0;
-            DWORD statusSize = sizeof(statusCode);
-            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
-                outHttpStatus = statusCode;
+            // Optional GPO Enterprise CA issuer pinning check before trusting any response bytes.
+            if (isHttps && !_cfg.serverCertIssuerThumbprints.empty() && !VerifyServerCertIssuerPin(hRequest, _cfg.serverCertIssuerThumbprints)) {
+                outHttpStatus = 495; // Fail closed unconditionally (even in pilot fail-open mode)
+                outResponseUtf8.clear();
                 transportReachedServer = true;
-
-                constexpr size_t kMaxResp = 64u * 1024u;
-                DWORD avail = 0;
-                while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-                    if (outResponseUtf8.size() + avail > kMaxResp) {
-                        transportReachedServer = false;
-                        break;
-                    }
-                    std::string chunk(avail, '\0');
-                    DWORD readBytes = 0;
-                    if (!WinHttpReadData(hRequest, chunk.data(), avail, &readBytes)) {
-                        lastErr = GetLastError();
-                        transportReachedServer = false;
-                        break;
-                    }
-                    outResponseUtf8.append(chunk.data(), readBytes);
-                }
             } else {
-                lastErr = GetLastError();
+                DWORD statusCode = 0;
+                DWORD statusSize = sizeof(statusCode);
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
+                    outHttpStatus = statusCode;
+                    transportReachedServer = true;
+
+                    constexpr size_t kMaxResp = 64u * 1024u;
+                    DWORD avail = 0;
+                    while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+                        if (outResponseUtf8.size() + avail > kMaxResp) {
+                            transportReachedServer = false;
+                            break;
+                        }
+                        std::string chunk(avail, '\0');
+                        DWORD readBytes = 0;
+                        if (!WinHttpReadData(hRequest, chunk.data(), avail, &readBytes)) {
+                            lastErr = GetLastError();
+                            transportReachedServer = false;
+                            break;
+                        }
+                        outResponseUtf8.append(chunk.data(), readBytes);
+                    }
+
+                    // Mandatory cryptographic response signature verification when HMAC key + nonce are present
+                    // and the server returned a 2xx logon/policy/decision response.
+                    if (transportReachedServer && !hmacKeyBytes.empty() && !requestNonce.empty() && statusCode >= 200 && statusCode < 300) {
+                        bool respSigValid = false;
+                        wchar_t sigHeaderBuf[256]{};
+                        DWORD sigHeaderBytes = sizeof(sigHeaderBuf);
+                        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CUSTOM, L"X-DomainGate-Response-Signature", sigHeaderBuf, &sigHeaderBytes, WINHTTP_NO_HEADER_INDEX)) {
+                            std::string actualSig = WideToUtf8(std::wstring(sigHeaderBuf, sigHeaderBytes / sizeof(wchar_t)));
+                            std::string respBodyHash;
+                            std::string expectedSig;
+                            if (ComputeSha256Hex(outResponseUtf8, respBodyHash)) {
+                                std::string canonicalResp = requestNonce + "." + std::to_string(statusCode) + "." + respBodyHash;
+                                if (ComputeHmacSha256Hex(hmacKeyBytes, canonicalResp, expectedSig) &&
+                                    ConstantTimeEqualsAsciiIgnoreCase(actualSig, expectedSig)) {
+                                    respSigValid = true;
+                                }
+                            }
+                        }
+
+                        if (!respSigValid) {
+                            // Fail closed unconditionally (never trust unsigned or spoofed "Bypass" / "consumed: true").
+                            outResponseUtf8.clear();
+                            outHttpStatus = 498;
+                        }
+                    }
+                } else {
+                    lastErr = GetLastError();
+                }
             }
         }
 

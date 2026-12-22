@@ -281,6 +281,72 @@ public sealed class AdminNetworkAllowlistMiddleware
 }
 
 /// <summary>
+/// Optional CIDR network allowlist for /api/v1/self-service/* and /self-service.html
+/// (configured via DomainGate:SelfServiceAllowedCidrs). Fail-closed if configured with invalid entries.
+/// </summary>
+public sealed class SelfServiceNetworkAllowlistMiddleware
+{
+    private readonly RequestDelegate _next;
+    private readonly List<IPNetwork> _allowedNetworks = [];
+
+    public SelfServiceNetworkAllowlistMiddleware(RequestDelegate next, IConfiguration configuration)
+    {
+        _next = next;
+        var raw = configuration.GetSection("DomainGate:SelfServiceAllowedCidrs").Get<string[]>();
+        if (raw is { Length: > 0 })
+        {
+            var invalidEntries = new List<string>();
+            foreach (var entry in raw)
+            {
+                if (string.IsNullOrWhiteSpace(entry)) continue;
+                var trimmed = entry.Trim();
+                if (IPNetwork.TryParse(trimmed, out var net))
+                {
+                    _allowedNetworks.Add(net);
+                }
+                else if (IPAddress.TryParse(trimmed, out var ip))
+                {
+                    int prefix = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128;
+                    _allowedNetworks.Add(new IPNetwork(ip, prefix));
+                }
+                else
+                {
+                    invalidEntries.Add(trimmed);
+                }
+            }
+
+            if (invalidEntries.Count > 0 || _allowedNetworks.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid DomainGate:SelfServiceAllowedCidrs configuration (bad entries: {string.Join(", ", invalidEntries)}). Refusing to start fail-open; fix CIDR syntax or remove the setting.");
+            }
+        }
+    }
+
+    public async Task InvokeAsync(HttpContext context)
+    {
+        if (_allowedNetworks.Count > 0 &&
+            (context.Request.Path.StartsWithSegments("/api/v1/self-service", StringComparison.OrdinalIgnoreCase) ||
+             context.Request.Path.Equals("/self-service.html", StringComparison.OrdinalIgnoreCase)))
+        {
+            var remote = context.Connection.RemoteIpAddress;
+            if (remote is not null && remote.IsIPv4MappedToIPv6)
+                remote = remote.MapToIPv4();
+
+            bool allowed = remote is not null && _allowedNetworks.Any(n => n.Contains(remote));
+            if (!allowed)
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new { error = "Self-Service Portal access is restricted to allowlisted internal networks." });
+                return;
+            }
+        }
+
+        await _next(context);
+    }
+}
+
+/// <summary>
 /// Enforces Admin RBAC role authorization (SuperAdmin, Operator, Auditor).
 /// </summary>
 public sealed class RequireAdminRoleFilter(params string[] allowedRoles) : IEndpointFilter

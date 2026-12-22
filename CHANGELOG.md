@@ -2,6 +2,25 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.1.0] - 2026-12-22
+
+### Security
+1. **Self-Service Password Oracle Eliminated & Per-Account DB Rate Limit (`SelfServiceRoutes.cs`):**
+   - `POST /api/v1/self-service/authenticate` now returns an identical generic `401 Unauthorized` (`{"error":"Invalid credentials or code."}`) for unmanaged domains, wrong passwords, wrong MFA codes, and disabled/missing users (detailed reasons are logged to the audit trail only).
+   - Added a database-backed per-account rate limit (`self-service-user:{domain}\{user}`, 5 attempts per 15 minutes) checked before AD credential validation.
+2. **Self-Service Push Step-Up, Out-of-Band Alerts & Network Allowlist (`SelfServiceRoutes.cs`, `AdminSessionStore.cs`, `Program.cs`):**
+   - Users with an already-enrolled push device must complete a fresh push approval (`POST /api/v1/self-service/step-up/push` + `/step-up/confirm`) before minting recovery codes or phone pairing codes so a single phished TOTP code cannot establish a permanent factor; TOTP-only sessions remain permitted when no push device is enrolled.
+   - Emits out-of-band notifications via `ISmsNotificationProvider` (when configured) and SIEM `SecurityAlert_SelfServiceFactorChanged` audit events on factor changes.
+   - Added `DomainGate:SelfServiceAllowedCidrs` middleware (`SelfServiceNetworkAllowlistMiddleware`) guarding `/api/v1/self-service/*` and `/self-service.html`.
+3. **Cryptographic Server Response Signing & Optional Server CA Issuer Pinning (`MachineAuthEndpointFilter.cs`, `AuthHttpClient.cpp`, `Config.h/.cpp`, `DomainGate.admx/.adml`):**
+   - `DomainGateCP.dll` now sends a 16-byte CSPRNG `X-DomainGate-Request-Nonce` on every `/api/v1/auth/*` request; `MachineAuthMiddleware` signs the response (`X-DomainGate-Response-Signature = HMAC-SHA256(machineHmacKey, "{nonce}.{statusCode}.{sha256Hex(body)}")`) and the credential provider verifies it in constant time, failing closed unconditionally if missing or tampered.
+   - Added optional GPO setting `ServerCertIssuerThumbprints` verified via `WINHTTP_OPTION_SERVER_CERT_CONTEXT` + `CertGetCertificateChain` before trusting any response bytes.
+4. **Database-Backed Self-Service Sessions & Live Disabled Checks (`Entities.cs`, `DomainGateDbContext.cs`, `DatabaseInitializer.cs`, `DataRetentionHostedService.cs`, `SelfServiceRoutes.cs`):**
+   - Moved self-service sessions from static in-memory `ConcurrentDictionary` to `SelfServiceSessions` with periodic 5-minute expiration cleanup.
+   - Re-loads and checks `!user.IsDisabled` on every self-service endpoint (`/me`, `/recovery-codes`, `/phone-pairing-code`, `/trusted-machines`, `/step-up/*`).
+5. **Isolated Self-Service from Shared Machine Limits & Spray Tracking (`Contracts.cs`, `MfaOrchestrator.cs`, `SelfServiceRoutes.cs`):**
+   - Added `SkipMachineLimitsAndSpray` on `MfaVerificationRequest` so self-service portal traffic cannot exhaust `verify-machine:SELF-SERVICE` for other users or trigger `QuarantineTargetMissing` spray alerts.
+
 ## [2.0.5] - 2026-12-22
 
 ### Security & Fixed

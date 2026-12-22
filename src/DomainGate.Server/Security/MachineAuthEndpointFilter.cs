@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Infrastructure.Services;
@@ -92,6 +93,57 @@ public sealed class MachineAuthMiddleware(RequestDelegate next)
         }
 
         http.Items["AuthenticatedMachine"] = machine;
-        await next(http);
+
+        // Cryptographic response signing: when the workstation sends X-DomainGate-Request-Nonce and has an HMAC key,
+        // sign HMAC-SHA256(machineHmacKey, "{nonce}.{statusCode}.{sha256Hex(responseBody)}") in X-DomainGate-Response-Signature
+        // so logon decisions ("Bypass", "consumed: true") do not rely on TLS trust alone.
+        string? requestNonce = http.Request.Headers["X-DomainGate-Request-Nonce"].FirstOrDefault()?.Trim();
+        bool canSignResponse = !string.IsNullOrWhiteSpace(requestNonce)
+            && requestNonce.Length <= 64
+            && !string.IsNullOrWhiteSpace(machine.EncryptedHmacKeyBase64)
+            && !string.IsNullOrWhiteSpace(machine.HmacNonceBase64)
+            && !string.IsNullOrWhiteSpace(machine.HmacTagBase64);
+
+        if (!canSignResponse)
+        {
+            await next(http);
+            return;
+        }
+
+        var originalBody = http.Response.Body;
+        using var respBuffer = new MemoryStream();
+        http.Response.Body = respBuffer;
+        try
+        {
+            await next(http);
+
+            byte[] respBytes = respBuffer.ToArray();
+            string respSha256 = Convert.ToHexString(SHA256.HashData(respBytes)).ToLowerInvariant();
+            string canonicalResp = $"{requestNonce}.{http.Response.StatusCode}.{respSha256}";
+
+            var protector = http.RequestServices.GetRequiredService<ISecretProtector>();
+            byte[] hmacKey = protector.Decrypt(new EncryptedPayload(
+                machine.EncryptedHmacKeyBase64, machine.HmacNonceBase64, machine.HmacTagBase64));
+            try
+            {
+                string respSig = Convert.ToHexString(HMACSHA256.HashData(hmacKey, Encoding.UTF8.GetBytes(canonicalResp))).ToLowerInvariant();
+                http.Response.Headers["X-DomainGate-Response-Signature"] = respSig;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(hmacKey);
+            }
+
+            http.Response.Body = originalBody;
+            http.Response.ContentLength = respBytes.Length;
+            if (respBytes.Length > 0)
+            {
+                await originalBody.WriteAsync(respBytes, http.RequestAborted);
+            }
+        }
+        finally
+        {
+            http.Response.Body = originalBody;
+        }
     }
 }

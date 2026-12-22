@@ -70,6 +70,10 @@ public sealed class DataRetentionHostedService : BackgroundService
             .Where(s => s.ExpiresAtUtc <= now || s.LastActivityUtc < idleCutoff)
             .ExecuteDeleteAsync(ct);
 
+        int delSelfSessions = await db.SelfServiceSessions
+            .Where(s => s.ExpiresAtUtc <= now)
+            .ExecuteDeleteAsync(ct);
+
         int delCounters = await db.RateLimitCounters
             .Where(c => c.ExpiresAtUtc <= now)
             .ExecuteDeleteAsync(ct);
@@ -86,11 +90,11 @@ public sealed class DataRetentionHostedService : BackgroundService
             .Where(l => l.UpdatedAtUtc < staleLockoutCutoff)
             .ExecuteDeleteAsync(ct);
 
-        if (delSessions + delCounters + delEvents + delTokens + delLockouts > 0)
+        if (delSessions + delSelfSessions + delCounters + delEvents + delTokens + delLockouts > 0)
         {
             _logger.LogDebug(
-                "Retention sweep purged {Sessions} sessions, {Counters} rate counters, {Events} rate events, {Tokens} consumed tokens, {Lockouts} stale machine lockouts.",
-                delSessions, delCounters, delEvents, delTokens, delLockouts);
+                "Retention sweep purged {Sessions} admin sessions, {SelfSessions} self-service sessions, {Counters} rate counters, {Events} rate events, {Tokens} consumed tokens, {Lockouts} stale machine lockouts.",
+                delSessions, delSelfSessions, delCounters, delEvents, delTokens, delLockouts);
         }
     }
 }

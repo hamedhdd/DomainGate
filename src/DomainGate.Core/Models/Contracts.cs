@@ -51,7 +51,8 @@ public sealed record MfaVerificationRequest(
     string ClientIp,
     LogonScenario Scenario,
     string CorrelationId,
-    Guid? MachineId = null);
+    Guid? MachineId = null,
+    bool SkipMachineLimitsAndSpray = false);
 
 public sealed record MfaVerificationResult(
     bool Succeeded,

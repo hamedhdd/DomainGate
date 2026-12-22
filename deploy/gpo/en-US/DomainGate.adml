@@ -14,7 +14,7 @@
       <string id="MfaScenarios">Protected Logon Scenarios</string>
       <string id="MfaScenarios_Help">Controls which Windows logon flows enforce DomainGate 2FA using strict allowlist filtering (blocking Windows Password, Hello PIN/Biometrics, and unapproved tiles). Note: RDP with Network Level Authentication (NLA/CredSSP) authenticates before LogonUI runs; use RD Gateway MFA or Phase 2 PKINIT for NLA-enforced RDP.</string>
       <string id="ResilienceAndRecovery">Failure Mode and Safe Mode Recovery</string>
-      <string id="ResilienceAndRecovery_Help">Leave FailOpenOnServerError unchecked (Fail-Closed) in production. Protect physical Safe Mode with BitLocker, UEFI passwords, and LAPS.</string>
+      <string id="ResilienceAndRecovery_Help">Leave FailOpenOnServerError and AllowSafeModeBypass unchecked (Fail-Closed) in production. Use remote WinRM (Invoke-Command) for emergency endpoint recovery.</string>
     </stringTable>
     <presentationTable>
       <presentation id="ServerConnection">
@@ -22,6 +22,7 @@
         <textBox refId="SecondaryServerUrls"><label>Secondary Failover HTTPS URLs (optional, semicolon-separated, e.g. https://mfa02.corp.local:8443)</label></textBox>
         <textBox refId="DefaultDomain"><label>Default NetBIOS Domain</label></textBox>
         <textBox refId="ClientCertThumbprint"><label>mTLS Machine Certificate Thumbprint (optional)</label></textBox>
+        <textBox refId="ServerCertIssuerThumbprints"><label>Pinned Server CA Issuer SHA-1 Thumbprints (optional, semicolon/comma-separated)</label></textBox>
         <decimalTextBox refId="TimeoutMs" defaultValue="8000">HTTP Timeout (ms, 2000-30000)</decimalTextBox>
       </presentation>
       <presentation id="MfaScenarios">

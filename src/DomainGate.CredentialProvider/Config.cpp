@@ -140,6 +140,8 @@ void ApplyFromKey(const wchar_t* keyPath, ProviderConfig& cfg) noexcept {
         ParseUrlList(strVal, cfg.secondaryServerUrls);
     if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"ClientCertThumbprint", strVal))
         cfg.clientCertThumbprint = strVal;
+    if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"ServerCertIssuerThumbprints", strVal))
+        ParseUrlList(strVal, cfg.serverCertIssuerThumbprints);
     if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"DefaultDomain", strVal))
         cfg.defaultDomain = strVal;
     if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"AllowedExtraProviderGuids", strVal))

@@ -13,6 +13,7 @@ struct ProviderConfig {
     SecureWString machineApiKey;
     SecureWString machineHmacKeyB64;
     std::wstring clientCertThumbprint;
+    std::vector<std::wstring> serverCertIssuerThumbprints;
     std::wstring defaultDomain;
     std::vector<GUID> allowedExtraProviders;
     bool enableForLogon = true;
@@ -37,6 +38,7 @@ struct ProviderConfig {
         out.machineApiKey.assign(machineApiKey.str());
         out.machineHmacKeyB64.assign(machineHmacKeyB64.str());
         out.clientCertThumbprint = clientCertThumbprint;
+        out.serverCertIssuerThumbprints = serverCertIssuerThumbprints;
         out.defaultDomain = defaultDomain;
         out.allowedExtraProviders = allowedExtraProviders;
         out.enableForLogon = enableForLogon;

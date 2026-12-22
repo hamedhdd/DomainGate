@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using System.Text;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Core.Services;
@@ -11,17 +11,19 @@ namespace DomainGate.Server.Endpoints;
 
 /// <summary>
 /// Opt-in self-service portal (/self-service.html + /api/v1/self-service/*), gated behind
-/// DomainGate:EnableSelfServicePortal=true (default false). Requires AD password + current MFA
-/// verification before allowing users to regenerate recovery codes, issue a one-time phone pairing
-/// code for device replacement, or revoke active trusted-machine sessions.
+/// DomainGate:EnableSelfServicePortal=true (default false) and optional DomainGate:SelfServiceAllowedCidrs.
+/// Uses database-backed sessions, uniform generic 401 responses (no password oracle), DB-backed per-account
+/// rate limiting, live user.IsDisabled checks, push step-up for factor changes when a push device is enrolled,
+/// and out-of-band notification via ISmsNotificationProvider / SIEM audit alerts.
 /// </summary>
 public static class SelfServiceRoutes
 {
     private const string CookieName = "dg_self_session";
-    private sealed record SelfSession(Guid UserId, string Domain, string SamAccountName, DateTimeOffset ExpiresAtUtc);
-    private static readonly ConcurrentDictionary<string, SelfSession> Sessions = new();
+    private const string GenericAuthError = "Invalid credentials or code.";
+    private static readonly TimeSpan PushStepUpValidity = TimeSpan.FromMinutes(5);
 
     public sealed record SelfServiceAuthRequest(string Domain, string Username, string Password, string Code);
+    public sealed record SelfServicePushConfirmRequest(Guid ChallengeId);
 
     public static void MapSelfServiceRoutes(this WebApplication app)
     {
@@ -50,43 +52,80 @@ public static class SelfServiceRoutes
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             MfaOrchestrator orchestrator,
             IUserRepository users,
+            DomainGateDbContext db,
             IRateLimiter rateLimiter,
             IAuditLogger audit,
             CancellationToken ct) =>
         {
             var ip = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var corr = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
+
             var rl = rateLimiter.CheckAndConsume($"self-service-auth:{ip}", 10, TimeSpan.FromMinutes(5));
             if (!rl.Allowed)
                 return Results.Problem("Too many self-service login attempts.", statusCode: StatusCodes.Status429TooManyRequests);
 
             string rawDomain = string.IsNullOrWhiteSpace(body.Domain) ? adOptions.DefaultDomain : body.Domain.Trim();
-            if (!adOptions.IsManagedDomain(rawDomain))
-                return Results.Unauthorized();
-
-            // SECURITY: Use the exact same canonical domain for AD credential validation, TOTP verification, and user lookup.
             string canonicalDomain = canonicalizer.Canonicalize(rawDomain);
             string username = LogSanitizer.NormalizeUsername(body.Username);
             if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(body.Password) || string.IsNullOrWhiteSpace(body.Code))
                 return Results.BadRequest(new { error = "Domain, username, password, and current 6-digit MFA code are required." });
 
+            // DB-backed per-account rate limit BEFORE AD bind to prevent password-guessing floods across servers.
+            var userRl = await rateLimiter.CheckAndConsumeAsync($"self-service-user:{canonicalDomain}\\{username}", 5, TimeSpan.FromMinutes(15), ct);
+            if (!userRl.Allowed)
+                return Results.Problem("Too many self-service login attempts for this account.", statusCode: StatusCodes.Status429TooManyRequests);
+
+            if (!adOptions.IsManagedDomain(rawDomain))
+            {
+                await audit.WriteAsync(new AuditEventEntry(
+                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, "SELF-SERVICE", ip,
+                    LogonScenario.InteractiveLogon, "Totp", "Rejected: unmanaged domain."), ct);
+                return Results.Json(new { error = GenericAuthError }, statusCode: StatusCodes.Status401Unauthorized);
+            }
+
             bool adOk = await adService.ValidateCredentialsAsync(canonicalDomain, username, body.Password, ct);
             if (!adOk)
-                return Results.Unauthorized();
+            {
+                await audit.WriteAsync(new AuditEventEntry(
+                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, "SELF-SERVICE", ip,
+                    LogonScenario.InteractiveLogon, "Totp", "Rejected: invalid AD password."), ct);
+                return Results.Json(new { error = GenericAuthError }, statusCode: StatusCodes.Status401Unauthorized);
+            }
 
-            var corr = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
             var mfaRes = await orchestrator.VerifyFactorAsync(new MfaVerificationRequest(
-                canonicalDomain, username, MfaFactorType.Totp, body.Code.Trim(), "SELF-SERVICE", ip, LogonScenario.InteractiveLogon, corr), ct);
+                canonicalDomain, username, MfaFactorType.Totp, body.Code.Trim(), "SELF-SERVICE", ip,
+                LogonScenario.InteractiveLogon, corr, MachineId: null, SkipMachineLimitsAndSpray: true), ct);
             if (!mfaRes.Succeeded)
-                return Results.Json(new { error = mfaRes.Message }, statusCode: StatusCodes.Status401Unauthorized);
+            {
+                // Keep detailed failure reason in audit log only; return identical generic 401 to browser.
+                await audit.WriteAsync(new AuditEventEntry(
+                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, "SELF-SERVICE", ip,
+                    LogonScenario.InteractiveLogon, "Totp", $"Rejected MFA: {mfaRes.Message}"), ct);
+                return Results.Json(new { error = GenericAuthError }, statusCode: StatusCodes.Status401Unauthorized);
+            }
 
             var user = await users.FindByDomainUserAsync(canonicalDomain, username, ct);
             if (user is null || user.IsDisabled)
-                return Results.Unauthorized();
+            {
+                await audit.WriteAsync(new AuditEventEntry(
+                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, "SELF-SERVICE", ip,
+                    LogonScenario.InteractiveLogon, "Totp", "Rejected: user not found or disabled."), ct);
+                return Results.Json(new { error = GenericAuthError }, statusCode: StatusCodes.Status401Unauthorized);
+            }
 
             string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-            string hash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)));
+            string hash = HashToken(token);
             var exp = DateTimeOffset.UtcNow.AddMinutes(10);
-            Sessions[hash] = new SelfSession(user.Id, user.Domain, user.SamAccountName, exp);
+
+            db.SelfServiceSessions.Add(new SelfServiceSession
+            {
+                TokenHash = hash,
+                UserId = user.Id,
+                Domain = user.Domain,
+                SamAccountName = user.SamAccountName,
+                ExpiresAtUtc = exp
+            });
+            await db.SaveChangesAsync(ct);
 
             http.Response.Cookies.Append(CookieName, token, new CookieOptions
             {
@@ -101,15 +140,21 @@ public static class SelfServiceRoutes
                 corr, "SelfServiceLogin", "Succeeded", user.Domain, user.SamAccountName, "SELF-SERVICE", ip,
                 LogonScenario.InteractiveLogon, "Totp", "User authenticated to Self-Service Portal with AD password + TOTP."), ct);
 
-            return Results.Ok(new { domain = user.Domain, username = user.SamAccountName, expiresAtUtc = exp });
+            return Results.Ok(new
+            {
+                domain = user.Domain,
+                username = user.SamAccountName,
+                expiresAtUtc = exp,
+                requiresPushStepUpForFactorChanges = user.PushDevices.Any(d => d.IsActive)
+            });
         });
 
-        ss.MapPost("/logout", (HttpContext http) =>
+        ss.MapPost("/logout", async (HttpContext http, DomainGateDbContext db, CancellationToken ct) =>
         {
             if (http.Request.Cookies.TryGetValue(CookieName, out var token) && !string.IsNullOrWhiteSpace(token))
             {
-                string hash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)));
-                Sessions.TryRemove(hash, out _);
+                string hash = HashToken(token);
+                await db.SelfServiceSessions.Where(s => s.TokenHash == hash).ExecuteDeleteAsync(ct);
             }
             http.Response.Cookies.Delete(CookieName, new CookieOptions { Path = "/api/v1/self-service" });
             return Results.Ok(new { loggedOut = true });
@@ -122,11 +167,8 @@ public static class SelfServiceRoutes
             ISmsNotificationProvider sms,
             CancellationToken ct) =>
         {
-            var sess = TryGetSession(http);
-            if (sess is null) return Results.Unauthorized();
-
-            var user = await users.FindByIdAsync(sess.UserId, ct);
-            if (user is null || user.IsDisabled) return Results.Unauthorized();
+            var (sess, user) = await TryGetActiveSessionAndUserAsync(http, db, users, ct);
+            if (sess is null || user is null) return Results.Unauthorized();
 
             var now = DateTimeOffset.UtcNow;
             var trusted = await db.TrustedMachineSessions.AsNoTracking()
@@ -134,6 +176,9 @@ public static class SelfServiceRoutes
                 .OrderByDescending(t => t.TrustedUntilUtc)
                 .Select(t => new { t.MachineName, t.TrustedUntilUtc })
                 .ToListAsync(ct);
+
+            bool hasActivePush = user.PushDevices.Any(d => d.IsActive);
+            bool pushStepUpActive = sess.StepUpPushVerifiedAtUtc is not null && (now - sess.StepUpPushVerifiedAtUtc.Value) <= PushStepUpValidity;
 
             return Results.Ok(new
             {
@@ -144,47 +189,126 @@ public static class SelfServiceRoutes
                 pushDeviceCount = user.PushDevices.Count(d => d.IsActive),
                 unusedRecoveryCodes = user.RecoveryCodes.Count(r => !r.IsUsed),
                 trustedMachines = trusted,
-                smsConfigured = sms.IsConfigured
+                smsConfigured = sms.IsConfigured,
+                requiresPushStepUpForFactorChanges = hasActivePush,
+                pushStepUpVerified = pushStepUpActive
             });
+        });
+
+        // Push step-up initiation for factor modifications when the user already has an enrolled push device.
+        ss.MapPost("/step-up/push", async (
+            HttpContext http,
+            DomainGateDbContext db,
+            IUserRepository users,
+            MfaOrchestrator orchestrator,
+            CancellationToken ct) =>
+        {
+            var (sess, user) = await TryGetActiveSessionAndUserAsync(http, db, users, ct);
+            if (sess is null || user is null) return Results.Unauthorized();
+            if (!user.PushDevices.Any(d => d.IsActive))
+                return Results.BadRequest(new { error = "No active push device is enrolled for this account." });
+
+            var corr = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
+            var ip = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var init = await orchestrator.InitiatePushAsync(new PushInitiationRequest(
+                user.Domain, user.SamAccountName, "SELF-SERVICE", ip, LogonScenario.InteractiveLogon, corr), ct);
+            if (!init.Succeeded)
+                return Results.BadRequest(new { error = init.Message });
+
+            return Results.Ok(new { challengeId = init.ChallengeId, matchNumber = init.MatchNumber, expiresAtUtc = init.ExpiresAtUtc });
+        });
+
+        // Push step-up confirmation: verifies the push challenge was approved by the user's enrolled device.
+        ss.MapPost("/step-up/confirm", async (
+            SelfServicePushConfirmRequest body,
+            HttpContext http,
+            DomainGateDbContext db,
+            IUserRepository users,
+            IPushChallengeRepository challenges,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            var (sess, user) = await TryGetActiveSessionAndUserAsync(http, db, users, ct);
+            if (sess is null || user is null) return Results.Unauthorized();
+
+            var now = DateTimeOffset.UtcNow;
+            var ch = await challenges.FindByIdAsync(body.ChallengeId, ct);
+            if (ch is null || ch.UserId != user.Id || ch.MachineName != "SELF-SERVICE" || ch.ExpiresAtUtc < now)
+                return Results.BadRequest(new { error = "Push challenge not found or expired." });
+
+            if (ch.Status != PushChallengeStatus.Approved)
+                return Results.Ok(new { approved = false, status = ch.Status.ToString() });
+
+            bool claimed = await challenges.TryClaimDecisionTokenAsync(ch.Id, now, ct);
+            if (!claimed)
+                return Results.BadRequest(new { error = "Push approval was already consumed. Initiate a new push." });
+
+            sess.StepUpPushVerifiedAtUtc = now;
+            await db.SaveChangesAsync(ct);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "SelfServicePushStepUp", "Approved",
+                user.Domain, user.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.InteractiveLogon, "Push", "User completed push step-up on enrolled device for self-service factor changes."), ct);
+
+            return Results.Ok(new { approved = true, status = "Approved" });
         });
 
         ss.MapPost("/recovery-codes", async (
             HttpContext http,
+            DomainGateDbContext db,
+            IUserRepository users,
             EnrollmentService enrollment,
+            ISmsNotificationProvider sms,
             IAuditLogger audit,
             CancellationToken ct) =>
         {
-            var sess = TryGetSession(http);
-            if (sess is null) return Results.Unauthorized();
+            var (sess, user) = await TryGetActiveSessionAndUserAsync(http, db, users, ct);
+            if (sess is null || user is null) return Results.Unauthorized();
 
-            var codes = await enrollment.GenerateRecoveryCodesAsync(sess.UserId, 10, ct, performedByAdmin: $"self:{sess.SamAccountName}");
-            await audit.WriteAsync(new AuditEventEntry(
-                http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_SelfServiceRecoveryCodes", "Succeeded",
-                sess.Domain, sess.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-                LogonScenario.Unknown, "RecoveryCode", "User regenerated 10 single-use recovery codes via Self-Service Portal."), ct);
+            if (!HasSatisfiedFactorChangeStepUp(sess, user, DateTimeOffset.UtcNow))
+            {
+                return Results.Json(new
+                {
+                    error = "Approve a push notification on an already-enrolled device before generating recovery codes.",
+                    requirePushStepUp = true
+                }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            var codes = await enrollment.GenerateRecoveryCodesAsync(user.Id, 10, ct, performedByAdmin: $"self:{user.SamAccountName}");
+            await NotifyOutOfBandFactorChangeAsync(user, "10 single-use recovery codes regenerated", sms, audit, http, ct);
 
             return Results.Ok(new { codes });
         });
 
         ss.MapPost("/phone-pairing-code", async (
             HttpContext http,
+            DomainGateDbContext db,
+            IUserRepository users,
             EnrollmentService enrollment,
+            ISmsNotificationProvider sms,
             IAuditLogger audit,
             CancellationToken ct) =>
         {
-            var sess = TryGetSession(http);
-            if (sess is null) return Results.Unauthorized();
+            var (sess, user) = await TryGetActiveSessionAndUserAsync(http, db, users, ct);
+            if (sess is null || user is null) return Results.Unauthorized();
 
-            var pair = await enrollment.IssuePushPairingCodeAsync(sess.UserId, 15, $"self:{sess.SamAccountName}", ct);
-            await audit.WriteAsync(new AuditEventEntry(
-                http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_SelfServicePhoneChange", "Succeeded",
-                sess.Domain, sess.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-                LogonScenario.Unknown, "Push", "User issued a one-time phone pairing code via Self-Service Portal."), ct);
+            if (!HasSatisfiedFactorChangeStepUp(sess, user, DateTimeOffset.UtcNow))
+            {
+                return Results.Json(new
+                {
+                    error = "Approve a push notification on an already-enrolled device before issuing a phone pairing code.",
+                    requirePushStepUp = true
+                }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            var pair = await enrollment.IssuePushPairingCodeAsync(user.Id, 15, $"self:{user.SamAccountName}", ct);
+            await NotifyOutOfBandFactorChangeAsync(user, "one-time phone pairing code issued", sms, audit, http, ct);
 
             return Results.Ok(new
             {
-                domain = sess.Domain,
-                username = sess.SamAccountName,
+                domain = user.Domain,
+                username = user.SamAccountName,
                 pairingCode = pair.PairingCode,
                 expiresAtUtc = pair.ExpiresAtUtc
             });
@@ -192,35 +316,97 @@ public static class SelfServiceRoutes
 
         ss.MapDelete("/trusted-machines", async (
             HttpContext http,
+            DomainGateDbContext db,
+            IUserRepository users,
             ITrustedMachineSessionRepository trustedSessions,
             IAuditLogger audit,
             CancellationToken ct) =>
         {
-            var sess = TryGetSession(http);
-            if (sess is null) return Results.Unauthorized();
+            var (sess, user) = await TryGetActiveSessionAndUserAsync(http, db, users, ct);
+            if (sess is null || user is null) return Results.Unauthorized();
 
-            await trustedSessions.RevokeForUserAsync(sess.UserId, ct);
+            await trustedSessions.RevokeForUserAsync(user.Id, ct);
             await audit.WriteAsync(new AuditEventEntry(
                 http.Items["CorrelationId"]?.ToString() ?? "-", "SelfServiceTrustedMachinesRevoked", "Revoked",
-                sess.Domain, sess.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                user.Domain, user.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 LogonScenario.Unknown, null, "User revoked all active trusted-machine sessions."), ct);
 
             return Results.Ok(new { revoked = true });
         });
     }
 
-    private static SelfSession? TryGetSession(HttpContext http)
+    private static bool HasSatisfiedFactorChangeStepUp(SelfServiceSession sess, UserAccount user, DateTimeOffset now)
+    {
+        // When the user has an active enrolled push device, require a fresh push approval on that device
+        // so a single phished/relayed TOTP code cannot be turned into a permanent factor.
+        // Allow TOTP-only sessions only when the user has no active push device.
+        bool hasActivePush = user.PushDevices.Any(d => d.IsActive);
+        if (!hasActivePush)
+            return true;
+
+        return sess.StepUpPushVerifiedAtUtc is not null && (now - sess.StepUpPushVerifiedAtUtc.Value) <= PushStepUpValidity;
+    }
+
+    private static async Task NotifyOutOfBandFactorChangeAsync(
+        UserAccount user,
+        string actionSummary,
+        ISmsNotificationProvider sms,
+        IAuditLogger audit,
+        HttpContext http,
+        CancellationToken ct)
+    {
+        bool oobNotified = false;
+        if (sms.IsConfigured)
+        {
+            string recipient = !string.IsNullOrWhiteSpace(user.UserPrincipalName) ? user.UserPrincipalName : $"{user.Domain}\\{user.SamAccountName}";
+            try
+            {
+                oobNotified = await sms.SendOtpAsync(recipient, $"DomainGate Security Alert: {actionSummary} for {user.Domain}\\{user.SamAccountName}.", ct);
+            }
+            catch
+            {
+                oobNotified = false;
+            }
+        }
+
+        await audit.WriteAsync(new AuditEventEntry(
+            http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_SelfServiceFactorChanged", "Succeeded",
+            user.Domain, user.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            LogonScenario.Unknown, "SelfService", $"Self-service factor change: {actionSummary} (oobNotified={oobNotified})."), ct);
+    }
+
+    private static async Task<(SelfServiceSession? Session, UserAccount? User)> TryGetActiveSessionAndUserAsync(
+        HttpContext http,
+        DomainGateDbContext db,
+        IUserRepository users,
+        CancellationToken ct)
     {
         if (!http.Request.Cookies.TryGetValue(CookieName, out var token) || string.IsNullOrWhiteSpace(token))
-            return null;
-        string hash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)));
-        if (!Sessions.TryGetValue(hash, out var sess))
-            return null;
+            return (null, null);
+
+        string hash = HashToken(token);
+        var sess = await db.SelfServiceSessions.FirstOrDefaultAsync(s => s.TokenHash == hash, ct);
+        if (sess is null)
+            return (null, null);
+
         if (sess.ExpiresAtUtc <= DateTimeOffset.UtcNow)
         {
-            Sessions.TryRemove(hash, out _);
-            return null;
+            db.SelfServiceSessions.Remove(sess);
+            await db.SaveChangesAsync(ct);
+            return (null, null);
         }
-        return sess;
+
+        var user = await users.FindByIdAsync(sess.UserId, ct);
+        if (user is null || user.IsDisabled)
+        {
+            db.SelfServiceSessions.Remove(sess);
+            await db.SaveChangesAsync(ct);
+            return (null, null);
+        }
+
+        return (sess, user);
     }
+
+    private static string HashToken(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 }

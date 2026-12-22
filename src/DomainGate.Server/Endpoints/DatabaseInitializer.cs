@@ -218,6 +218,17 @@ public static class DatabaseInitializer
                     CREATE INDEX IF NOT EXISTS "IX_AdminSessions_AdminId" ON "AdminSessions" ("AdminId");
                     CREATE INDEX IF NOT EXISTS "IX_AdminSessions_ExpiresAtUtc" ON "AdminSessions" ("ExpiresAtUtc");
 
+                    CREATE TABLE IF NOT EXISTS "SelfServiceSessions" (
+                        "TokenHash" TEXT NOT NULL CONSTRAINT "PK_SelfServiceSessions" PRIMARY KEY,
+                        "UserId" TEXT NOT NULL,
+                        "Domain" TEXT NOT NULL,
+                        "SamAccountName" TEXT NOT NULL,
+                        "ExpiresAtUtc" INTEGER NOT NULL,
+                        "StepUpPushVerifiedAtUtc" INTEGER NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS "IX_SelfServiceSessions_UserId" ON "SelfServiceSessions" ("UserId");
+                    CREATE INDEX IF NOT EXISTS "IX_SelfServiceSessions_ExpiresAtUtc" ON "SelfServiceSessions" ("ExpiresAtUtc");
+
                     CREATE TABLE IF NOT EXISTS "RateLimitEvents" (
                         "Id" TEXT NOT NULL CONSTRAINT "PK_RateLimitEvents" PRIMARY KEY,
                         "BucketKey" TEXT NOT NULL,

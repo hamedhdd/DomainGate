@@ -249,6 +249,16 @@ public sealed class AdminSession
     public DateTimeOffset LastActivityUtc { get; set; }
 }
 
+public sealed class SelfServiceSession
+{
+    public string TokenHash { get; set; } = string.Empty;
+    public Guid UserId { get; set; }
+    public string Domain { get; set; } = string.Empty;
+    public string SamAccountName { get; set; } = string.Empty;
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+    public DateTimeOffset? StepUpPushVerifiedAtUtc { get; set; }
+}
+
 public sealed class RateLimitEvent
 {
     public Guid Id { get; set; } = Guid.NewGuid();

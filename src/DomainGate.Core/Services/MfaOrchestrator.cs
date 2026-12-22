@@ -99,11 +99,14 @@ public sealed class MfaOrchestrator
         var machine = LogSanitizer.Sanitize(request.MachineName, 128).ToUpperInvariant();
         var now = _timeProvider.GetUtcNow();
 
-        var machineRl = await _rateLimiter.CheckAndConsumeAsync($"verify-machine:{machine}", 30, TimeSpan.FromMinutes(1), ct);
-        if (!machineRl.Allowed)
+        if (!request.SkipMachineLimitsAndSpray)
         {
-            await WriteAuditAsync(request, "MfaVerify", "MachineRateLimited", request.Factor.ToString(), $"Machine throttled ({machineRl.RetryAfterSeconds}s).", ct);
-            return new MfaVerificationResult(false, request.Factor, AuthCompletionMode.PasswordValidated, "Too many attempts. Try again shortly.");
+            var machineRl = await _rateLimiter.CheckAndConsumeAsync($"verify-machine:{machine}", 30, TimeSpan.FromMinutes(1), ct);
+            if (!machineRl.Allowed)
+            {
+                await WriteAuditAsync(request, "MfaVerify", "MachineRateLimited", request.Factor.ToString(), $"Machine throttled ({machineRl.RetryAfterSeconds}s).", ct);
+                return new MfaVerificationResult(false, request.Factor, AuthCompletionMode.PasswordValidated, "Too many attempts. Try again shortly.");
+            }
         }
 
         var rl = await _rateLimiter.CheckAndConsumeAsync($"verify:{domain}\\{username}", 10, TimeSpan.FromMinutes(1), ct);
@@ -154,51 +157,54 @@ public sealed class MfaOrchestrator
         // Cross-user machine spray detection: if >= threshold distinct users fail on this machine within window,
         // alert SIEM and (unless exempt or alert-only) quarantine the machine by ID.
         // Only suppress user lockout counting when the machine was actually quarantined.
-        int sprayThreshold = Math.Max(1, _sprayOptions.DistinctUserThreshold);
-        var sprayWindow = TimeSpan.FromMinutes(Math.Max(1, _sprayOptions.WindowMinutes));
-        bool isMachineSpraying = await _failureTracker.RecordMachineFailureAndCheckSprayAsync(
-            machine, user.Id, now, sprayThreshold, sprayWindow, ct);
-        if (isMachineSpraying)
+        if (!request.SkipMachineLimitsAndSpray)
         {
-            bool isExempt = _sprayOptions.ExemptMachines.Any(m =>
-                string.Equals(m, machine, StringComparison.OrdinalIgnoreCase));
+            int sprayThreshold = Math.Max(1, _sprayOptions.DistinctUserThreshold);
+            var sprayWindow = TimeSpan.FromMinutes(Math.Max(1, _sprayOptions.WindowMinutes));
+            bool isMachineSpraying = await _failureTracker.RecordMachineFailureAndCheckSprayAsync(
+                machine, user.Id, now, sprayThreshold, sprayWindow, ct);
+            if (isMachineSpraying)
+            {
+                bool isExempt = _sprayOptions.ExemptMachines.Any(m =>
+                    string.Equals(m, machine, StringComparison.OrdinalIgnoreCase));
 
-            if (isExempt || !_sprayOptions.QuarantineOnSpray)
-            {
-                await WriteAuditAsync(request, "SecurityAlert_MachineSprayDetected", "AlertOnly", request.Factor.ToString(),
-                    $"Machine '{machine}' exceeded {sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m (alert-only/exempt host; lockout counting continues).", ct);
-            }
-            else
-            {
-                bool quarantined = false;
-                if (_machines is not null)
+                if (isExempt || !_sprayOptions.QuarantineOnSpray)
                 {
-                    var regMachine = request.MachineId is not null
-                        ? await _machines.FindByIdAsync(request.MachineId.Value, ct)
-                        : await _machines.FindByNameAsync(domain, machine, ct);
-                    if (regMachine is not null)
+                    await WriteAuditAsync(request, "SecurityAlert_MachineSprayDetected", "AlertOnly", request.Factor.ToString(),
+                        $"Machine '{machine}' exceeded {sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m (alert-only/exempt host; lockout counting continues).", ct);
+                }
+                else
+                {
+                    bool quarantined = false;
+                    if (_machines is not null)
                     {
-                        if (regMachine.IsActive)
+                        var regMachine = request.MachineId is not null
+                            ? await _machines.FindByIdAsync(request.MachineId.Value, ct)
+                            : await _machines.FindByNameAsync(domain, machine, ct);
+                        if (regMachine is not null)
                         {
-                            regMachine.IsActive = false;
-                            regMachine.QuarantinedAtUtc = now;
-                            regMachine.QuarantineReason = $"Spray detected ({sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m)";
-                            await _machines.SaveChangesAsync(ct);
+                            if (regMachine.IsActive)
+                            {
+                                regMachine.IsActive = false;
+                                regMachine.QuarantinedAtUtc = now;
+                                regMachine.QuarantineReason = $"Spray detected ({sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m)";
+                                await _machines.SaveChangesAsync(ct);
+                            }
+                            quarantined = true;
                         }
-                        quarantined = true;
                     }
-                }
 
-                if (quarantined)
-                {
-                    await WriteAuditAsync(request, "SecurityAlert_MachineSprayDetected", "MachineQuarantined", request.Factor.ToString(),
-                        $"Machine '{machine}' exceeded {sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m; suppressed user lockout and quarantined machine.", ct);
-                    return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode,
-                        "Verification failed. Machine activity has been flagged for review.");
-                }
+                    if (quarantined)
+                    {
+                        await WriteAuditAsync(request, "SecurityAlert_MachineSprayDetected", "MachineQuarantined", request.Factor.ToString(),
+                            $"Machine '{machine}' exceeded {sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m; suppressed user lockout and quarantined machine.", ct);
+                        return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode,
+                            "Verification failed. Machine activity has been flagged for review.");
+                    }
 
-                await WriteAuditAsync(request, "SecurityAlert_MachineSprayDetected", "QuarantineTargetMissing", request.Factor.ToString(),
-                    $"Machine '{machine}' exceeded {sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m, but quarantine target was not found; falling through to normal lockout.", ct);
+                    await WriteAuditAsync(request, "SecurityAlert_MachineSprayDetected", "QuarantineTargetMissing", request.Factor.ToString(),
+                        $"Machine '{machine}' exceeded {sprayThreshold} distinct failing users in {sprayWindow.TotalMinutes}m, but quarantine target was not found; falling through to normal lockout.", ct);
+                }
             }
         }
 

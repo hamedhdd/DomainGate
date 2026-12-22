@@ -154,6 +154,7 @@ DomainGate/
 | `TrustedMachineSessions` | `Id` (`Guid`) | `UNIQUE (UserId, MachineName)`, `INDEX (TrustedUntilUtc)` | `UserId -> Users.Id` (Cascade) |
 | `AdminAccounts` | `Id` (`Guid`) | `UNIQUE (Username)`, `TotpKeyVersion` | — |
 | `AdminSessions` | `TokenHash` (`string[128]`) | `INDEX (AdminId)`, `INDEX (ExpiresAtUtc)` (SHA-256 opaque session tokens) | — |
+| `SelfServiceSessions` | `TokenHash` (`string[128]`) | `INDEX (UserId)`, `INDEX (ExpiresAtUtc)` (DB-backed self-service sessions + push step-up state) | — |
 | `RateLimitCounters` | `CounterKey` (`string[300]`) | `INDEX (ExpiresAtUtc)` (lock-free async atomic shared counters) | — |
 | `RateLimitEvents` | `Id` (`Guid`) | `INDEX (BucketKey, TimestampUtc)`, `INDEX (ExpiresAtUtc)` (cross-user machine spray markers) | — |
 | `UserMachineLockouts` | `Id` (`Guid`) | `UNIQUE (UserId, MachineName)` (per-(user, machine) escalating lockout counter) | — |

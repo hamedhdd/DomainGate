@@ -89,6 +89,7 @@ if (autoEnrollEnabled)
 
 app.UseMiddleware<SecurityHeadersMiddleware>();
 app.UseMiddleware<AdminNetworkAllowlistMiddleware>();
+app.UseMiddleware<SelfServiceNetworkAllowlistMiddleware>();
 app.UseMiddleware<MachineAuthMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();

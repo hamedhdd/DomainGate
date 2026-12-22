@@ -20,6 +20,7 @@ public sealed class DomainGateDbContext : DbContext
     public DbSet<TrustedMachineSession> TrustedMachineSessions => Set<TrustedMachineSession>();
     public DbSet<AdminAccount> AdminAccounts => Set<AdminAccount>();
     public DbSet<AdminSession> AdminSessions => Set<AdminSession>();
+    public DbSet<SelfServiceSession> SelfServiceSessions => Set<SelfServiceSession>();
     public DbSet<RateLimitEvent> RateLimitEvents => Set<RateLimitEvent>();
     public DbSet<RateLimitCounter> RateLimitCounters => Set<RateLimitCounter>();
     public DbSet<UserMachineLockout> UserMachineLockouts => Set<UserMachineLockout>();
@@ -162,6 +163,16 @@ public sealed class DomainGateDbContext : DbContext
             e.Property(x => x.Username).HasMaxLength(128).IsRequired();
             e.Property(x => x.Role).HasMaxLength(32).IsRequired();
             e.HasIndex(x => x.AdminId);
+            e.HasIndex(x => x.ExpiresAtUtc);
+        });
+
+        modelBuilder.Entity<SelfServiceSession>(e =>
+        {
+            e.HasKey(x => x.TokenHash);
+            e.Property(x => x.TokenHash).HasMaxLength(128).ValueGeneratedNever();
+            e.Property(x => x.Domain).HasMaxLength(64).IsRequired();
+            e.Property(x => x.SamAccountName).HasMaxLength(128).IsRequired();
+            e.HasIndex(x => x.UserId);
             e.HasIndex(x => x.ExpiresAtUtc);
         });
 

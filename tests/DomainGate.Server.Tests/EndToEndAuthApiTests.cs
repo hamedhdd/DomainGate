@@ -1534,4 +1534,205 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             Assert.Null(qRow.QuarantineReason);
         }
     }
+
+    [Fact]
+    public async Task SelfService_UniformGeneric401_PerAccountDbRateLimit_DbSessions_AndDisabledUserRejection()
+    {
+        await using var ssFactory = _factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("DomainGate:EnableSelfServicePortal", "true");
+        });
+        using var ssClient = ssFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        string totpSecret;
+        Guid userId;
+        using (var scope = ssFactory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var u = await enroll.EnsureUserAsync("CORP", "ssuser", "Self Service User");
+            userId = u.Id;
+            var prov = await enroll.BeginTotpEnrollmentAsync(u.Id, "Phone", "DomainGate", autoConfirm: true);
+            totpSecret = prov.Base32Secret;
+        }
+
+        async Task<HttpResponseMessage> PostAuth(string domain, string user, string pass, string code)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/authenticate")
+            {
+                Content = JsonContent.Create(new { domain, username = user, password = pass, code })
+            };
+            req.Headers.Add("X-DomainGate-Csrf", "1");
+            return await ssClient.SendAsync(req);
+        }
+
+        // Wrong password (LocalDirectoryService rejects short passwords < 4 chars) vs correct password + wrong TOTP -> IDENTICAL generic 401
+        var badPassResp = await PostAuth("CORP", "ssuser", "x", "000000");
+        var badTotpResp = await PostAuth("CORP", "ssuser", "AdAdminPass!2026", "000000");
+        Assert.Equal(HttpStatusCode.Unauthorized, badPassResp.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, badTotpResp.StatusCode);
+        string body1 = await badPassResp.Content.ReadAsStringAsync();
+        string body2 = await badTotpResp.Content.ReadAsStringAsync();
+        Assert.Equal(body1, body2);
+        Assert.DoesNotContain("tries remaining", body2, StringComparison.OrdinalIgnoreCase);
+
+        // Valid login -> creates DB-backed SelfServiceSession
+        var totp = new TotpAlgorithm();
+        string validCode = totp.ComputeCode(totp.DecodeBase32(totpSecret), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        var okResp = await PostAuth("CORP", "ssuser", "AdAdminPass!2026", validCode);
+        Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+
+        using (var scope = ssFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            Assert.NotEmpty(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(db.SelfServiceSessions));
+
+            // Disable user mid-session -> /recovery-codes, /phone-pairing-code, /trusted-machines must immediately return 401
+            var u = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.Users, x => x.Id == userId);
+            u.IsDisabled = true;
+            await db.SaveChangesAsync();
+        }
+
+        using (var recReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/recovery-codes"))
+        {
+            recReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Unauthorized, (await ssClient.SendAsync(recReq)).StatusCode);
+        }
+
+        // Per-account DB rate limit (5 per 15 min) triggers 429 on 6th attempt
+        for (int i = 0; i < 5; i++)
+            await PostAuth("CORP", "ssratelimit", "AdAdminPass!2026", "000000");
+        var rlResp = await PostAuth("CORP", "ssratelimit", "AdAdminPass!2026", "000000");
+        Assert.Equal(HttpStatusCode.TooManyRequests, rlResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task SelfService_PushStepUpRequiredWhenPushEnrolled_AndAllowedCidrsBlocksOutsideSubnet()
+    {
+        // 1. SelfServiceAllowedCidrs blocks non-allowlisted IPs with 403
+        await using var cidrFactory = _factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("DomainGate:EnableSelfServicePortal", "true");
+            b.UseSetting("DomainGate:SelfServiceAllowedCidrs:0", "198.51.100.0/24");
+        });
+        using var blockedClient = cidrFactory.CreateClient();
+        var blocked = await blockedClient.GetAsync("/api/v1/self-service/me");
+        Assert.Equal(HttpStatusCode.Forbidden, blocked.StatusCode);
+
+        // 2. User WITH active push device gets 403 requirePushStepUp on /recovery-codes until push step-up is approved
+        await using var ssFactory = _factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("DomainGate:EnableSelfServicePortal", "true");
+        });
+        using var ssClient = ssFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        string totpSecret;
+        Guid userId;
+        using (var scope = ssFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var u = await enroll.EnsureUserAsync("CORP", "sspushuser", "Self Service Push User");
+            userId = u.Id;
+            var prov = await enroll.BeginTotpEnrollmentAsync(u.Id, "Phone", "DomainGate", autoConfirm: true);
+            totpSecret = prov.Base32Secret;
+
+            using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            string spki = ecdsa.ExportSubjectPublicKeyInfoPem();
+            await enroll.RegisterPushDeviceAsync(u.Id, "Existing iPhone", spki);
+            await db.SaveChangesAsync();
+        }
+
+        var totp = new TotpAlgorithm();
+        string validCode = totp.ComputeCode(totp.DecodeBase32(totpSecret), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        using (var authReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/authenticate")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", username = "sspushuser", password = "AdAdminPass!2026", code = validCode })
+        })
+        {
+            authReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await ssClient.SendAsync(authReq)).StatusCode);
+        }
+
+        // Attempt factor change without push step-up -> 403 Forbidden
+        using (var recReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/recovery-codes"))
+        {
+            recReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var r = await ssClient.SendAsync(recReq);
+            Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
+            Assert.Contains("requirePushStepUp", await r.Content.ReadAsStringAsync());
+        }
+
+        // Initiate push step-up, mark challenge approved, confirm step-up -> /recovery-codes now returns 200 OK
+        Guid challengeId;
+        using (var pushReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/step-up/push"))
+        {
+            pushReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var pResp = await ssClient.SendAsync(pushReq);
+            Assert.Equal(HttpStatusCode.OK, pResp.StatusCode);
+            using var pDoc = JsonDocument.Parse(await pResp.Content.ReadAsStringAsync());
+            challengeId = pDoc.RootElement.GetProperty("challengeId").GetGuid();
+        }
+
+        using (var scope = ssFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var ch = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.PushChallenges, c => c.Id == challengeId);
+            ch.Status = PushChallengeStatus.Approved;
+            await db.SaveChangesAsync();
+        }
+
+        using (var confirmReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/step-up/confirm")
+        {
+            Content = JsonContent.Create(new { challengeId })
+        })
+        {
+            confirmReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await ssClient.SendAsync(confirmReq)).StatusCode);
+        }
+
+        using (var recReq2 = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/recovery-codes"))
+        {
+            recReq2.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await ssClient.SendAsync(recReq2)).StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task MachineAuth_SignsServerResponseWithRequestNonceAndMachineHmacKey()
+    {
+        string apiKey, hmacKeyB64;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var machReg = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            var res = await machReg.RegisterOrRotateMachineAsync("CORP", "RESPSIGN-WS", null);
+            apiKey = res.ApiKeyPlaintext;
+            hmacKeyB64 = res.HmacSecretBase64;
+        }
+
+        string bodyJson = JsonSerializer.Serialize(new { domain = "CORP", username = "jdoe", scenario = "InteractiveLogon" });
+        string ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+        string bodySha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(bodyJson))).ToLowerInvariant();
+        byte[] hmacKey = Convert.FromBase64String(hmacKeyB64);
+        string reqSig = Convert.ToHexString(HMACSHA256.HashData(hmacKey, Encoding.UTF8.GetBytes($"{ts}.POST./api/v1/auth/policy.{bodySha}"))).ToLowerInvariant();
+        string nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/policy")
+        {
+            Content = new StringContent(bodyJson, Encoding.UTF8, "application/json")
+        };
+        req.Headers.Add("X-DomainGate-Machine-Key", apiKey);
+        req.Headers.Add("X-DomainGate-Timestamp", ts);
+        req.Headers.Add("X-DomainGate-Signature", reqSig);
+        req.Headers.Add("X-DomainGate-Request-Nonce", nonce);
+
+        var resp = await _client.SendAsync(req);
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        Assert.True(resp.Headers.TryGetValues("X-DomainGate-Response-Signature", out var sigValues));
+        string actualRespSig = sigValues.First();
+
+        byte[] respBytes = await resp.Content.ReadAsByteArrayAsync();
+        string respSha = Convert.ToHexString(SHA256.HashData(respBytes)).ToLowerInvariant();
+        string expectedRespSig = Convert.ToHexString(HMACSHA256.HashData(hmacKey, Encoding.UTF8.GetBytes($"{nonce}.200.{respSha}"))).ToLowerInvariant();
+        Assert.Equal(expectedRespSig, actualRespSig);
+    }
 }

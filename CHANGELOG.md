@@ -2,6 +2,17 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.1.4] - 2026-12-22
+
+### Fixed & Security
+- **Multi-Provider Schema Upgrader (`DatabaseSchemaUpgrader.cs`, `DatabaseInitializer.cs`):**
+  - Replaced SQLite-only column patching with an idempotent multi-provider schema upgrader supporting **SQLite**, **SQL Server**, and **PostgreSQL** (`INFORMATION_SCHEMA.COLUMNS` + provider-native type mapping, `IF OBJECT_ID` table guards on SQL Server, `CREATE TABLE IF NOT EXISTS` on PostgreSQL/SQLite, and `DEFAULT FALSE`/`TRUE` for PostgreSQL booleans).
+  - Runs before any database query on startup (including domain canonicalization and reserved-name checks) so upgrades from `<= v2.0.2` on SQL Server and PostgreSQL create all missing tables (`ConsumedDecisionTokens`, `TrustedMachineSessions`, `AdminSessions`, `SelfServiceSessions`, `RateLimitEvents`, `RateLimitCounters`, `UserMachineLockouts`) and columns (`HmacKeyVersion`, `QuarantinedAtUtc`, `QuarantineReason`, `LockoutCount`, `TotpKeyVersion`, `IsSelfService`, etc.).
+- **Fail-Fast Startup Schema Guard (`DatabaseSchemaUpgrader.VerifyAllDbSetsAsync`):**
+  - Queries `Take(1).ToListAsync()` on every `DbSet` (all 16 tables) immediately after schema upgrade; throws an actionable `InvalidOperationException("Database schema is out of date: ...")` on mismatch rather than failing logons one request at a time.
+- **Regression Tests (`DatabaseUpgradeAndSchemaGuardTests.cs`):**
+  - Added end-to-end legacy `v2.0.2` database upgrade test exercising live HMAC-signed machine authentication (`/api/v1/auth/policy`), negative startup schema-guard test, and EF Core model-verified DDL syntax tests for SQLite, SQL Server, and PostgreSQL (`70 / 70` tests passing).
+
 ## [2.1.3] - 2026-12-22
 
 ### Security & Fixed

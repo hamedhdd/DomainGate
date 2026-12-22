@@ -1,0 +1,546 @@
+using System.Data;
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+
+namespace DomainGate.Infrastructure.Persistence;
+
+public enum DatabaseProviderKind
+{
+    Sqlite,
+    SqlServer,
+    PostgreSql
+}
+
+public enum SchemaColumnType
+{
+    Int32,
+    Boolean,
+    Text,
+    DateTimeOffset,
+    Guid
+}
+
+public sealed record SchemaColumnMigration(
+    string Table,
+    string Column,
+    SchemaColumnType ColumnType,
+    bool IsNullable,
+    string? DefaultLiteral = null,
+    int? MaxLength = null);
+
+/// <summary>
+/// Idempotent multi-provider schema upgrader (SQLite, SQL Server, PostgreSQL) plus startup schema guard.
+/// Ensures existing databases created via EnsureCreatedAsync on older DomainGate versions receive all
+/// added tables and columns before any application query executes, and fails fast if any DbSet is out of sync.
+/// </summary>
+public static class DatabaseSchemaUpgrader
+{
+    public static IReadOnlyList<SchemaColumnMigration> ColumnMigrations { get; } =
+    [
+        // PolicyRules
+        new("PolicyRules", "AllowLoginScreenEnrollment", SchemaColumnType.Boolean, false, "0"),
+        new("PolicyRules", "TrustedMachineWindowMinutes", SchemaColumnType.Int32, false, "0"),
+        new("PolicyRules", "TrustedWindowIncludeLogon", SchemaColumnType.Boolean, false, "0"),
+
+        // Users
+        new("Users", "LoginEnrollmentCodeHash", SchemaColumnType.Text, true),
+        new("Users", "LoginEnrollmentCodeExpiresAtUtc", SchemaColumnType.DateTimeOffset, true),
+        new("Users", "LoginEnrollmentFailedAttempts", SchemaColumnType.Int32, false, "0"),
+        new("Users", "PushPairingCodeHash", SchemaColumnType.Text, true),
+        new("Users", "PushPairingCodeExpiresAtUtc", SchemaColumnType.DateTimeOffset, true),
+        new("Users", "PushPairingCodeFailedAttempts", SchemaColumnType.Int32, false, "0"),
+        new("Users", "TemporaryBypassUntilUtc", SchemaColumnType.DateTimeOffset, true),
+        new("Users", "TemporaryBypassRemainingUses", SchemaColumnType.Int32, true),
+        new("Users", "TemporaryBypassReason", SchemaColumnType.Text, true),
+        new("Users", "TemporaryBypassGrantedBy", SchemaColumnType.Text, true),
+        new("Users", "LockoutCount", SchemaColumnType.Int32, false, "0"),
+
+        // PushChallenges
+        new("PushChallenges", "DecisionTokenIssued", SchemaColumnType.Boolean, false, "0"),
+        new("PushChallenges", "DecisionTokenIssuedAtUtc", SchemaColumnType.DateTimeOffset, true),
+        new("PushChallenges", "IsSelfService", SchemaColumnType.Boolean, false, "0"),
+
+        // RegisteredMachines
+        new("RegisteredMachines", "ApprovalStatus", SchemaColumnType.Text, false, "'Approved'"),
+        new("RegisteredMachines", "HmacKeyVersion", SchemaColumnType.Int32, false, "1"),
+        new("RegisteredMachines", "QuarantinedAtUtc", SchemaColumnType.DateTimeOffset, true),
+        new("RegisteredMachines", "QuarantineReason", SchemaColumnType.Text, true),
+        new("RegisteredMachines", "EnrollmentRequestedFromIp", SchemaColumnType.Text, true),
+        new("RegisteredMachines", "EnrollmentPickupTokenHash", SchemaColumnType.Text, true),
+        new("RegisteredMachines", "EnrollmentPickupExpiresAtUtc", SchemaColumnType.DateTimeOffset, true),
+        new("RegisteredMachines", "PendingApiKeyCiphertext", SchemaColumnType.Text, true),
+        new("RegisteredMachines", "PendingApiKeyNonce", SchemaColumnType.Text, true),
+        new("RegisteredMachines", "PendingApiKeyTag", SchemaColumnType.Text, true),
+
+        // AdminAccounts
+        new("AdminAccounts", "AuthSource", SchemaColumnType.Text, false, "'Local'"),
+        new("AdminAccounts", "LockoutCount", SchemaColumnType.Int32, false, "0"),
+        new("AdminAccounts", "TotpKeyVersion", SchemaColumnType.Int32, false, "1"),
+
+        // SelfServiceSessions (added in v2.1.1 after v2.1.0 initial table creation)
+        new("SelfServiceSessions", "PendingStepUpChallengeId", SchemaColumnType.Guid, true)
+    ];
+
+    public static DatabaseProviderKind DetectProvider(DomainGateDbContext db)
+    {
+        var name = db.Database.ProviderName ?? string.Empty;
+        if (name.Contains("SqlServer", StringComparison.OrdinalIgnoreCase))
+            return DatabaseProviderKind.SqlServer;
+        if (name.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("PostgreSQL", StringComparison.OrdinalIgnoreCase))
+            return DatabaseProviderKind.PostgreSql;
+        return DatabaseProviderKind.Sqlite;
+    }
+
+    public static async Task UpgradeSchemaAsync(
+        DomainGateDbContext db,
+        ILogger logger,
+        CancellationToken ct = default)
+    {
+        var provider = DetectProvider(db);
+        var conn = db.Database.GetDbConnection();
+        bool wasClosed = conn.State != ConnectionState.Open;
+        if (wasClosed) await conn.OpenAsync(ct);
+
+        try
+        {
+            // 1. Ensure all tables added since v1.0 / v2.0.2 exist first (so subsequent column checks see them).
+            foreach (var stmt in BuildCreateMissingTableStatements(provider))
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = stmt;
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+
+            // 2. Ensure all columns added across versions exist on every provider.
+            foreach (var col in ColumnMigrations)
+            {
+                if (await ColumnExistsAsync(conn, provider, col.Table, col.Column, ct))
+                    continue;
+
+                using var alter = conn.CreateCommand();
+                alter.CommandText = BuildAddColumnSql(provider, col);
+                await alter.ExecuteNonQueryAsync(ct);
+                logger.LogInformation(
+                    "Applied {Provider} schema migration: added {Table}.{Column}.",
+                    provider, col.Table, col.Column);
+            }
+        }
+        finally
+        {
+            if (wasClosed) await conn.CloseAsync();
+        }
+    }
+
+    /// <summary>
+    /// Startup schema guard: queries Take(1) on every DbSet in DomainGateDbContext.
+    /// Fails startup immediately with an actionable error if any table or column is missing or mismatched.
+    /// </summary>
+    public static async Task VerifyAllDbSetsAsync(
+        DomainGateDbContext db,
+        ILogger logger,
+        CancellationToken ct = default)
+    {
+        var checks = new (string Name, Func<Task> Probe)[]
+        {
+            (nameof(db.Users), () => db.Users.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.TotpEnrollments), () => db.TotpEnrollments.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.PushDevices), () => db.PushDevices.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.PushChallenges), () => db.PushChallenges.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.RecoveryCodes), () => db.RecoveryCodes.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.RegisteredMachines), () => db.RegisteredMachines.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.PolicyRules), () => db.PolicyRules.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.AuditEvents), () => db.AuditEvents.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.ConsumedDecisionTokens), () => db.ConsumedDecisionTokens.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.TrustedMachineSessions), () => db.TrustedMachineSessions.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.AdminAccounts), () => db.AdminAccounts.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.AdminSessions), () => db.AdminSessions.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.SelfServiceSessions), () => db.SelfServiceSessions.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.RateLimitEvents), () => db.RateLimitEvents.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.RateLimitCounters), () => db.RateLimitCounters.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.UserMachineLockouts), () => db.UserMachineLockouts.AsNoTracking().Take(1).ToListAsync(ct)),
+        };
+
+        foreach (var (name, probe) in checks)
+        {
+            try
+            {
+                await probe();
+            }
+            catch (Exception ex)
+            {
+                var message = $"Database schema is out of date: failed querying DbSet '{name}' ({ex.Message}).";
+                logger.LogCritical(ex, "{Message}", message);
+                throw new InvalidOperationException(message, ex);
+            }
+        }
+    }
+
+    public static string BuildAddColumnSql(DatabaseProviderKind provider, SchemaColumnMigration col)
+    {
+        string sqlType = MapColumnType(provider, col.ColumnType, col.MaxLength);
+        string nullability = col.IsNullable ? "NULL" : "NOT NULL";
+        string defaultClause = BuildDefaultClause(provider, col);
+
+        return provider switch
+        {
+            DatabaseProviderKind.SqlServer =>
+                $"ALTER TABLE [dbo].[{col.Table}] ADD [{col.Column}] {sqlType} {nullability}{defaultClause};",
+            DatabaseProviderKind.PostgreSql =>
+                $"ALTER TABLE \"{col.Table}\" ADD COLUMN IF NOT EXISTS \"{col.Column}\" {sqlType} {nullability}{defaultClause};",
+            _ =>
+                $"ALTER TABLE \"{col.Table}\" ADD COLUMN \"{col.Column}\" {sqlType} {nullability}{defaultClause};"
+        };
+    }
+
+    public static string MapColumnType(DatabaseProviderKind provider, SchemaColumnType type, int? maxLength = null) =>
+        (provider, type) switch
+        {
+            (DatabaseProviderKind.Sqlite, SchemaColumnType.Int32) => "INTEGER",
+            (DatabaseProviderKind.Sqlite, SchemaColumnType.Boolean) => "INTEGER",
+            (DatabaseProviderKind.Sqlite, SchemaColumnType.Text) => "TEXT",
+            (DatabaseProviderKind.Sqlite, SchemaColumnType.DateTimeOffset) => "INTEGER",
+            (DatabaseProviderKind.Sqlite, SchemaColumnType.Guid) => "TEXT",
+
+            (DatabaseProviderKind.SqlServer, SchemaColumnType.Int32) => "int",
+            (DatabaseProviderKind.SqlServer, SchemaColumnType.Boolean) => "bit",
+            (DatabaseProviderKind.SqlServer, SchemaColumnType.Text) => maxLength.HasValue ? $"nvarchar({maxLength.Value})" : "nvarchar(max)",
+            (DatabaseProviderKind.SqlServer, SchemaColumnType.DateTimeOffset) => "datetimeoffset",
+            (DatabaseProviderKind.SqlServer, SchemaColumnType.Guid) => "uniqueidentifier",
+
+            (DatabaseProviderKind.PostgreSql, SchemaColumnType.Int32) => "integer",
+            (DatabaseProviderKind.PostgreSql, SchemaColumnType.Boolean) => "boolean",
+            (DatabaseProviderKind.PostgreSql, SchemaColumnType.Text) => maxLength.HasValue ? $"character varying({maxLength.Value})" : "text",
+            (DatabaseProviderKind.PostgreSql, SchemaColumnType.DateTimeOffset) => "timestamp with time zone",
+            (DatabaseProviderKind.PostgreSql, SchemaColumnType.Guid) => "uuid",
+
+            _ => throw new ArgumentOutOfRangeException(nameof(provider), provider, "Unsupported database provider.")
+        };
+
+    private static string BuildDefaultClause(DatabaseProviderKind provider, SchemaColumnMigration col)
+    {
+        if (string.IsNullOrWhiteSpace(col.DefaultLiteral))
+            return string.Empty;
+
+        string literal = col.DefaultLiteral;
+        if (provider == DatabaseProviderKind.PostgreSql && col.ColumnType == SchemaColumnType.Boolean)
+        {
+            literal = literal switch
+            {
+                "0" => "FALSE",
+                "1" => "TRUE",
+                _ => literal
+            };
+        }
+
+        return $" DEFAULT {literal}";
+    }
+
+    private static async Task<bool> ColumnExistsAsync(
+        DbConnection conn,
+        DatabaseProviderKind provider,
+        string table,
+        string column,
+        CancellationToken ct)
+    {
+        if (provider == DatabaseProviderKind.Sqlite)
+        {
+            using var pragma = conn.CreateCommand();
+            pragma.CommandText = $"PRAGMA table_info(\"{table}\");";
+            using var reader = await pragma.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = provider == DatabaseProviderKind.SqlServer
+            ? "SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = @table AND COLUMN_NAME = @column;"
+            : "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = @table AND column_name = @column;";
+
+        var pTable = cmd.CreateParameter();
+        pTable.ParameterName = "@table";
+        pTable.Value = table;
+        cmd.Parameters.Add(pTable);
+
+        var pCol = cmd.CreateParameter();
+        pCol.ParameterName = "@column";
+        pCol.Value = column;
+        cmd.Parameters.Add(pCol);
+
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return result is not null && result != DBNull.Value;
+    }
+
+    public static IReadOnlyList<string> BuildCreateMissingTableStatements(DatabaseProviderKind provider) =>
+        provider switch
+        {
+            DatabaseProviderKind.SqlServer => BuildSqlServerMissingTables(),
+            DatabaseProviderKind.PostgreSql => BuildPostgreSqlMissingTables(),
+            _ => BuildSqliteMissingTables()
+        };
+
+    private static IReadOnlyList<string> BuildSqliteMissingTables() =>
+    [
+        """
+        CREATE TABLE IF NOT EXISTS "ConsumedDecisionTokens" (
+            "Nonce" TEXT NOT NULL CONSTRAINT "PK_ConsumedDecisionTokens" PRIMARY KEY,
+            "ExpiresAtUtc" INTEGER NOT NULL,
+            "ConsumedAtUtc" INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_ConsumedDecisionTokens_ExpiresAtUtc" ON "ConsumedDecisionTokens" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "TrustedMachineSessions" (
+            "Id" TEXT NOT NULL CONSTRAINT "PK_TrustedMachineSessions" PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "MachineName" TEXT NOT NULL,
+            "TrustedUntilUtc" INTEGER NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL,
+            "LastUsedAtUtc" INTEGER NOT NULL,
+            CONSTRAINT "FK_TrustedMachineSessions_Users_UserId" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_TrustedMachineSessions_UserId_MachineName" ON "TrustedMachineSessions" ("UserId", "MachineName");
+        CREATE INDEX IF NOT EXISTS "IX_TrustedMachineSessions_TrustedUntilUtc" ON "TrustedMachineSessions" ("TrustedUntilUtc");
+
+        CREATE TABLE IF NOT EXISTS "AdminSessions" (
+            "TokenHash" TEXT NOT NULL CONSTRAINT "PK_AdminSessions" PRIMARY KEY,
+            "AdminId" TEXT NOT NULL,
+            "Username" TEXT NOT NULL,
+            "Role" TEXT NOT NULL,
+            "MfaVerified" INTEGER NOT NULL,
+            "ExpiresAtUtc" INTEGER NOT NULL,
+            "LastActivityUtc" INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_AdminSessions_AdminId" ON "AdminSessions" ("AdminId");
+        CREATE INDEX IF NOT EXISTS "IX_AdminSessions_ExpiresAtUtc" ON "AdminSessions" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "SelfServiceSessions" (
+            "TokenHash" TEXT NOT NULL CONSTRAINT "PK_SelfServiceSessions" PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "Domain" TEXT NOT NULL,
+            "SamAccountName" TEXT NOT NULL,
+            "ExpiresAtUtc" INTEGER NOT NULL,
+            "StepUpPushVerifiedAtUtc" INTEGER NULL,
+            "PendingStepUpChallengeId" TEXT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_SelfServiceSessions_UserId" ON "SelfServiceSessions" ("UserId");
+        CREATE INDEX IF NOT EXISTS "IX_SelfServiceSessions_ExpiresAtUtc" ON "SelfServiceSessions" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "RateLimitEvents" (
+            "Id" TEXT NOT NULL CONSTRAINT "PK_RateLimitEvents" PRIMARY KEY,
+            "BucketKey" TEXT NOT NULL,
+            "TimestampUtc" INTEGER NOT NULL,
+            "ExpiresAtUtc" INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_RateLimitEvents_BucketKey_TimestampUtc" ON "RateLimitEvents" ("BucketKey", "TimestampUtc");
+        CREATE INDEX IF NOT EXISTS "IX_RateLimitEvents_ExpiresAtUtc" ON "RateLimitEvents" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "RateLimitCounters" (
+            "CounterKey" TEXT NOT NULL CONSTRAINT "PK_RateLimitCounters" PRIMARY KEY,
+            "Count" INTEGER NOT NULL DEFAULT 0,
+            "ExpiresAtUtc" INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_RateLimitCounters_ExpiresAtUtc" ON "RateLimitCounters" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "UserMachineLockouts" (
+            "Id" TEXT NOT NULL CONSTRAINT "PK_UserMachineLockouts" PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "MachineName" TEXT NOT NULL,
+            "LockoutCount" INTEGER NOT NULL DEFAULT 0,
+            "UpdatedAtUtc" INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_UserMachineLockouts_UserId_MachineName" ON "UserMachineLockouts" ("UserId", "MachineName");
+        """
+    ];
+
+    private static IReadOnlyList<string> BuildSqlServerMissingTables() =>
+    [
+        """
+        IF OBJECT_ID(N'[dbo].[ConsumedDecisionTokens]', N'U') IS NULL
+        BEGIN
+            CREATE TABLE [dbo].[ConsumedDecisionTokens] (
+                [Nonce] nvarchar(64) NOT NULL,
+                [ExpiresAtUtc] datetimeoffset NOT NULL,
+                [ConsumedAtUtc] datetimeoffset NOT NULL,
+                CONSTRAINT [PK_ConsumedDecisionTokens] PRIMARY KEY ([Nonce])
+            );
+            CREATE INDEX [IX_ConsumedDecisionTokens_ExpiresAtUtc] ON [dbo].[ConsumedDecisionTokens] ([ExpiresAtUtc]);
+        END;
+        """,
+        """
+        IF OBJECT_ID(N'[dbo].[TrustedMachineSessions]', N'U') IS NULL
+        BEGIN
+            CREATE TABLE [dbo].[TrustedMachineSessions] (
+                [Id] uniqueidentifier NOT NULL,
+                [UserId] uniqueidentifier NOT NULL,
+                [MachineName] nvarchar(128) NOT NULL,
+                [TrustedUntilUtc] datetimeoffset NOT NULL,
+                [CreatedAtUtc] datetimeoffset NOT NULL,
+                [LastUsedAtUtc] datetimeoffset NOT NULL,
+                CONSTRAINT [PK_TrustedMachineSessions] PRIMARY KEY ([Id]),
+                CONSTRAINT [FK_TrustedMachineSessions_Users_UserId] FOREIGN KEY ([UserId]) REFERENCES [dbo].[Users] ([Id]) ON DELETE CASCADE
+            );
+            CREATE UNIQUE INDEX [IX_TrustedMachineSessions_UserId_MachineName] ON [dbo].[TrustedMachineSessions] ([UserId], [MachineName]);
+            CREATE INDEX [IX_TrustedMachineSessions_TrustedUntilUtc] ON [dbo].[TrustedMachineSessions] ([TrustedUntilUtc]);
+        END;
+        """,
+        """
+        IF OBJECT_ID(N'[dbo].[AdminSessions]', N'U') IS NULL
+        BEGIN
+            CREATE TABLE [dbo].[AdminSessions] (
+                [TokenHash] nvarchar(128) NOT NULL,
+                [AdminId] uniqueidentifier NOT NULL,
+                [Username] nvarchar(128) NOT NULL,
+                [Role] nvarchar(32) NOT NULL,
+                [MfaVerified] bit NOT NULL,
+                [ExpiresAtUtc] datetimeoffset NOT NULL,
+                [LastActivityUtc] datetimeoffset NOT NULL,
+                CONSTRAINT [PK_AdminSessions] PRIMARY KEY ([TokenHash])
+            );
+            CREATE INDEX [IX_AdminSessions_AdminId] ON [dbo].[AdminSessions] ([AdminId]);
+            CREATE INDEX [IX_AdminSessions_ExpiresAtUtc] ON [dbo].[AdminSessions] ([ExpiresAtUtc]);
+        END;
+        """,
+        """
+        IF OBJECT_ID(N'[dbo].[SelfServiceSessions]', N'U') IS NULL
+        BEGIN
+            CREATE TABLE [dbo].[SelfServiceSessions] (
+                [TokenHash] nvarchar(128) NOT NULL,
+                [UserId] uniqueidentifier NOT NULL,
+                [Domain] nvarchar(64) NOT NULL,
+                [SamAccountName] nvarchar(128) NOT NULL,
+                [ExpiresAtUtc] datetimeoffset NOT NULL,
+                [StepUpPushVerifiedAtUtc] datetimeoffset NULL,
+                [PendingStepUpChallengeId] uniqueidentifier NULL,
+                CONSTRAINT [PK_SelfServiceSessions] PRIMARY KEY ([TokenHash])
+            );
+            CREATE INDEX [IX_SelfServiceSessions_UserId] ON [dbo].[SelfServiceSessions] ([UserId]);
+            CREATE INDEX [IX_SelfServiceSessions_ExpiresAtUtc] ON [dbo].[SelfServiceSessions] ([ExpiresAtUtc]);
+        END;
+        """,
+        """
+        IF OBJECT_ID(N'[dbo].[RateLimitEvents]', N'U') IS NULL
+        BEGIN
+            CREATE TABLE [dbo].[RateLimitEvents] (
+                [Id] uniqueidentifier NOT NULL,
+                [BucketKey] nvarchar(256) NOT NULL,
+                [TimestampUtc] datetimeoffset NOT NULL,
+                [ExpiresAtUtc] datetimeoffset NOT NULL,
+                CONSTRAINT [PK_RateLimitEvents] PRIMARY KEY ([Id])
+            );
+            CREATE INDEX [IX_RateLimitEvents_BucketKey_TimestampUtc] ON [dbo].[RateLimitEvents] ([BucketKey], [TimestampUtc]);
+            CREATE INDEX [IX_RateLimitEvents_ExpiresAtUtc] ON [dbo].[RateLimitEvents] ([ExpiresAtUtc]);
+        END;
+        """,
+        """
+        IF OBJECT_ID(N'[dbo].[RateLimitCounters]', N'U') IS NULL
+        BEGIN
+            CREATE TABLE [dbo].[RateLimitCounters] (
+                [CounterKey] nvarchar(300) NOT NULL,
+                [Count] int NOT NULL DEFAULT 0,
+                [ExpiresAtUtc] datetimeoffset NOT NULL,
+                CONSTRAINT [PK_RateLimitCounters] PRIMARY KEY ([CounterKey])
+            );
+            CREATE INDEX [IX_RateLimitCounters_ExpiresAtUtc] ON [dbo].[RateLimitCounters] ([ExpiresAtUtc]);
+        END;
+        """,
+        """
+        IF OBJECT_ID(N'[dbo].[UserMachineLockouts]', N'U') IS NULL
+        BEGIN
+            CREATE TABLE [dbo].[UserMachineLockouts] (
+                [Id] uniqueidentifier NOT NULL,
+                [UserId] uniqueidentifier NOT NULL,
+                [MachineName] nvarchar(128) NOT NULL,
+                [LockoutCount] int NOT NULL DEFAULT 0,
+                [UpdatedAtUtc] datetimeoffset NOT NULL,
+                CONSTRAINT [PK_UserMachineLockouts] PRIMARY KEY ([Id])
+            );
+            CREATE UNIQUE INDEX [IX_UserMachineLockouts_UserId_MachineName] ON [dbo].[UserMachineLockouts] ([UserId], [MachineName]);
+        END;
+        """
+    ];
+
+    private static IReadOnlyList<string> BuildPostgreSqlMissingTables() =>
+    [
+        """
+        CREATE TABLE IF NOT EXISTS "ConsumedDecisionTokens" (
+            "Nonce" character varying(64) NOT NULL,
+            "ExpiresAtUtc" timestamp with time zone NOT NULL,
+            "ConsumedAtUtc" timestamp with time zone NOT NULL,
+            CONSTRAINT "PK_ConsumedDecisionTokens" PRIMARY KEY ("Nonce")
+        );
+        CREATE INDEX IF NOT EXISTS "IX_ConsumedDecisionTokens_ExpiresAtUtc" ON "ConsumedDecisionTokens" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "TrustedMachineSessions" (
+            "Id" uuid NOT NULL,
+            "UserId" uuid NOT NULL,
+            "MachineName" character varying(128) NOT NULL,
+            "TrustedUntilUtc" timestamp with time zone NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL,
+            "LastUsedAtUtc" timestamp with time zone NOT NULL,
+            CONSTRAINT "PK_TrustedMachineSessions" PRIMARY KEY ("Id"),
+            CONSTRAINT "FK_TrustedMachineSessions_Users_UserId" FOREIGN KEY ("UserId") REFERENCES "Users" ("Id") ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_TrustedMachineSessions_UserId_MachineName" ON "TrustedMachineSessions" ("UserId", "MachineName");
+        CREATE INDEX IF NOT EXISTS "IX_TrustedMachineSessions_TrustedUntilUtc" ON "TrustedMachineSessions" ("TrustedUntilUtc");
+
+        CREATE TABLE IF NOT EXISTS "AdminSessions" (
+            "TokenHash" character varying(128) NOT NULL,
+            "AdminId" uuid NOT NULL,
+            "Username" character varying(128) NOT NULL,
+            "Role" character varying(32) NOT NULL,
+            "MfaVerified" boolean NOT NULL,
+            "ExpiresAtUtc" timestamp with time zone NOT NULL,
+            "LastActivityUtc" timestamp with time zone NOT NULL,
+            CONSTRAINT "PK_AdminSessions" PRIMARY KEY ("TokenHash")
+        );
+        CREATE INDEX IF NOT EXISTS "IX_AdminSessions_AdminId" ON "AdminSessions" ("AdminId");
+        CREATE INDEX IF NOT EXISTS "IX_AdminSessions_ExpiresAtUtc" ON "AdminSessions" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "SelfServiceSessions" (
+            "TokenHash" character varying(128) NOT NULL,
+            "UserId" uuid NOT NULL,
+            "Domain" character varying(64) NOT NULL,
+            "SamAccountName" character varying(128) NOT NULL,
+            "ExpiresAtUtc" timestamp with time zone NOT NULL,
+            "StepUpPushVerifiedAtUtc" timestamp with time zone NULL,
+            "PendingStepUpChallengeId" uuid NULL,
+            CONSTRAINT "PK_SelfServiceSessions" PRIMARY KEY ("TokenHash")
+        );
+        CREATE INDEX IF NOT EXISTS "IX_SelfServiceSessions_UserId" ON "SelfServiceSessions" ("UserId");
+        CREATE INDEX IF NOT EXISTS "IX_SelfServiceSessions_ExpiresAtUtc" ON "SelfServiceSessions" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "RateLimitEvents" (
+            "Id" uuid NOT NULL,
+            "BucketKey" character varying(256) NOT NULL,
+            "TimestampUtc" timestamp with time zone NOT NULL,
+            "ExpiresAtUtc" timestamp with time zone NOT NULL,
+            CONSTRAINT "PK_RateLimitEvents" PRIMARY KEY ("Id")
+        );
+        CREATE INDEX IF NOT EXISTS "IX_RateLimitEvents_BucketKey_TimestampUtc" ON "RateLimitEvents" ("BucketKey", "TimestampUtc");
+        CREATE INDEX IF NOT EXISTS "IX_RateLimitEvents_ExpiresAtUtc" ON "RateLimitEvents" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "RateLimitCounters" (
+            "CounterKey" character varying(300) NOT NULL,
+            "Count" integer NOT NULL DEFAULT 0,
+            "ExpiresAtUtc" timestamp with time zone NOT NULL,
+            CONSTRAINT "PK_RateLimitCounters" PRIMARY KEY ("CounterKey")
+        );
+        CREATE INDEX IF NOT EXISTS "IX_RateLimitCounters_ExpiresAtUtc" ON "RateLimitCounters" ("ExpiresAtUtc");
+
+        CREATE TABLE IF NOT EXISTS "UserMachineLockouts" (
+            "Id" uuid NOT NULL,
+            "UserId" uuid NOT NULL,
+            "MachineName" character varying(128) NOT NULL,
+            "LockoutCount" integer NOT NULL DEFAULT 0,
+            "UpdatedAtUtc" timestamp with time zone NOT NULL,
+            CONSTRAINT "PK_UserMachineLockouts" PRIMARY KEY ("Id")
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_UserMachineLockouts_UserId_MachineName" ON "UserMachineLockouts" ("UserId", "MachineName");
+        """
+    ];
+}

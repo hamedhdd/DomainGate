@@ -31,6 +31,7 @@ DomainGate/
 │   ├── DomainGate.Infrastructure/
 │   │   ├── Crypto/AesGcmSecretProtector.cs         # AES-256-GCM envelope vault + Windows DPAPI & HKDF MasterKeyProvider
 │   │   ├── Persistence/DomainGateDbContext.cs      # EF Core 9 DbContext with unique indexes & SQLite UTC ms converters
+│   │   ├── Persistence/DatabaseSchemaUpgrader.cs   # Multi-provider (SQLite/SQL Server/PostgreSQL) idempotent schema upgrader & startup DbSet guard
 │   │   ├── Persistence/Repositories.cs             # User, PushChallenge, Machine, Policy, and Audit repositories
 │   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS), strict AuthType.Kerberos LdapKerberos (389 Signing+Sealing), tokenGroups nested SIDs & ActiveDirectoryDomainCanonicalizer
 │   │   ├── Logging/CompositeAuditLogger.cs         # Dual DB + structured ILogger/EventLog audit sink
@@ -46,7 +47,7 @@ DomainGate/
 │   │   ├── Endpoints/EndpointAuthRoutes.cs         # /api/v1/health & /api/v1/auth/* routes
 │   │   ├── Endpoints/MobilePushRoutes.cs           # /api/v1/mobile/* Companion PWA routes
 │   │   ├── Endpoints/AdminRoutes.cs                # /api/v1/admin/* console management & SVG QR generation routes
-│   │   ├── Endpoints/DatabaseInitializer.cs        # Schema creation, SQLite WAL, default policy & one-time admin bootstrap
+│   │   ├── Endpoints/DatabaseInitializer.cs        # Schema creation, multi-provider upgrade + DbSet startup guard, SQLite WAL, default policy & admin bootstrap
 │   │   └── wwwroot/
 │   │       ├── index.html                          # Graphite Operate-mode Admin Console shell
 │   │       ├── companion.html                      # Web Crypto ECDSA P-256 Companion Push Approver PWA

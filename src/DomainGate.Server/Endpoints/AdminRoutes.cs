@@ -61,6 +61,7 @@ public static class AdminRoutes
             IActiveDirectoryService adService,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             DomainGate.Infrastructure.ActiveDirectory.AdAdminAuthOptions adAdminAuth,
+            IDomainCanonicalizer domainCanonicalizer,
             IAuditLogger audit,
             CancellationToken ct) =>
         {
@@ -112,7 +113,8 @@ public static class AdminRoutes
                             // SECURITY: Never allow password-only first-time (or post-revocation) admin TOTP enrollment (anti-TOFU).
                             // Require an already-confirmed DomainGate user TOTP (reused as the admin second factor)
                             // or prior provisioning by an existing SuperAdmin.
-                            var dgUser = await users.FindByDomainUserAsync(adDomain, adSam, ct);
+                            string canonicalAdDomain = domainCanonicalizer.Canonicalize(adDomain);
+                            var dgUser = await users.FindByDomainUserAsync(canonicalAdDomain, adSam, ct);
                             var confirmedTotp = dgUser?.TotpEnrollments.FirstOrDefault(t => t.IsActive && t.IsConfirmed);
                             if (confirmedTotp is null)
                             {
@@ -1128,6 +1130,25 @@ public static class AdminRoutes
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
             bool ok = await machineSvc.RejectPendingMachineAsync(id, session.Username, db, ct);
             return ok ? Results.Ok(new { rejected = true }) : Results.NotFound();
+        });
+
+        adminSuper.MapPost("/machines/{id:guid}/reactivate", async (Guid id, HttpContext http, DomainGateDbContext db, IUserMachineFailureTracker failureTracker, IAuditLogger audit, CancellationToken ct) =>
+        {
+            var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == id, ct);
+            if (machine is null) return Results.NotFound();
+            machine.IsActive = true;
+            if (machine.ApprovalStatus != "Approved")
+                machine.ApprovalStatus = "Approved";
+            await db.SaveChangesAsync(ct);
+            await failureTracker.ClearMachineSprayFailuresAsync(machine.MachineName, ct);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "MachineReactivated", "Reactivated",
+                machine.Domain, session.Username, machine.MachineName,
+                http.Connection.RemoteIpAddress?.ToString() ?? "unknown", LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' reactivated/un-quarantined workstation '{machine.Domain}\\{machine.MachineName}' ({machine.Id:N})."), ct);
+            return Results.Ok(new { reactivated = true });
         });
 
         adminSuper.MapDelete("/machines/{id:guid}", async (Guid id, HttpContext http, DomainGateDbContext db, IAuditLogger audit, CancellationToken ct) =>

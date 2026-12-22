@@ -225,6 +225,13 @@ public static class DatabaseInitializer
                     CREATE INDEX IF NOT EXISTS "IX_RateLimitEvents_BucketKey_TimestampUtc" ON "RateLimitEvents" ("BucketKey", "TimestampUtc");
                     CREATE INDEX IF NOT EXISTS "IX_RateLimitEvents_ExpiresAtUtc" ON "RateLimitEvents" ("ExpiresAtUtc");
 
+                    CREATE TABLE IF NOT EXISTS "RateLimitCounters" (
+                        "CounterKey" TEXT NOT NULL CONSTRAINT "PK_RateLimitCounters" PRIMARY KEY,
+                        "Count" INTEGER NOT NULL DEFAULT 0,
+                        "ExpiresAtUtc" INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS "IX_RateLimitCounters_ExpiresAtUtc" ON "RateLimitCounters" ("ExpiresAtUtc");
+
                     CREATE TABLE IF NOT EXISTS "UserMachineLockouts" (
                         "Id" TEXT NOT NULL CONSTRAINT "PK_UserMachineLockouts" PRIMARY KEY,
                         "UserId" TEXT NOT NULL,

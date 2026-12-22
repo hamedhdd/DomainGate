@@ -29,7 +29,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "2.0.3",
+            version = "2.0.4",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -93,7 +93,8 @@ public static class EndpointAuthRoutes
                 machine.MachineName,
                 clientIp,
                 body.Scenario,
-                correlationId), ct);
+                correlationId,
+                machine.Id), ct);
 
             if (!result.Succeeded)
             {

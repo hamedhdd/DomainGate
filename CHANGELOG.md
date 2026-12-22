@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.0.4] - 2026-12-22
+
+### Fixed & Hardened
+- **A. AD Admin Login Domain Canonicalization (`AdminRoutes.cs`):** Canonicalized `adDomain` via `IDomainCanonicalizer` before `users.FindByDomainUserAsync(...)` so AD admins signing in as `CORP\alice` always match their enrolled `UserAccount`.
+- **B. Hybrid Lock-Free Async Rate Limiter (`EfRateLimiter.cs`, `MfaOrchestrator.cs`):** Kept pre-authentication per-IP buckets (`machine-auth-ip:`, `admin-login:`, `self-service-auth:`, etc.) strictly in-memory (`SlidingWindowRateLimiter`) so unauthenticated floods never hit the database; moved shared per-user and push buckets to lock-free async atomic `ExecuteUpdateAsync` counter rows in `RateLimitCounters`.
+- **C. Periodic Data Retention Cleanup (`DataRetentionHostedService.cs`, `Program.cs`):** Added a 5-minute background service purging expired `AdminSessions`, `RateLimitCounters`, `RateLimitEvents`, `ConsumedDecisionTokens`, and `UserMachineLockouts` untouched for 30+ days.
+- **D & E. Configurable Spray Detection, ID-Based Quarantine & Easy Reactivation (`MfaOrchestrator.cs`, `EndpointAuthRoutes.cs`, `AdminRoutes.cs`, `admin.js`):** Bound `DomainGate:MachineSpray` (`DistinctUserThreshold`, `WindowMinutes`, `QuarantineOnSpray`, `ExemptMachines` for RDS/multi-user hosts), passed `machine.Id` into `VerifyFactorAsync` for ID-based quarantine (falling through to normal lockout if quarantine does not occur), and added `POST /api/v1/admin/machines/{id}/reactivate` + one-click **Reactivate** button in the Admin Console.
+- **F. Combined Pair & User-Wide Lockout Escalation (`MfaOrchestrator.cs`):** Combined per-(user, machine) escalation (up to 4 hours) with a gentler user-wide lockout floor based on `UserAccount.LockoutCount` (capped at 30 minutes) so hopping across workstations still escalates.
+- **Tests (`EndToEndAuthApiTests.cs`):** Split combined `v2.0.3` test into 5 focused `[Fact]` tests, including `CORP\alice` AD admin login, hybrid rate limiter DB/memory verification, retention cleanup, user-wide lockout floor, and RDS exempt-host/missing-target spray tests.
+
 ## [2.0.3] - 2026-12-22
 
 ### Security

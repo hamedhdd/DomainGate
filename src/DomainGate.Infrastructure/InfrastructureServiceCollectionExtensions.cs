@@ -32,6 +32,19 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
         services.AddSingleton<IRateLimiter, EfRateLimiter>();
         services.AddSingleton<IUserMachineFailureTracker, EfUserMachineFailureTracker>();
+
+        var spraySec = configuration.GetSection("DomainGate:MachineSpray");
+        services.AddSingleton(new DomainGate.Core.Models.MachineSprayOptions
+        {
+            DistinctUserThreshold = int.TryParse(spraySec["DistinctUserThreshold"], out int dt) && dt > 0 ? dt : 15,
+            WindowMinutes = int.TryParse(spraySec["WindowMinutes"], out int wm) && wm > 0 ? wm : 10,
+            QuarantineOnSpray = !bool.TryParse(spraySec["QuarantineOnSpray"], out bool qos) || qos,
+            ExemptMachines = spraySec.GetSection("ExemptMachines").GetChildren()
+                .Select(c => c.Value)
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Select(v => v!.Trim().ToUpperInvariant())
+                .ToArray()
+        });
         services.AddSingleton<IPkinitCertificateIssuer, UnconfiguredPkinitCertificateIssuer>();
         services.AddSingleton<ISmsNotificationProvider, UnconfiguredSmsNotificationProvider>();
 

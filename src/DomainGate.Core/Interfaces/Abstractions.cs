@@ -92,6 +92,8 @@ public interface IPolicyEngine
 public interface IRateLimiter
 {
     RateLimitDecision CheckAndConsume(string bucketKey, int maxAttempts, TimeSpan window);
+    Task<RateLimitDecision> CheckAndConsumeAsync(string bucketKey, int maxAttempts, TimeSpan window, CancellationToken ct = default)
+        => Task.FromResult(CheckAndConsume(bucketKey, maxAttempts, window));
     void Reset(string bucketKey);
 }
 
@@ -104,6 +106,7 @@ public interface IUserMachineFailureTracker
         int distinctUserThreshold,
         TimeSpan window,
         CancellationToken ct = default);
+    Task ClearMachineSprayFailuresAsync(string machineName, CancellationToken ct = default) => Task.CompletedTask;
     Task<int> GetUserMachineLockoutCountAsync(Guid userId, string machineName, CancellationToken ct = default);
     Task<int> IncrementUserMachineLockoutCountAsync(Guid userId, string machineName, DateTimeOffset utcNow, CancellationToken ct = default);
     Task ResetUserMachineLockoutCountAsync(Guid userId, string machineName, CancellationToken ct = default);
@@ -176,6 +179,7 @@ public interface IPushChallengeRepository
 
 public interface IMachineRepository
 {
+    Task<RegisteredMachine?> FindByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult<RegisteredMachine?>(null);
     Task<RegisteredMachine?> FindByApiKeyPrefixAsync(string prefix, CancellationToken ct = default);
     Task<RegisteredMachine?> FindByCertThumbprintAsync(string thumbprint, CancellationToken ct = default);
     Task<RegisteredMachine?> FindByNameAsync(string domain, string machineName, CancellationToken ct = default);

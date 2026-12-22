@@ -67,6 +67,16 @@ public sealed class EfUserMachineFailureTracker : IUserMachineFailureTracker
         return distinctUsers >= distinctUserThreshold;
     }
 
+    public async Task ClearMachineSprayFailuresAsync(string machineName, CancellationToken ct = default)
+    {
+        string machinePrefix = $"{Prefix}{machineName}:";
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+        await db.RateLimitEvents
+            .Where(e => e.BucketKey.StartsWith(machinePrefix))
+            .ExecuteDeleteAsync(ct);
+    }
+
     public async Task<int> GetUserMachineLockoutCountAsync(Guid userId, string machineName, CancellationToken ct = default)
     {
         using var scope = _scopeFactory.CreateScope();

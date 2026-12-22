@@ -59,6 +59,7 @@ builder.Services.ConfigureHttpJsonOptions(opt =>
 
 builder.Services.AddDomainGateServices(builder.Configuration, builder.Environment.ContentRootPath);
 builder.Services.AddSingleton<AdminSessionStore>();
+builder.Services.AddHostedService<DataRetentionHostedService>();
 // Register Negotiate strictly when machine auto-enrollment is explicitly enabled, with a non-Negotiate default
 // so Kerberos/Negotiate is ONLY invoked on POST /api/v1/machines/auto-enroll (never on admin/auth/mobile routes).
 if (bool.TryParse(builder.Configuration["DomainGate:EnableMachineAutoEnroll"], out bool autoEnrollEnabled) && autoEnrollEnabled)

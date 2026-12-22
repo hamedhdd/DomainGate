@@ -758,6 +758,15 @@
             loadMachines();
           });
           mActs.appendChild(btnRevoke);
+        } else if (m.approvalStatus === 'Approved') {
+          const btnReactivate = el('button', 'btn btn-primary btn-sm', 'Reactivate');
+          btnReactivate.type = 'button';
+          btnReactivate.addEventListener('click', async () => {
+            await apiFetch(`/api/v1/admin/machines/${m.id}/reactivate`, { method: 'POST' });
+            showBanner(`Reactivated / un-quarantined endpoint ${m.domain}\\${m.machineName}`, false);
+            loadMachines();
+          });
+          mActs.appendChild(btnReactivate);
         }
         tdAct.appendChild(mActs);
         tr.appendChild(tdAct);

@@ -80,6 +80,9 @@ public sealed class PushChallengeRepository(DomainGateDbContext db) : IPushChall
 
 public sealed class MachineRepository(DomainGateDbContext db) : IMachineRepository
 {
+    public Task<RegisteredMachine?> FindByIdAsync(Guid id, CancellationToken ct = default) =>
+        db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == id, ct);
+
     public Task<RegisteredMachine?> FindByApiKeyPrefixAsync(string prefix, CancellationToken ct = default) =>
         db.RegisteredMachines.FirstOrDefaultAsync(m => m.ApiKeyPrefix == prefix && m.IsActive, ct);
 

@@ -255,6 +255,21 @@ public sealed class RateLimitEvent
     public DateTimeOffset ExpiresAtUtc { get; set; }
 }
 
+public sealed class RateLimitCounter
+{
+    public string CounterKey { get; set; } = string.Empty;
+    public int Count { get; set; }
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+}
+
+public sealed class MachineSprayOptions
+{
+    public int DistinctUserThreshold { get; set; } = 15;
+    public int WindowMinutes { get; set; } = 10;
+    public bool QuarantineOnSpray { get; set; } = true;
+    public string[] ExemptMachines { get; set; } = [];
+}
+
 public sealed class UserMachineLockout
 {
     public Guid Id { get; set; } = Guid.NewGuid();

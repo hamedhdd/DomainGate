@@ -21,6 +21,7 @@ public sealed class DomainGateDbContext : DbContext
     public DbSet<AdminAccount> AdminAccounts => Set<AdminAccount>();
     public DbSet<AdminSession> AdminSessions => Set<AdminSession>();
     public DbSet<RateLimitEvent> RateLimitEvents => Set<RateLimitEvent>();
+    public DbSet<RateLimitCounter> RateLimitCounters => Set<RateLimitCounter>();
     public DbSet<UserMachineLockout> UserMachineLockouts => Set<UserMachineLockout>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -170,6 +171,13 @@ public sealed class DomainGateDbContext : DbContext
             e.Property(x => x.Id).ValueGeneratedNever();
             e.Property(x => x.BucketKey).HasMaxLength(256).IsRequired();
             e.HasIndex(x => new { x.BucketKey, x.TimestampUtc });
+            e.HasIndex(x => x.ExpiresAtUtc);
+        });
+
+        modelBuilder.Entity<RateLimitCounter>(e =>
+        {
+            e.HasKey(x => x.CounterKey);
+            e.Property(x => x.CounterKey).HasMaxLength(300).ValueGeneratedNever();
             e.HasIndex(x => x.ExpiresAtUtc);
         });
 

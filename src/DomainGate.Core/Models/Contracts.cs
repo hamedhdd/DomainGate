@@ -50,7 +50,8 @@ public sealed record MfaVerificationRequest(
     string MachineName,
     string ClientIp,
     LogonScenario Scenario,
-    string CorrelationId);
+    string CorrelationId,
+    Guid? MachineId = null);
 
 public sealed record MfaVerificationResult(
     bool Succeeded,

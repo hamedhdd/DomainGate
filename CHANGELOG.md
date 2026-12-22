@@ -2,6 +2,14 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.13] - 2026-12-22
+
+### Security & Fixed (Prevent Orphaned `LocalSystem` Service on Virtual-Account Fresh Install Failure)
+- **Demand-Start Creation, `sidtype` Check & Automatic Service Deletion (`SetupSteps.cs`, `SetupOrchestrator.cs`):**
+  - Fresh installs targeting `NT SERVICE\<name>` now create the service with `start= demand` (never `start= auto`), check the exit code of `sc.exe sidtype <name> unrestricted`, and set `start= auto` only inside `sc.exe config` alongside `obj= "NT SERVICE\<name>"`.
+  - If `sc.exe sidtype` or `sc.exe config` fails, `InstallWindowsServiceStep` immediately runs `sc.exe delete <ServiceName>` so no `LocalSystem` service is ever left behind.
+  - Added `UpgradeRollbackContext.ServiceCreatedByThisRun` and a fresh-install rollback branch in `SetupOrchestrator` that stops and deletes any service created during a failed fresh install (including cancellation or health-check failures).
+
 ## [2.2.12] - 2026-12-22
 
 ### Fixed (Sealed Placeholder Preservation & Failed Fresh-Install Retry Guidance)

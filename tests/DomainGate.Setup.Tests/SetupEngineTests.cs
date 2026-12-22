@@ -1267,7 +1267,7 @@ public sealed class SetupEngineTests : IDisposable
     }
 
     [Fact]
-    public async Task InstallWindowsServiceStep_FreshVirtualServiceAccount_CreatesThenSidtypeThenConfiguresAccount()
+    public async Task InstallWindowsServiceStep_FreshVirtualServiceAccount_CreatesDemandThenSidtypeThenConfiguresAuto()
     {
         string targetDir = Path.Combine(_tempDir, "virtual-svc-target");
         Directory.CreateDirectory(targetDir);
@@ -1289,9 +1289,75 @@ public sealed class SetupEngineTests : IDisposable
         Assert.True(runner.Invocations.Count >= 3);
         Assert.Equal("create", runner.Invocations[0].Args[0]);
         Assert.DoesNotContain("obj=", runner.Invocations[0].Args);
+        Assert.Contains("demand", runner.Invocations[0].Args);
+        Assert.DoesNotContain("auto", runner.Invocations[0].Args);
         Assert.Equal("sidtype", runner.Invocations[1].Args[0]);
         Assert.Equal("config", runner.Invocations[2].Args[0]);
+        Assert.Contains("auto", runner.Invocations[2].Args);
         Assert.Contains(@"NT SERVICE\DomainGateFreshSvc", runner.Invocations[2].Args);
+    }
+
+    [Fact]
+    public async Task InstallWindowsServiceStep_FreshVirtualAccountConfigFails_DeletesServiceAndNeverLeavesAutoStart()
+    {
+        string targetDir = Path.Combine(_tempDir, "virtual-svc-fail-target");
+        Directory.CreateDirectory(targetDir);
+        await File.WriteAllTextAsync(Path.Combine(targetDir, "DomainGate.Server.exe"), "EXE");
+
+        var runner = new ConditionalFailProcessRunner(args => args.Count > 0 && args[0] == "config" ? 1057 : 0);
+        var lifecycle = new FakeServiceLifecycle(exists: false, running: false);
+        var rollback = new UpgradeRollbackContext();
+        var step = new InstallWindowsServiceStep(runner, new FakeRegistryKeyStore(), lifecycle, rollback);
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ServiceName = "DomainGateFailSvc",
+            ServiceAccount = @"NT SERVICE\DomainGateFailSvc",
+            InstallWindowsService = true
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.False(res.Succeeded);
+        Assert.False(rollback.ServiceCreatedByThisRun);
+        Assert.Equal("create", runner.Invocations[0].Args[0]);
+        Assert.Contains("demand", runner.Invocations[0].Args);
+        Assert.DoesNotContain("auto", runner.Invocations[0].Args);
+        Assert.Contains(runner.Invocations, inv => inv.Args.Count >= 2 && inv.Args[0] == "delete" && inv.Args[1] == "DomainGateFailSvc");
+    }
+
+    [Fact]
+    public async Task InstallWindowsServiceStep_FreshVirtualAccountSidtypeFails_DeletesServiceAndNeverAttemptsAutoStart()
+    {
+        string targetDir = Path.Combine(_tempDir, "virtual-svc-sidfail-target");
+        Directory.CreateDirectory(targetDir);
+        await File.WriteAllTextAsync(Path.Combine(targetDir, "DomainGate.Server.exe"), "EXE");
+
+        var runner = new ConditionalFailProcessRunner(args => args.Count > 0 && args[0] == "sidtype" ? 5 : 0);
+        var lifecycle = new FakeServiceLifecycle(exists: false, running: false);
+        var step = new InstallWindowsServiceStep(runner, new FakeRegistryKeyStore(), lifecycle);
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ServiceName = "DomainGateSidFailSvc",
+            ServiceAccount = @"NT SERVICE\DomainGateSidFailSvc",
+            InstallWindowsService = true
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.False(res.Succeeded);
+        Assert.DoesNotContain(runner.Invocations, inv => inv.Args.Contains("auto"));
+        Assert.Contains(runner.Invocations, inv => inv.Args.Count >= 2 && inv.Args[0] == "delete" && inv.Args[1] == "DomainGateSidFailSvc");
+    }
+
+    private sealed class ConditionalFailProcessRunner(Func<IReadOnlyList<string>, int> exitCodeFor) : IProcessRunner
+    {
+        public List<(string FileName, IReadOnlyList<string> Args)> Invocations { get; } = [];
+        public Task<ProcessRunResult> RunAsync(string fileName, IReadOnlyList<string> arguments, CancellationToken ct = default)
+        {
+            Invocations.Add((fileName, arguments));
+            int code = exitCodeFor(arguments);
+            return Task.FromResult(new ProcessRunResult(code, code == 0 ? "OK" : string.Empty, code == 0 ? string.Empty : $"FAILED {code}"));
+        }
     }
 
     private sealed class CancelOnAclCertInspector(Action onGrant) : ICertificateInspector

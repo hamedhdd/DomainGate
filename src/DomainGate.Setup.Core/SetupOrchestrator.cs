@@ -338,6 +338,59 @@ public sealed class SetupOrchestrator
                 results.Add(new InstallStepResult("upgrade-rollback", "Rollback and restart previous service", restarted && filesRestored, false, rollbackMsg, rollbackWarnings));
                 progress?.Report(new SetupProgressEvent(_steps.Count, _steps.Count, "Rollback and restart previous service", restarted && filesRestored ? "Succeeded" : "Failed", rollbackMsg));
             }
+            else if (!allOk && !options.DryRun && shouldRollbackUpgrade && _rollbackContext is { ServiceCreatedByThisRun: true, ServiceWasStoppedForUpgrade: false })
+            {
+                // Fresh-install rollback: stop and delete the newly created service so a failed fresh install
+                // never leaves behind an orphaned service (e.g. LocalSystem) or causes a retry to look like an upgrade.
+                rollbackPerformed = true;
+                using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                CancellationToken rct = cleanupCts.Token;
+                var cleanupWarnings = new List<string>();
+                bool deleted = false;
+                try
+                {
+                    if (_rollbackLifecycle is not null)
+                    {
+                        try { await _rollbackLifecycle.StopAndWaitAsync(options.ServiceName, TimeSpan.FromSeconds(15), rct); }
+                        catch (Exception ex) { cleanupWarnings.Add($"Fresh-install rollback stop warning: {ex.Message}"); }
+                    }
+                    else if (_rollbackRunner is not null)
+                    {
+                        try { await _rollbackRunner.RunAsync("sc.exe", ["stop", options.ServiceName], rct); }
+                        catch { }
+                    }
+
+                    if (_rollbackRunner is not null)
+                    {
+                        var delRes = await _rollbackRunner.RunAsync("sc.exe", ["delete", options.ServiceName], rct);
+                        deleted = delRes.ExitCode == 0;
+                        if (!deleted)
+                            cleanupWarnings.Add($"sc.exe delete failed: {delRes.StandardOutput} {delRes.StandardError}".Trim());
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(_rollbackContext.GrantedTlsPrivateKeyPath)
+                        && !string.IsNullOrWhiteSpace(_rollbackContext.GrantedTlsPrivateKeyAccount)
+                        && _rollbackCertInspector is not null)
+                    {
+                        try
+                        {
+                            _rollbackCertInspector.RevokePrivateKeyReadAccess(
+                                _rollbackContext.GrantedTlsPrivateKeyPath, _rollbackContext.GrantedTlsPrivateKeyAccount);
+                        }
+                        catch { }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    cleanupWarnings.Add($"Fresh-install rollback error: {ex.Message}");
+                }
+
+                string msg = deleted
+                    ? $"Fresh install failed; stopped and deleted newly created service '{options.ServiceName}'."
+                    : $"Fresh install failed; attempted to remove newly created service '{options.ServiceName}' (see warnings).";
+                results.Add(new InstallStepResult("fresh-install-rollback", "Clean up partially created service", deleted, false, msg, cleanupWarnings));
+                progress?.Report(new SetupProgressEvent(_steps.Count, _steps.Count, "Clean up partially created service", deleted ? "Succeeded" : "Failed", msg));
+            }
 
             // After a successful upgrade that switched TLS certificates, revoke the old certificate's private-key Read ACL
             // so the service account no longer retains access to the retired certificate's private key.

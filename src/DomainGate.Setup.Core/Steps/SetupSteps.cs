@@ -97,6 +97,7 @@ public static class PowerShellErrorFormatter
 public sealed class UpgradeRollbackContext : IDisposable
 {
     public bool ServiceWasStoppedForUpgrade { get; set; }
+    public bool ServiceCreatedByThisRun { get; set; }
     public bool ServiceRestartedByUpgrade { get; set; }
     public bool BinariesModified { get; set; }
     public bool ConfigModified { get; set; }
@@ -1009,7 +1010,9 @@ public sealed class InstallWindowsServiceStep(
             {
                 "create", options.ServiceName,
                 "binPath=", exePath,
-                "start=", "auto",
+                // Create virtual-account services with start= demand until obj= "NT SERVICE\<name>" succeeds,
+                // so a failed sidtype/config or cancellation can never leave a LocalSystem service set to auto-start at boot.
+                "start=", isVirtualSvcAcct ? "demand" : "auto",
                 "DisplayName=", "DomainGate MFA Authentication Server"
             };
             // On Windows SCM, CreateService with obj= "NT SERVICE\<name>" fails with error 1057 until
@@ -1022,14 +1025,30 @@ public sealed class InstallWindowsServiceStep(
             if (createRes.ExitCode != 0)
                 return new InstallStepResult(StepId, StepName, false, false, $"sc.exe create failed: {createRes.StandardOutput} {createRes.StandardError}", warnings);
 
+            if (rollbackContext is not null)
+                rollbackContext.ServiceCreatedByThisRun = true;
+
             if (isVirtualSvcAcct)
             {
-                await runner.RunAsync("sc.exe", ["sidtype", options.ServiceName, "unrestricted"], ct);
-                var vCfgArgs = new List<string> { "config", options.ServiceName };
+                var sidRes = await runner.RunAsync("sc.exe", ["sidtype", options.ServiceName, "unrestricted"], ct);
+                if (sidRes.ExitCode != 0)
+                {
+                    await TryDeleteCreatedServiceAsync(runner, options.ServiceName);
+                    if (rollbackContext is not null) rollbackContext.ServiceCreatedByThisRun = false;
+                    return new InstallStepResult(StepId, StepName, false, false,
+                        $"sc.exe sidtype unrestricted failed (deleted partially created service '{options.ServiceName}'): {sidRes.StandardOutput} {sidRes.StandardError}".Trim(), warnings);
+                }
+
+                var vCfgArgs = new List<string> { "config", options.ServiceName, "start=", "auto" };
                 vCfgArgs.AddRange(accountArgs);
                 var vCfgRes = await runner.RunAsync("sc.exe", vCfgArgs, ct);
                 if (vCfgRes.ExitCode != 0)
-                    return new InstallStepResult(StepId, StepName, false, false, $"sc.exe config (virtual service account) failed: {vCfgRes.StandardOutput} {vCfgRes.StandardError}", warnings);
+                {
+                    await TryDeleteCreatedServiceAsync(runner, options.ServiceName);
+                    if (rollbackContext is not null) rollbackContext.ServiceCreatedByThisRun = false;
+                    return new InstallStepResult(StepId, StepName, false, false,
+                        $"sc.exe config (virtual service account) failed (deleted partially created service '{options.ServiceName}'): {vCfgRes.StandardOutput} {vCfgRes.StandardError}".Trim(), warnings);
+                }
             }
         }
 
@@ -1059,6 +1078,16 @@ public sealed class InstallWindowsServiceStep(
 
         return new InstallStepResult(StepId, StepName, true, false,
             $"Windows Service '{options.ServiceName}' configured under '{options.ServiceAccount}' with auto-recovery and started.", warnings);
+    }
+
+    private static async Task TryDeleteCreatedServiceAsync(IProcessRunner runner, string serviceName)
+    {
+        try
+        {
+            using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await runner.RunAsync("sc.exe", ["delete", serviceName], cleanupCts.Token);
+        }
+        catch { }
     }
 
     public static List<string> BuildServiceAccountArguments(string? serviceAccount, List<string> warnings)

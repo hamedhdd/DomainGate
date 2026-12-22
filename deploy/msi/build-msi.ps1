@@ -12,7 +12,8 @@ if (-not (Test-Path (Join-Path $nativeDir "DomainGateCP.dll"))) {
 
 [xml]$propsXml = Get-Content (Join-Path $repoRoot "Directory.Build.props")
 $version = $propsXml.Project.PropertyGroup.Version.Trim()
-$productVersion = if ($version.Split('.').Count -eq 3) { "$version.0" } else { $version }
+$numericVer = ($version -split '-')[0]
+$productVersion = if ($numericVer.Split('.').Count -eq 3) { "$numericVer.0" } else { $numericVer }
 
 $msiOut = Join-Path $distDir "DomainGateEndpoint-$version-x64.msi"
 wix build (Join-Path $scriptDir "DomainGateEndpoint.wxs") `

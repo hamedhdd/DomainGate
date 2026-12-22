@@ -19,9 +19,9 @@ if (-not (Test-Path $vcvars)) {
 $cpDir = Join-Path $repoRoot "src\DomainGate.CredentialProvider"
 $harnessDir = Join-Path $repoRoot "tests\DomainGate.CpTestHarness"
 
-# Read single-source version from Directory.Build.props for DLL VERSIONINFO resource
+# Read single-source version from Directory.Build.props for DLL VERSIONINFO resource (strip any -prerelease suffix)
 [xml]$propsXml = Get-Content (Join-Path $repoRoot "Directory.Build.props")
-$verStr = $propsXml.Project.PropertyGroup.Version.Trim()
+$verStr = ($propsXml.Project.PropertyGroup.Version.Trim() -split '-')[0]
 $verParts = $verStr.Split('.')
 $verMajor = if ($verParts.Length -ge 1) { [int]$verParts[0] } else { 2 }
 $verMinor = if ($verParts.Length -ge 2) { [int]$verParts[1] } else { 0 }

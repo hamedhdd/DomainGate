@@ -5,7 +5,7 @@
            UpgradeCode="E47B19D2-2C98-4F4A-A061-9B18C3D271AA"
            Scope="perMachine">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of DomainGate Endpoint is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of DomainGate Endpoint is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Preserve existing SERVERURL and DEFAULTDOMAIN on upgrades/repairs without clobbering explicit CLI overrides;

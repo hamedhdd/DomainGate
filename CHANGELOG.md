@@ -2,6 +2,13 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.17] - 2026-12-22
+
+### Fixed (MSI Same-Version Upgrades & Prerelease Version Parsing)
+- **Allow Same-Version MSI Rebuilds (`DomainGateEndpoint.wxs`):** Added `AllowSameVersionUpgrades="yes"` to `<MajorUpgrade>` so reinstalling a rebuilt MSI with the same version replaces the existing product instead of installing a duplicate entry in Programs and Features.
+- **Prerelease SemVer Support (`build-native.ps1`, `build-msi.ps1`):** Stripped any `-prerelease` suffix before parsing numeric version parts for `VERSIONINFO` and MSI `ProductVersion`.
+- **Legacy `2.0.1` Upgrade Note:** When upgrading from legacy `2.0.1`, re-apply any local `EnableFor*` / `TimeoutMs` overrides (or manage them via GPO); all upgrades from `2.2.16+` preserve every value permanently.
+
 ## [2.2.16] - 2026-12-22
 
 ### Security & Fixed (Endpoint MSI Upgrades, `VERSIONINFO` Resource & Safe Uninstall Order)

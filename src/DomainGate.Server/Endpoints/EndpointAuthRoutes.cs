@@ -29,7 +29,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "2.1.5",
+            version = DomainGate.Core.DomainGateVersion.Current,
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));

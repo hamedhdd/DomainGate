@@ -27,6 +27,8 @@ public partial class MainWindow : Window
     public MainWindow(bool demoDcMode = false, int startStep = 0, string? captureScreenshotPath = null)
     {
         InitializeComponent();
+        var ver = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version;
+        WizardVersionText.Text = ver is not null ? $"AD setup wizard v{ver.Major}.{ver.Minor}.{ver.Build}" : "AD setup wizard";
         _demoDcMode = demoDcMode;
         _capturePath = captureScreenshotPath;
         _envDetector = new WindowsEnvironmentDetector(_certInspector);

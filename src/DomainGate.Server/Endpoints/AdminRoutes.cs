@@ -19,10 +19,11 @@ public static class AdminRoutes
 
     public sealed record AdminLoginRequest(string Username, string Password);
     public sealed record AdminMfaVerifyRequest(string Code);
+    public sealed record ChangeMyPasswordRequest(string CurrentPassword, string NewPassword);
     public sealed record CreateAdminAccountRequest(string Username, string Password, string Role);
     public sealed record UpdateAdminAccountRequest(string? Role, bool? IsActive, bool? UnlockAccount);
     public sealed record CreateUserRequest(string Domain, string SamAccountName, string? DisplayName, bool IsBreakGlass);
-    public sealed record UpdateUserRequest(bool? IsBreakGlass, bool? IsDisabled, bool? UnlockAccount, AuthCompletionMode? PreferredCompletionMode);
+    public sealed record UpdateUserRequest(bool? IsBreakGlass, bool? IsDisabled, bool? UnlockAccount, AuthCompletionMode? PreferredCompletionMode, string? Reason = null);
     public sealed record BeginTotpRequest(string? Label);
     public sealed record ConfirmTotpRequest(string Code);
     public sealed record RegisterPushDeviceRequest(string DeviceName, string PublicKeySpkiPem);
@@ -230,17 +231,25 @@ public static class AdminRoutes
         var adminPreMfa = app.MapGroup("/api/v1/admin")
             .AddEndpointFilter(new AdminAuthEndpointFilter(requireMfaVerified: false));
 
-        adminPreMfa.MapGet("/me", (HttpContext http, DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions) =>
+        adminPreMfa.MapGet("/me", async (
+            HttpContext http,
+            DomainGateDbContext db,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            CancellationToken ct) =>
         {
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var admin = await db.AdminAccounts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == session.AdminId, ct);
             return Results.Ok(new
             {
                 username = session.Username,
                 role = session.Role,
+                authSource = admin?.AuthSource ?? "Local",
+                mustChangePassword = admin?.MustChangePassword ?? false,
                 mfaVerified = session.MfaVerified,
                 expiresAtUtc = session.ExpiresAtUtc,
                 defaultDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain),
-                dnsDomainName = adOptions.DnsDomainName
+                dnsDomainName = adOptions.DnsDomainName,
+                serverVersion = DomainGate.Core.DomainGateVersion.Current
             });
         });
 
@@ -319,6 +328,43 @@ public static class AdminRoutes
         var adminSuper = app.MapGroup("/api/v1/admin")
             .AddEndpointFilter(new AdminAuthEndpointFilter(requireMfaVerified: true))
             .AddEndpointFilter(new RequireAdminRoleFilter("SuperAdmin"));
+
+        // Any MFA-verified local admin can change their own password (also clears bootstrap MustChangePassword flag).
+        adminAnyRole.MapPost("/me/change-password", async (
+            ChangeMyPasswordRequest body,
+            HttpContext http,
+            DomainGateDbContext db,
+            IPasswordHasher hasher,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var ip = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var admin = await db.AdminAccounts.FirstOrDefaultAsync(a => a.Id == session.AdminId && a.IsActive, ct);
+            if (admin is null) return Results.Unauthorized();
+            if (!string.Equals(admin.AuthSource, "Local", StringComparison.OrdinalIgnoreCase))
+                return Results.BadRequest(new { error = "Active Directory administrator passwords must be changed in Active Directory." });
+
+            if (string.IsNullOrWhiteSpace(body.CurrentPassword) || !hasher.Verify(body.CurrentPassword, admin.PasswordHash))
+                return Results.BadRequest(new { error = "Current password is incorrect." });
+
+            if (string.IsNullOrWhiteSpace(body.NewPassword) || body.NewPassword.Length < 12)
+                return Results.BadRequest(new { error = "New password must be at least 12 characters." });
+
+            if (string.Equals(body.CurrentPassword, body.NewPassword, StringComparison.Ordinal))
+                return Results.BadRequest(new { error = "New password must differ from the current password." });
+
+            admin.PasswordHash = hasher.Hash(body.NewPassword);
+            admin.MustChangePassword = false;
+            await db.SaveChangesAsync(ct);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "AdminPasswordChanged", "Succeeded",
+                "ADMIN", admin.Username, "CONSOLE", ip, LogonScenario.Unknown, null,
+                $"Admin '{admin.Username}' changed their console password."), ct);
+
+            return Results.Ok(new { changed = true, mustChangePassword = false });
+        });
 
         // Read-only views (SuperAdmin | Operator | Auditor)
         adminAnyRole.MapGet("/dashboard", async (
@@ -496,8 +542,52 @@ public static class AdminRoutes
                 hasActiveLoginInvite = u.HasActiveLoginEnrollmentInvite(now),
                 loginInviteExpiresAtUtc = u.HasActiveLoginEnrollmentInvite(now) ? u.LoginEnrollmentCodeExpiresAtUtc : null,
                 totpEnrollments = u.TotpEnrollments.Where(t => t.IsActive).Select(t => new { t.Id, t.Label, t.IsConfirmed, t.CreatedAtUtc }),
-                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.CreatedAtUtc, d.LastSeenAtUtc })
+                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.CreatedAtUtc, d.LastSeenAtUtc }),
+                hasActivePushPairingCode = u.HasActivePushPairingCode(now),
+                pushPairingCodeExpiresAtUtc = u.HasActivePushPairingCode(now) ? u.PushPairingCodeExpiresAtUtc : null,
+                hasActiveTemporaryBypass = u.HasActiveTemporaryBypass(now),
+                temporaryBypassUntilUtc = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassUntilUtc : null,
+                temporaryBypassRemainingUses = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassRemainingUses : null
             }));
+        });
+
+        adminAnyRole.MapGet("/users/{id:guid}", async (Guid id, IUserRepository users, IAuditRepository audits, CancellationToken ct) =>
+        {
+            var u = await users.FindByIdAsync(id, ct);
+            if (u is null) return Results.NotFound();
+            var now = DateTimeOffset.UtcNow;
+            var recent = await audits.QueryRecentAsync(u.SamAccountName, null, null, 20, ct);
+            return Results.Ok(new
+            {
+                u.Id,
+                u.Domain,
+                u.SamAccountName,
+                u.DisplayName,
+                u.IsBreakGlass,
+                u.IsDisabled,
+                u.FailedAttempts,
+                u.LockoutCount,
+                u.LockoutUntilUtc,
+                preferredCompletionMode = u.PreferredCompletionMode.ToString(),
+                u.CreatedAtUtc,
+                u.LastAuthenticatedAtUtc,
+                totpCount = u.TotpEnrollments.Count(t => t.IsActive && t.IsConfirmed),
+                pendingTotpCount = u.TotpEnrollments.Count(t => t.IsActive && !t.IsConfirmed),
+                pushDeviceCount = u.PushDevices.Count(d => d.IsActive),
+                unusedRecoveryCodes = u.RecoveryCodes.Count(r => !r.IsUsed),
+                hasActiveLoginInvite = u.HasActiveLoginEnrollmentInvite(now),
+                loginInviteExpiresAtUtc = u.HasActiveLoginEnrollmentInvite(now) ? u.LoginEnrollmentCodeExpiresAtUtc : null,
+                hasActivePushPairingCode = u.HasActivePushPairingCode(now),
+                pushPairingCodeExpiresAtUtc = u.HasActivePushPairingCode(now) ? u.PushPairingCodeExpiresAtUtc : null,
+                hasActiveTemporaryBypass = u.HasActiveTemporaryBypass(now),
+                temporaryBypassUntilUtc = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassUntilUtc : null,
+                temporaryBypassRemainingUses = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassRemainingUses : null,
+                temporaryBypassReason = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassReason : null,
+                temporaryBypassGrantedBy = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassGrantedBy : null,
+                totpEnrollments = u.TotpEnrollments.Where(t => t.IsActive).Select(t => new { t.Id, t.Label, t.IsConfirmed, t.CreatedAtUtc }),
+                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.CreatedAtUtc, d.LastSeenAtUtc }),
+                recentActivity = recent
+            });
         });
 
         adminAnyRole.MapGet("/policies", async (IPolicyRepository policies, CancellationToken ct) =>
@@ -652,6 +742,10 @@ public static class AdminRoutes
             if (body.IsBreakGlass.HasValue && !session.Role.Equals("SuperAdmin", StringComparison.OrdinalIgnoreCase))
                 return Results.Problem("Only SuperAdmin may modify Break-Glass exemptions.", statusCode: StatusCodes.Status403Forbidden);
 
+            string cleanReason = LogSanitizer.Sanitize(body.Reason ?? string.Empty, 256);
+            if (body.IsBreakGlass == true && string.IsNullOrWhiteSpace(cleanReason))
+                return Results.BadRequest(new { error = "A justification reason or ticket number is required when enabling Break-Glass MFA exemption." });
+
             var user = await users.FindByIdAsync(id, ct);
             if (user is null) return Results.NotFound();
 
@@ -661,11 +755,12 @@ public static class AdminRoutes
             if (body.PreferredCompletionMode.HasValue) user.PreferredCompletionMode = body.PreferredCompletionMode.Value;
 
             await users.SaveChangesAsync(ct);
+            string reasonSuffix = string.IsNullOrWhiteSpace(cleanReason) ? string.Empty : $", reason='{cleanReason}'";
             await audit.WriteAsync(new AuditEventEntry(
                 http.Items["CorrelationId"]?.ToString() ?? "-", "AdminUserUpdated", "Succeeded",
                 user.Domain, user.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 LogonScenario.Unknown, null,
-                $"Admin '{session.Username}' ({session.Role}) updated user (disabled={user.IsDisabled}, breakGlass={user.IsBreakGlass}, unlocked={body.UnlockAccount == true})."), ct);
+                $"Admin '{session.Username}' ({session.Role}) updated user (disabled={user.IsDisabled}, breakGlass={user.IsBreakGlass}, unlocked={body.UnlockAccount == true}{reasonSuffix})."), ct);
             return Results.Ok(new { user.Id, user.IsBreakGlass, user.IsDisabled, user.LockoutUntilUtc });
         });
 
@@ -687,6 +782,12 @@ public static class AdminRoutes
             if (deny is not null) return deny;
 
             var prov = await enrollment.BeginTotpEnrollmentAsync(id, body.Label ?? "Authenticator", "DomainGate", autoConfirm: false, ct, session.Username);
+            var auditLogger = http.RequestServices.GetRequiredService<IAuditLogger>();
+            await auditLogger.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "TotpAdminProvisioned", "PendingConfirm",
+                user.Domain, user.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, "Totp",
+                $"Admin '{session.Username}' ({session.Role}) admin-provisioned TOTP secret (enrollmentId={prov.EnrollmentId:N}, secret visible to admin)."), ct);
             using var qrGen = new QRCodeGenerator();
             using var qrData = qrGen.CreateQrCode(prov.OtpAuthUri, QRCodeGenerator.ECCLevel.M);
             var svgQr = new SvgQRCode(qrData).GetGraphic(5, "#111827", "#ffffff", drawQuietZones: true);
@@ -1169,7 +1270,7 @@ public static class AdminRoutes
             return Results.Ok(new { reactivated = true });
         });
 
-        adminSuper.MapDelete("/machines/{id:guid}", async (Guid id, HttpContext http, DomainGateDbContext db, IAuditLogger audit, CancellationToken ct) =>
+        adminSuper.MapDelete("/machines/{id:guid}", async (Guid id, string? reason, HttpContext http, DomainGateDbContext db, IAuditLogger audit, CancellationToken ct) =>
         {
             var machine = await db.RegisteredMachines.FirstOrDefaultAsync(m => m.Id == id, ct);
             if (machine is null) return Results.NotFound();
@@ -1179,11 +1280,13 @@ public static class AdminRoutes
             await db.SaveChangesAsync(ct);
 
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            string cleanReason = LogSanitizer.Sanitize(reason ?? string.Empty, 256);
+            string reasonSuffix = string.IsNullOrWhiteSpace(cleanReason) ? string.Empty : $" (reason='{cleanReason}')";
             await audit.WriteAsync(new AuditEventEntry(
                 http.Items["CorrelationId"]?.ToString() ?? "-", "MachineRevoked", "Revoked",
                 machine.Domain, session.Username, machine.MachineName,
                 http.Connection.RemoteIpAddress?.ToString() ?? "unknown", LogonScenario.Unknown, null,
-                $"Admin '{session.Username}' revoked workstation '{machine.Domain}\\{machine.MachineName}' ({machine.Id:N})."), ct);
+                $"Admin '{session.Username}' revoked workstation '{machine.Domain}\\{machine.MachineName}' ({machine.Id:N}){reasonSuffix}."), ct);
             return Results.Ok(new { revoked = true });
         });
 
@@ -1196,7 +1299,9 @@ public static class AdminRoutes
                     a.Id,
                     a.Username,
                     a.Role,
+                    a.AuthSource,
                     a.IsActive,
+                    a.MustChangePassword,
                     a.IsMfaEnrolled,
                     a.LockoutUntilUtc,
                     a.LastLoginAtUtc,
@@ -1568,7 +1673,43 @@ public static class AdminRoutes
             "ADMIN", admin.Username, "CONSOLE", ip, LogonScenario.Unknown, "Totp",
             isEnrollmentConfirm ? "Admin MFA enrolled and session upgraded." : "Admin MFA step-up succeeded."), ct);
 
-        return Results.Ok(new { username = admin.Username, role = admin.Role, mfaVerified = true });
+        // Automatically delete plaintext bootstrap password file after first successful local admin MFA login.
+        if (string.Equals(admin.AuthSource, "Local", StringComparison.OrdinalIgnoreCase))
+        {
+            var env = http.RequestServices.GetService<IWebHostEnvironment>();
+            string[] candidatePaths =
+            [
+                Path.Combine(AppContext.BaseDirectory, "data", "initial-admin-password.txt"),
+                env is not null ? Path.Combine(env.ContentRootPath, "data", "initial-admin-password.txt") : string.Empty
+            ];
+            foreach (string path in candidatePaths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (File.Exists(path))
+                {
+                    try
+                    {
+                        File.Delete(path);
+                        await audit.WriteAsync(new AuditEventEntry(
+                            http.Items["CorrelationId"]?.ToString() ?? "-", "BootstrapPasswordFileDeleted", "Succeeded",
+                            "ADMIN", admin.Username, "CONSOLE", ip, LogonScenario.Unknown, null,
+                            "Deleted plaintext initial-admin-password.txt automatically after admin MFA sign-in."), ct);
+                    }
+                    catch
+                    {
+                        // Non-fatal: admin login still proceeds; MustChangePassword forces rotation.
+                    }
+                }
+            }
+        }
+
+        return Results.Ok(new
+        {
+            username = admin.Username,
+            role = admin.Role,
+            authSource = admin.AuthSource,
+            mustChangePassword = admin.MustChangePassword,
+            mfaVerified = true
+        });
     }
 
     private static string? ResolveAdAdminRole(AdUserInfo adUser, DomainGate.Infrastructure.ActiveDirectory.AdAdminAuthOptions opts)

@@ -82,7 +82,8 @@ public static class DatabaseInitializer
                 Username = username,
                 PasswordHash = hasher.Hash(password),
                 Role = "SuperAdmin",
-                IsActive = true
+                IsActive = true,
+                MustChangePassword = generated
             });
             await db.SaveChangesAsync();
 

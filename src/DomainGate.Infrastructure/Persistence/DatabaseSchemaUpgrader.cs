@@ -81,6 +81,7 @@ public static class DatabaseSchemaUpgrader
 
         // AdminAccounts
         new("AdminAccounts", "AuthSource", SchemaColumnType.Text, false, "'Local'"),
+        new("AdminAccounts", "MustChangePassword", SchemaColumnType.Boolean, false, "0"),
         new("AdminAccounts", "LockoutCount", SchemaColumnType.Int32, false, "0"),
         new("AdminAccounts", "TotpKeyVersion", SchemaColumnType.Int32, false, "1"),
 

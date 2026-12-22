@@ -224,6 +224,7 @@ public sealed class AdminAccount
     public string Role { get; set; } = "Operator"; // SuperAdmin | Operator | Auditor
     public string AuthSource { get; set; } = "Local"; // Local | ActiveDirectory
     public bool IsActive { get; set; } = true;
+    public bool MustChangePassword { get; set; }
     public int FailedAttempts { get; set; }
     public int LockoutCount { get; set; }
     public DateTimeOffset? LockoutUntilUtc { get; set; }

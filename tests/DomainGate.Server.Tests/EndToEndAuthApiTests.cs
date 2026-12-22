@@ -1923,4 +1923,109 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             Assert.Equal(HttpStatusCode.BadRequest, (await ssClient.SendAsync(confirmReq)).StatusCode);
         }
     }
+
+    [Fact]
+    public async Task ConsoleBatch1_BreakGlassReason_UserDrawerDetail_MachineRevokeReason_AndPasswordChange()
+    {
+        // Place a simulated initial-admin-password.txt in ContentRoot/data to verify automatic deletion on MFA login
+        string pwFile = Path.Combine(_tempDir, "data", "initial-admin-password.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(pwFile)!);
+        await File.WriteAllTextAsync(pwFile, "Username: secadmin\nInitialPassword: temp\n");
+
+        // Mark secadmin as MustChangePassword = true before logging in
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var adm = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.AdminAccounts, a => a.Username == "secadmin");
+            adm.MustChangePassword = true;
+            await db.SaveChangesAsync();
+        }
+
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        // D1: initial-admin-password.txt must be deleted automatically after first MFA login
+        Assert.False(File.Exists(pwFile));
+
+        // D7 + D1: /me returns serverVersion matching DomainGateVersion.Current and mustChangePassword = true
+        var me = await _client.GetFromJsonAsync<JsonElement>("/api/v1/admin/me");
+        Assert.Equal(DomainGate.Core.DomainGateVersion.Current, me.GetProperty("serverVersion").GetString());
+        Assert.True(me.GetProperty("mustChangePassword").GetBoolean());
+
+        // Change password rejects short password, succeeds with >= 12 chars and clears MustChangePassword
+        using (var badPw = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/me/change-password")
+        {
+            Content = JsonContent.Create(new { currentPassword = "StrongTestAdmin!2026", newPassword = "short" })
+        })
+        {
+            badPw.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.BadRequest, (await _client.SendAsync(badPw)).StatusCode);
+        }
+
+        using (var goodPw = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/me/change-password")
+        {
+            Content = JsonContent.Create(new { currentPassword = "StrongTestAdmin!2026", newPassword = "RotatedAdminPass!2026" })
+        })
+        {
+            goodPw.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(goodPw)).StatusCode);
+        }
+
+        var meAfter = await _client.GetFromJsonAsync<JsonElement>("/api/v1/admin/me");
+        Assert.False(meAfter.GetProperty("mustChangePassword").GetBoolean());
+
+        // C1 + U1: Create user, verify break-glass requires reason, then inspect user detail drawer endpoint
+        Guid userId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var u = await enroll.EnsureUserAsync("CORP", "draweruser", "Drawer User");
+            userId = u.Id;
+        }
+
+        using (var bgNoReason = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/admin/users/{userId}")
+        {
+            Content = JsonContent.Create(new { isBreakGlass = true })
+        })
+        {
+            bgNoReason.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.BadRequest, (await _client.SendAsync(bgNoReason)).StatusCode);
+        }
+
+        using (var bgWithReason = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/admin/users/{userId}")
+        {
+            Content = JsonContent.Create(new { isBreakGlass = true, reason = "CHG-4021 emergency break-glass" })
+        })
+        {
+            bgWithReason.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(bgWithReason)).StatusCode);
+        }
+
+        var detail = await _client.GetFromJsonAsync<JsonElement>($"/api/v1/admin/users/{userId}");
+        Assert.True(detail.GetProperty("isBreakGlass").GetBoolean());
+        Assert.True(detail.GetProperty("recentActivity").GetArrayLength() >= 1);
+
+        // C1: Machine revoke accepts and audits ?reason=
+        Guid machId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            var reg = await machSvc.RegisterOrRotateMachineAsync("CORP", "WKSTN-REVOKE-REASON", null);
+            machId = reg.MachineId;
+        }
+
+        using (var revReq = new HttpRequestMessage(HttpMethod.Delete, $"/api/v1/admin/machines/{machId}?reason=INC-7712+stolen+laptop"))
+        {
+            revReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(revReq)).StatusCode);
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var revAudit = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+                db.AuditEvents, e => e.EventType == "MachineRevoked" && e.MachineName == "WKSTN-REVOKE-REASON");
+            Assert.NotNull(revAudit);
+            Assert.Contains("INC-7712", revAudit!.Detail);
+        }
+    }
 }

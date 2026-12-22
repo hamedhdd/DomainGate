@@ -2,6 +2,29 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.0] - 2026-12-22
+
+### Security & Added
+- **Single-Source Product Versioning (`Directory.Build.props`, `DomainGateVersion.cs`):**
+  - Centralized product `<Version>` in `Directory.Build.props` and read it dynamically at runtime in `/api/v1/health`, `/api/v1/admin/me`, the Admin Console sidebar footer, and the WPF Setup Wizard sidebar (`D7`).
+- **Safe Bootstrap Password Lifecycle (`Entities.cs`, `DatabaseSchemaUpgrader.cs`, `DatabaseInitializer.cs`, `AdminRoutes.cs`, `admin.js`):**
+  - Added `AdminAccount.MustChangePassword` (with SQLite/SQL Server/PostgreSQL schema upgrade migration), automatically set on generated bootstrap admin accounts (`D1`/`C5`).
+  - Automatically deletes `data/initial-admin-password.txt` after the local admin's first successful MFA sign-in and writes a `BootstrapPasswordFileDeleted` audit event.
+  - Added `POST /api/v1/admin/me/change-password` and a mandatory password-rotation modal (plus a voluntary "Change password" button in the sidebar footer for local admins).
+- **Reusable Confirmation Dialog & Audited Justifications (`index.html`, `admin.js`, `AdminRoutes.cs`):**
+  - Replaced all one-click dangerous actions and `window.prompt()` calls with a reusable confirmation modal (`C1`, `U4`).
+  - Enabling Break-Glass (`PATCH /api/v1/admin/users/{id}`) and revoking a workstation (`DELETE /api/v1/admin/machines/{id}?reason=...`) now require typing the exact account/machine name and entering a ticket/justification reason recorded in `AuditEvents`.
+- **Slide-Over User Detail Drawer & Complete Factor Revocation (`index.html`, `admin.js`, `AdminRoutes.cs`):**
+  - Simplified the Users table to 4 scannable columns (`Account`, `Factors`, `Status`, `Last sign-in`) and added `GET /api/v1/admin/users/{id}` powering a slide-over User Detail Drawer (`U1`, `C2`).
+  - Helpdesk and SuperAdmins can now revoke individual TOTP enrollments and Push devices, cancel active login QR invites and phone pairing codes, grant/revoke temporary bypasses via a real inline form, manage break-glass/unlock/disable, and view the user's last 20 audit events.
+  - Made Login-Screen QR Invite the primary enrollment path and placed admin-provisioned TOTP under an "Advanced" disclosure with explicit `TotpAdminProvisioned` audit logging (`C4`).
+- **One-Time Secret Reveal Modal (`index.html`, `admin.js`):**
+  - All one-time secrets (machine API/HMAC keys, TOTP QR/Base32 secrets, recovery codes, invite/pairing codes) now display in a modal with Copy, "I've saved it" DOM clear, automatic 2-minute countdown clear, and automatic clear on tab switch (`C3`).
+  - Endpoints tab promotes AD auto-enrollment and places manual key registration behind an "Advanced" disclosure.
+- **Admin Accounts Management Tab & Role-Aware Controls (`index.html`, `admin.js`):**
+  - Restored the SuperAdmin-only **Admin accounts** tab for creating local admins, changing roles, enabling/disabling, unlocking, and resetting admin MFA (`F1`).
+  - Role-aware UI disables or hides unauthorized buttons with explicit `SuperAdmin only` / `Read-only Auditor role` tooltips (`U3`).
+
 ## [2.1.5] - 2026-12-22
 
 ### Added & Fixed

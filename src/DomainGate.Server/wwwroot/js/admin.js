@@ -16,12 +16,81 @@
     loginError: document.getElementById('loginError'),
     appShell: document.getElementById('appShell'),
     adminIdentityText: document.getElementById('adminIdentityText'),
+    consoleVersionText: document.getElementById('consoleVersionText'),
+    navAdminAccounts: document.getElementById('navAdminAccounts'),
+    changePasswordBtn: document.getElementById('changePasswordBtn'),
     logoutBtn: document.getElementById('logoutBtn'),
     globalBanner: document.getElementById('globalBanner'),
     refreshDashboardBtn: document.getElementById('refreshDashboardBtn'),
     enrollmentResult: document.getElementById('enrollmentResult'),
-    machineSecretResult: document.getElementById('machineSecretResult')
+    // User detail drawer
+    userDrawerBackdrop: document.getElementById('userDrawerBackdrop'),
+    drawerUserTitle: document.getElementById('drawerUserTitle'),
+    drawerUserSubtitle: document.getElementById('drawerUserSubtitle'),
+    drawerBody: document.getElementById('drawerBody'),
+    drawerCloseBtn: document.getElementById('drawerCloseBtn'),
+    // Reusable confirmation modal
+    confirmModalBackdrop: document.getElementById('confirmModalBackdrop'),
+    confirmModalForm: document.getElementById('confirmModalForm'),
+    confirmModalTitle: document.getElementById('confirmModalTitle'),
+    confirmModalDesc: document.getElementById('confirmModalDesc'),
+    confirmTypedGroup: document.getElementById('confirmTypedGroup'),
+    confirmTypedLabel: document.getElementById('confirmTypedLabel'),
+    confirmTypedInput: document.getElementById('confirmTypedInput'),
+    confirmReasonGroup: document.getElementById('confirmReasonGroup'),
+    confirmReasonLabel: document.getElementById('confirmReasonLabel'),
+    confirmReasonInput: document.getElementById('confirmReasonInput'),
+    confirmModalError: document.getElementById('confirmModalError'),
+    confirmCancelBtn: document.getElementById('confirmCancelBtn'),
+    confirmSubmitBtn: document.getElementById('confirmSubmitBtn'),
+    // One-time secret reveal modal
+    secretModalBackdrop: document.getElementById('secretModalBackdrop'),
+    secretModalTitle: document.getElementById('secretModalTitle'),
+    secretModalSubtitle: document.getElementById('secretModalSubtitle'),
+    secretModalCountdown: document.getElementById('secretModalCountdown'),
+    secretModalQrWrap: document.getElementById('secretModalQrWrap'),
+    secretModalQrImg: document.getElementById('secretModalQrImg'),
+    secretModalText: document.getElementById('secretModalText'),
+    secretModalConfirmRow: document.getElementById('secretModalConfirmRow'),
+    secretModalConfirmCode: document.getElementById('secretModalConfirmCode'),
+    secretModalConfirmBtn: document.getElementById('secretModalConfirmBtn'),
+    secretModalCopyBtn: document.getElementById('secretModalCopyBtn'),
+    secretModalDoneBtn: document.getElementById('secretModalDoneBtn'),
+    // Change password modal
+    changePasswordBackdrop: document.getElementById('changePasswordBackdrop'),
+    changePasswordForm: document.getElementById('changePasswordForm'),
+    changePasswordTitle: document.getElementById('changePasswordTitle'),
+    changePasswordSubtitle: document.getElementById('changePasswordSubtitle'),
+    changePasswordError: document.getElementById('changePasswordError'),
+    cpCurrentPassword: document.getElementById('cpCurrentPassword'),
+    cpNewPassword: document.getElementById('cpNewPassword'),
+    cpConfirmPassword: document.getElementById('cpConfirmPassword'),
+    cpCancelBtn: document.getElementById('cpCancelBtn')
   };
+
+  let currentAdmin = { username: '', role: 'Auditor', authSource: 'Local', mustChangePassword: false };
+  let activeDrawerUserId = null;
+  let pendingMfaEnroll = false;
+
+  function isSuperAdmin() {
+    return currentAdmin && String(currentAdmin.role).toLowerCase() === 'superadmin';
+  }
+
+  function canWrite() {
+    const r = String(currentAdmin?.role || '').toLowerCase();
+    return r === 'superadmin' || r === 'operator';
+  }
+
+  function applyRoleGate(btn, requiredRole) {
+    if (requiredRole === 'SuperAdmin' && !isSuperAdmin()) {
+      btn.disabled = true;
+      btn.title = 'SuperAdmin only';
+    } else if (requiredRole === 'Operator' && !canWrite()) {
+      btn.disabled = true;
+      btn.title = 'Read-only Auditor role';
+    }
+    return btn;
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -31,7 +100,7 @@
   }
 
   function clearChildren(node) {
-    while (node.firstChild) node.removeChild(node.firstChild);
+    while (node && node.firstChild) node.removeChild(node.firstChild);
   }
 
   function formatUtc(iso) {
@@ -60,6 +129,7 @@
     }
     const res = await fetch(url, { ...options, method, headers, credentials: 'same-origin' });
     if (res.status === 401 && url !== '/api/v1/admin/login') {
+      closeAllOverlays();
       showLogin();
       throw new Error('Authentication required');
     }
@@ -72,8 +142,218 @@
     return data;
   }
 
-  let pendingMfaEnroll = false;
+  // ---------- Reusable Confirmation Modal (zero window.confirm) ----------
+  let confirmResolver = null;
+  let confirmConfig = null;
 
+  function openConfirmModal(cfg) {
+    return new Promise((resolve) => {
+      confirmResolver = resolve;
+      confirmConfig = cfg;
+      els.confirmModalTitle.textContent = cfg.title || 'Confirm action';
+      els.confirmModalDesc.textContent = cfg.description || '';
+      els.confirmSubmitBtn.textContent = cfg.confirmLabel || 'Confirm';
+      els.confirmSubmitBtn.className = cfg.danger === false ? 'btn btn-primary' : 'btn btn-danger';
+      els.confirmModalError.classList.add('hidden');
+      els.confirmModalError.textContent = '';
+
+      if (cfg.requireTypedMatch) {
+        els.confirmTypedGroup.classList.remove('hidden');
+        els.confirmTypedLabel.textContent = `Type "${cfg.requireTypedMatch}" to confirm`;
+        els.confirmTypedInput.value = '';
+        els.confirmTypedInput.placeholder = cfg.requireTypedMatch;
+      } else {
+        els.confirmTypedGroup.classList.add('hidden');
+        els.confirmTypedInput.value = '';
+      }
+
+      if (cfg.requireReason) {
+        els.confirmReasonGroup.classList.remove('hidden');
+        els.confirmReasonLabel.textContent = cfg.reasonLabel || 'Reason / ticket number (required for audit log)';
+        els.confirmReasonInput.value = '';
+      } else {
+        els.confirmReasonGroup.classList.add('hidden');
+        els.confirmReasonInput.value = '';
+      }
+
+      els.confirmModalBackdrop.classList.remove('hidden');
+      if (cfg.requireTypedMatch) els.confirmTypedInput.focus();
+      else if (cfg.requireReason) els.confirmReasonInput.focus();
+      else els.confirmSubmitBtn.focus();
+    });
+  }
+
+  function closeConfirmModal(result) {
+    els.confirmModalBackdrop.classList.add('hidden');
+    const r = confirmResolver;
+    confirmResolver = null;
+    confirmConfig = null;
+    if (r) r(result);
+  }
+
+  els.confirmCancelBtn.addEventListener('click', () => closeConfirmModal(null));
+  els.confirmModalForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (!confirmConfig) return;
+    if (confirmConfig.requireTypedMatch) {
+      const typed = els.confirmTypedInput.value.trim();
+      if (typed.toLowerCase() !== String(confirmConfig.requireTypedMatch).trim().toLowerCase()) {
+        els.confirmModalError.textContent = `Please type "${confirmConfig.requireTypedMatch}" exactly to proceed.`;
+        els.confirmModalError.classList.remove('hidden');
+        return;
+      }
+    }
+    const reason = els.confirmReasonInput.value.trim();
+    if (confirmConfig.requireReason && !reason) {
+      els.confirmModalError.textContent = 'A reason or ticket number is required.';
+      els.confirmModalError.classList.remove('hidden');
+      return;
+    }
+    closeConfirmModal({ confirmed: true, reason });
+  });
+
+  // ---------- One-Time Secret Reveal Modal (auto-clears on tab switch or 2-min timeout) ----------
+  let secretTimerId = null;
+  let secretConfirmHandler = null;
+
+  function clearSecretModal() {
+    if (secretTimerId !== null) {
+      window.clearInterval(secretTimerId);
+      secretTimerId = null;
+    }
+    secretConfirmHandler = null;
+    els.secretModalTitle.textContent = 'One-time secret';
+    els.secretModalSubtitle.textContent = '';
+    els.secretModalText.textContent = '';
+    els.secretModalQrImg.removeAttribute('src');
+    els.secretModalQrWrap.classList.add('hidden');
+    els.secretModalConfirmCode.value = '';
+    els.secretModalConfirmRow.classList.add('hidden');
+    els.secretModalBackdrop.classList.add('hidden');
+  }
+
+  function openSecretModal({ title, subtitle, secretText, qrDataUri, confirmTotpHandler }) {
+    clearSecretModal();
+    els.secretModalTitle.textContent = title || 'One-time secret';
+    els.secretModalSubtitle.textContent = subtitle || 'Copy and store this value now. It clears automatically in 2 minutes or when you leave this tab.';
+    els.secretModalText.textContent = secretText || '';
+
+    if (qrDataUri) {
+      els.secretModalQrImg.src = qrDataUri;
+      els.secretModalQrWrap.classList.remove('hidden');
+    }
+    if (typeof confirmTotpHandler === 'function') {
+      secretConfirmHandler = confirmTotpHandler;
+      els.secretModalConfirmRow.classList.remove('hidden');
+    }
+
+    let remainingSec = 120;
+    const renderTimer = () => {
+      const m = String(Math.floor(remainingSec / 60)).padStart(2, '0');
+      const s = String(remainingSec % 60).padStart(2, '0');
+      els.secretModalCountdown.textContent = `${m}:${s}`;
+    };
+    renderTimer();
+    secretTimerId = window.setInterval(() => {
+      remainingSec--;
+      if (remainingSec <= 0) {
+        clearSecretModal();
+        showBanner('Secret display cleared automatically after 2 minutes.', false);
+      } else {
+        renderTimer();
+      }
+    }, 1000);
+
+    els.secretModalBackdrop.classList.remove('hidden');
+  }
+
+  els.secretModalCopyBtn.addEventListener('click', async () => {
+    const text = els.secretModalText.textContent || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showBanner('Copied to clipboard.', false);
+    } catch {
+      showBanner('Clipboard copy unavailable; select and copy manually.', true);
+    }
+  });
+  els.secretModalDoneBtn.addEventListener('click', () => clearSecretModal());
+  els.secretModalConfirmBtn.addEventListener('click', async () => {
+    if (!secretConfirmHandler) return;
+    const code = els.secretModalConfirmCode.value.trim();
+    if (!code) return;
+    try {
+      await secretConfirmHandler(code);
+      clearSecretModal();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  // ---------- Change My Password Modal ----------
+  let changePasswordMandatory = false;
+
+  function openChangePasswordModal(mandatory) {
+    changePasswordMandatory = !!mandatory;
+    els.changePasswordTitle.textContent = mandatory ? 'Change initial bootstrap password' : 'Change console password';
+    els.changePasswordSubtitle.textContent = mandatory
+      ? 'You signed in with the generated bootstrap password. Set a new password (minimum 12 characters) before continuing.'
+      : 'Set a new console password of at least 12 characters.';
+    els.changePasswordError.classList.add('hidden');
+    els.changePasswordError.textContent = '';
+    els.cpCurrentPassword.value = '';
+    els.cpNewPassword.value = '';
+    els.cpConfirmPassword.value = '';
+    els.cpCancelBtn.classList.toggle('hidden', mandatory);
+    els.changePasswordBackdrop.classList.remove('hidden');
+    els.cpCurrentPassword.focus();
+  }
+
+  els.cpCancelBtn.addEventListener('click', () => {
+    if (!changePasswordMandatory) els.changePasswordBackdrop.classList.add('hidden');
+  });
+
+  els.changePasswordBtn.addEventListener('click', () => openChangePasswordModal(false));
+
+  els.changePasswordForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    els.changePasswordError.classList.add('hidden');
+    const cur = els.cpCurrentPassword.value;
+    const nw = els.cpNewPassword.value;
+    const conf = els.cpConfirmPassword.value;
+    if (nw.length < 12) {
+      els.changePasswordError.textContent = 'New password must be at least 12 characters.';
+      els.changePasswordError.classList.remove('hidden');
+      return;
+    }
+    if (nw !== conf) {
+      els.changePasswordError.textContent = 'New password and confirmation do not match.';
+      els.changePasswordError.classList.remove('hidden');
+      return;
+    }
+    try {
+      await apiFetch('/api/v1/admin/me/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: cur, newPassword: nw })
+      });
+      currentAdmin.mustChangePassword = false;
+      changePasswordMandatory = false;
+      els.changePasswordBackdrop.classList.add('hidden');
+      showBanner('Console password updated.', false);
+    } catch (err) {
+      els.changePasswordError.textContent = err.message;
+      els.changePasswordError.classList.remove('hidden');
+    }
+  });
+
+  function closeAllOverlays() {
+    clearSecretModal();
+    closeConfirmModal(null);
+    closeUserDrawer();
+    els.changePasswordBackdrop.classList.add('hidden');
+  }
+
+  // ---------- Auth & Shell ----------
   function showLogin() {
     els.appShell.classList.add('hidden');
     els.loginView.classList.remove('hidden');
@@ -111,11 +391,38 @@
     if (adBadge) adBadge.textContent = dnsDomainName ? `${defaultDomain} / ${dnsDomainName}` : defaultDomain;
   }
 
+  function applyRoleVisibility() {
+    els.navAdminAccounts.classList.toggle('hidden', !isSuperAdmin());
+    els.changePasswordBtn.classList.toggle('hidden', String(currentAdmin.authSource || 'Local').toLowerCase() !== 'local');
+
+    const bgCheckbox = document.getElementById('newUserBreakGlass');
+    if (bgCheckbox) {
+      bgCheckbox.disabled = !isSuperAdmin();
+      bgCheckbox.title = isSuperAdmin() ? '' : 'SuperAdmin only';
+    }
+    const createUserSubmit = document.querySelector('#createUserForm button[type="submit"]');
+    if (createUserSubmit) applyRoleGate(createUserSubmit, 'Operator');
+    const bulkSubmit = document.querySelector('#bulkOnboardForm button[type="submit"]');
+    if (bulkSubmit) applyRoleGate(bulkSubmit, 'Operator');
+    const policySubmit = document.querySelector('#createPolicyForm button[type="submit"]');
+    if (policySubmit) applyRoleGate(policySubmit, 'SuperAdmin');
+    const regMachSubmit = document.getElementById('registerMachineSubmitBtn');
+    if (regMachSubmit) applyRoleGate(regMachSubmit, 'Operator');
+  }
+
   function showApp(user) {
+    currentAdmin = user;
     els.loginView.classList.add('hidden');
     els.appShell.classList.remove('hidden');
     els.adminIdentityText.textContent = `${user.username} (${user.role})`;
+    if (els.consoleVersionText && user.serverVersion) {
+      els.consoleVersionText.textContent = `DomainGate v${user.serverVersion}`;
+    }
     if (user.defaultDomain) applyDefaultDomain(user.defaultDomain, user.dnsDomainName);
+    applyRoleVisibility();
+    if (user.mustChangePassword) {
+      openChangePasswordModal(true);
+    }
   }
 
   function outcomeTag(outcome) {
@@ -126,6 +433,16 @@
   }
 
   function switchTab(tabName) {
+    clearSecretModal();
+    if (els.enrollmentResult) {
+      clearChildren(els.enrollmentResult);
+      els.enrollmentResult.classList.add('hidden');
+    }
+    const bulkRes = document.getElementById('bulkOnboardResult');
+    if (bulkRes) {
+      clearChildren(bulkRes);
+      bulkRes.classList.add('hidden');
+    }
     document.querySelectorAll('.nav-item[data-tab]').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.tab === tabName);
     });
@@ -137,8 +454,10 @@
     if (tabName === 'policies') loadPolicies();
     if (tabName === 'machines') loadMachines();
     if (tabName === 'audit') loadAudit();
+    if (tabName === 'admins' && isSuperAdmin()) loadAdmins();
   }
 
+  // ---------- Overview ----------
   async function loadDashboard() {
     try {
       const data = await apiFetch('/api/v1/admin/dashboard');
@@ -155,11 +474,83 @@
       document.getElementById('metricPkinitMode').textContent = m.pkinitEnabled ? 'Phase 2' : 'Phase 1';
       document.getElementById('metricPkinitMeta').textContent = m.pkinitEnabled ? 'PKINIT passwordless active' : 'Password + 2FA active';
 
+      const enrollSum = document.getElementById('metricEnrollmentSummary');
+      if (enrollSum) enrollSum.textContent = `${m.enrollmentPercent ?? 0}% enrolled`;
+      const pendingMach = document.getElementById('metricPendingMachines');
+      if (pendingMach) pendingMach.textContent = `${m.pendingMachines ?? 0} pending approvals`;
+
+      const silentBody = document.getElementById('overviewSilentMachinesBody');
+      if (silentBody) {
+        clearChildren(silentBody);
+        const list = data.silentMachines || [];
+        if (!list.length) {
+          const tr = el('tr');
+          const td = el('td', 'empty-state', 'All active endpoints checked in within the last 24 hours.');
+          td.colSpan = 2;
+          tr.appendChild(td);
+          silentBody.appendChild(tr);
+        } else {
+          for (const sm of list) {
+            const tr = el('tr');
+            tr.appendChild(el('td', 'mono', `${sm.domain}\\${sm.machineName}`));
+            tr.appendChild(el('td', 'mono', sm.lastSeenAtUtc ? formatUtc(sm.lastSeenAtUtc) : 'Never'));
+            silentBody.appendChild(tr);
+          }
+        }
+      }
+
+      const lockBody = document.getElementById('overviewLockoutsBody');
+      if (lockBody) {
+        clearChildren(lockBody);
+        const list = data.activeLockouts || [];
+        if (!list.length) {
+          const tr = el('tr');
+          const td = el('td', 'empty-state', 'No active account lockouts.');
+          td.colSpan = 4;
+          tr.appendChild(td);
+          lockBody.appendChild(tr);
+        } else {
+          for (const lk of list) {
+            const tr = el('tr');
+            tr.appendChild(el('td', 'mono', lk.account));
+            tr.appendChild(el('td', '', lk.type));
+            tr.appendChild(el('td', 'mono', `${lk.remainingMinutes} min`));
+            const tdAct = el('td');
+            if (lk.type === 'User') {
+              const btn = applyRoleGate(el('button', 'btn btn-sm', 'Unlock'), 'Operator');
+              btn.type = 'button';
+              btn.addEventListener('click', async () => {
+                const c = await openConfirmModal({
+                  title: `Unlock ${lk.account}`,
+                  description: 'Clear failed login counter and remove the active MFA lockout for this user?',
+                  confirmLabel: 'Unlock user',
+                  danger: false
+                });
+                if (!c) return;
+                try {
+                  await apiFetch(`/api/v1/admin/users/${lk.id}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ unlockAccount: true, reason: 'Unlocked from overview' })
+                  });
+                  showBanner(`Unlocked ${lk.account}`, false);
+                  loadDashboard();
+                } catch (err) { showBanner(err.message, true); }
+              });
+              tdAct.appendChild(btn);
+            } else {
+              tdAct.appendChild(el('span', 'stat-meta', 'Manage in Admin accounts'));
+            }
+            tr.appendChild(tdAct);
+            lockBody.appendChild(tr);
+          }
+        }
+      }
+
       const auditBody = document.getElementById('overviewAuditBody');
       clearChildren(auditBody);
       if (!data.recentAudit.length) {
         const tr = el('tr');
-        const td = el('td', 'empty-state', 'No authentication events recorded yet');
+        const td = el('td', 'empty-state', 'No authentication events recorded yet.');
         td.colSpan = 6;
         tr.appendChild(td);
         auditBody.appendChild(tr);
@@ -180,82 +571,21 @@
 
       const pushBody = document.getElementById('overviewPushBody');
       clearChildren(pushBody);
-      if (!data.recentChallenges.length) {
+      if (!data.recentPush.length) {
         const tr = el('tr');
-        const td = el('td', 'empty-state', 'No push challenges initiated');
+        const td = el('td', 'empty-state', 'No push challenges recorded yet.');
         td.colSpan = 3;
         tr.appendChild(td);
         pushBody.appendChild(tr);
       } else {
-        for (const ch of data.recentChallenges) {
+        for (const p of data.recentPush) {
           const tr = el('tr');
-          tr.appendChild(el('td', 'mono', ch.user));
-          tr.appendChild(el('td', 'mono', ch.machineName));
+          tr.appendChild(el('td', 'mono', p.user));
+          tr.appendChild(el('td', 'mono', p.machineName));
           const tdSt = el('td');
-          tdSt.appendChild(outcomeTag(ch.status));
+          tdSt.appendChild(outcomeTag(p.status));
           tr.appendChild(tdSt);
           pushBody.appendChild(tr);
-        }
-      }
-
-      const enrollSum = document.getElementById('metricEnrollmentSummary');
-      if (enrollSum) {
-        enrollSum.textContent = `${data.metrics.enrollmentPercent ?? 0}% enrolled · ${data.metrics.activeInvites ?? 0} invites · ${data.metrics.activeBypasses ?? 0} bypasses`;
-      }
-      const pendMach = document.getElementById('metricPendingMachines');
-      if (pendMach) {
-        pendMach.textContent = `${data.metrics.pendingMachineApprovals ?? 0} pending machine approval(s)`;
-      }
-
-      const silentBody = document.getElementById('overviewSilentMachinesBody');
-      if (silentBody) {
-        clearChildren(silentBody);
-        const silent = data.silentMachines || [];
-        if (!silent.length) {
-          const tr = el('tr');
-          const td = el('td', 'empty-state', 'All active endpoints checked in within 24 hours');
-          td.colSpan = 2;
-          tr.appendChild(td);
-          silentBody.appendChild(tr);
-        } else {
-          for (const m of silent) {
-            const tr = el('tr');
-            tr.appendChild(el('td', 'mono', `${m.domain}\\${m.machineName}`));
-            tr.appendChild(el('td', 'mono', m.lastSeenAtUtc ? formatUtc(m.lastSeenAtUtc) : 'Never'));
-            silentBody.appendChild(tr);
-          }
-        }
-      }
-
-      const lockBody = document.getElementById('overviewLockoutsBody');
-      if (lockBody) {
-        clearChildren(lockBody);
-        const locked = data.lockedAccounts || [];
-        if (!locked.length) {
-          const tr = el('tr');
-          const td = el('td', 'empty-state', 'No accounts currently locked out');
-          td.colSpan = 4;
-          tr.appendChild(td);
-          lockBody.appendChild(tr);
-        } else {
-          for (const l of locked) {
-            const tr = el('tr');
-            tr.appendChild(el('td', 'mono', l.account));
-            tr.appendChild(el('td', '', l.kind));
-            tr.appendChild(el('td', 'mono', `${l.remainingSeconds}s`));
-            const tdAct = el('td');
-            const btn = el('button', 'btn btn-sm', 'Unlock');
-            btn.type = 'button';
-            btn.addEventListener('click', async () => {
-              const ep = l.kind === 'Admin' ? `/api/v1/admin/accounts/${l.id}` : `/api/v1/admin/users/${l.id}`;
-              await apiFetch(ep, { method: 'PATCH', body: JSON.stringify({ unlockAccount: true }) });
-              showBanner(`Unlocked ${l.account}`, false);
-              loadDashboard();
-            });
-            tdAct.appendChild(btn);
-            tr.appendChild(tdAct);
-            lockBody.appendChild(tr);
-          }
         }
       }
     } catch (err) {
@@ -263,26 +593,21 @@
     }
   }
 
+  // ---------- AD User Search ----------
   async function loadAdUsers() {
     const body = document.getElementById('adSearchResultsBody');
     if (!body) return;
-    const q = (document.getElementById('adUserSearchInput')?.value || '').trim();
-    clearChildren(body);
-    const loadingTr = el('tr');
-    const loadingTd = el('td', 'empty-state', 'Querying Active Directory...');
-    loadingTd.colSpan = 4;
-    loadingTr.appendChild(loadingTd);
-    body.appendChild(loadingTr);
-
     try {
-      const url = q ? `/api/v1/admin/ad/users?q=${encodeURIComponent(q)}` : '/api/v1/admin/ad/users';
-      const data = await apiFetch(url);
+      const q = (document.getElementById('adUserSearchInput')?.value || '').trim();
+      const params = new URLSearchParams();
+      if (q) params.set('q', q);
+      const data = await apiFetch('/api/v1/admin/ad/users' + (params.toString() ? '?' + params.toString() : ''));
       if (data.domain) applyDefaultDomain(data.domain, data.dnsDomainName);
 
       clearChildren(body);
       if (!data.users || !data.users.length) {
         const tr = el('tr');
-        const td = el('td', 'empty-state', 'No matching Active Directory users found');
+        const td = el('td', 'empty-state', 'No matching Active Directory accounts found.');
         td.colSpan = 4;
         tr.appendChild(td);
         body.appendChild(tr);
@@ -291,29 +616,25 @@
 
       for (const u of data.users) {
         const tr = el('tr');
-        const tdAcc = el('td');
-        tdAcc.appendChild(el('div', 'mono', `${u.domain}\\${u.samAccountName}`));
-        if (u.userPrincipalName) tdAcc.appendChild(el('div', 'stat-meta', u.userPrincipalName));
-        tr.appendChild(tdAcc);
-
-        tr.appendChild(el('td', '', u.displayName || u.samAccountName));
-
-        const tdState = el('td');
-        if (!u.isEnabled) tdState.appendChild(el('span', 'tag tag-err', 'AD disabled'));
-        else if (u.totpCount > 0) tdState.appendChild(el('span', 'tag tag-ok', '2FA enrolled'));
-        else if (u.alreadyTracked) tdState.appendChild(el('span', 'tag tag-warn', 'Awaiting first-login QR'));
-        else tdState.appendChild(el('span', 'tag', 'AD user'));
-        tr.appendChild(tdState);
+        tr.appendChild(el('td', 'mono', `${u.domain}\\${u.samAccountName}`));
+        tr.appendChild(el('td', '', u.displayName || '-'));
+        const tdSt = el('td');
+        tdSt.appendChild(el('span', u.isEnabled ? 'tag tag-ok' : 'tag tag-err', u.isEnabled ? 'Enabled' : 'Disabled'));
+        if (u.alreadyTracked) {
+          tdSt.appendChild(document.createTextNode(' '));
+          tdSt.appendChild(el('span', 'tag tag-accent', u.totpCount > 0 ? '2FA enrolled' : 'Tracked'));
+        }
+        tr.appendChild(tdSt);
 
         const tdAct = el('td');
-        const btn = el('button', 'btn btn-sm', u.alreadyTracked ? 'Select' : 'Select user');
+        const btn = applyRoleGate(el('button', 'btn btn-sm', u.alreadyTracked ? 'Select' : 'Select for 2FA'), 'Operator');
         btn.type = 'button';
-        btn.disabled = !u.isEnabled;
         btn.addEventListener('click', () => {
           document.getElementById('newUserDomain').value = u.domain;
           document.getElementById('newUserSam').value = u.samAccountName;
-          document.getElementById('newUserDisplay').value = u.displayName || u.samAccountName;
-          showBanner(`Selected ${u.domain}\\${u.samAccountName} from Active Directory`, false);
+          document.getElementById('newUserDisplay').value = u.displayName || '';
+          document.getElementById('newUserBreakGlass').checked = !!u.isBreakGlass;
+          showBanner(`Selected ${u.domain}\\${u.samAccountName}. Click "Enable 2FA for user" to add/update.`, false);
         });
         tdAct.appendChild(btn);
         tr.appendChild(tdAct);
@@ -329,6 +650,7 @@
     }
   }
 
+  // ---------- Users Table (clean 4-column table -> click opens User Detail Drawer) ----------
   async function loadUsers() {
     try {
       const users = await apiFetch('/api/v1/admin/users');
@@ -336,100 +658,57 @@
       clearChildren(body);
       if (!users.length) {
         const tr = el('tr');
-        const td = el('td', 'empty-state', 'Add a domain user above to provision TOTP, Push, or recovery codes');
-        td.colSpan = 5;
+        const td = el('td', 'empty-state', 'No users enrolled yet. Select an Active Directory user above to begin.');
+        td.colSpan = 4;
         tr.appendChild(td);
-        body.appendChild(tr);
         return;
       }
 
       for (const u of users) {
-        const tr = el('tr');
+        const tr = el('tr', 'row-clickable');
+        tr.tabIndex = 0;
+        tr.addEventListener('click', () => openUserDrawer(u.id));
+        tr.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            openUserDrawer(u.id);
+          }
+        });
 
-        const tdAcc = el('td');
-        tdAcc.appendChild(el('div', 'mono', `${u.domain}\\${u.samAccountName}`));
-        tdAcc.appendChild(el('div', 'stat-meta', u.displayName || ''));
-        tr.appendChild(tdAcc);
+        const tdAcct = el('td');
+        tdAcct.appendChild(el('div', 'mono', `${u.domain}\\${u.samAccountName}`));
+        tdAcct.appendChild(el('div', 'stat-meta', u.displayName || '-'));
+        tr.appendChild(tdAcct);
 
         const tdFac = el('td');
-        const facWrap = el('div', 'row-actions');
-        if (u.totpCount > 0) facWrap.appendChild(el('span', 'tag tag-ok', `TOTP (${u.totpCount})`));
-        if (u.pendingTotpCount > 0) facWrap.appendChild(el('span', 'tag tag-warn', `TOTP pending (${u.pendingTotpCount})`));
-        if (u.pushDeviceCount > 0) facWrap.appendChild(el('span', 'tag tag-accent', `Push (${u.pushDeviceCount})`));
-        if (u.hasActiveLoginInvite) facWrap.appendChild(el('span', 'tag tag-accent', 'Login QR invite'));
-        if (!u.totpCount && !u.pendingTotpCount && !u.pushDeviceCount) {
-          facWrap.appendChild(el('span', 'tag', 'Unenrolled'));
+        const parts = [];
+        if (u.totpCount > 0) parts.push(`${u.totpCount} TOTP`);
+        if (u.pushDeviceCount > 0) parts.push(`${u.pushDeviceCount} Push`);
+        if (u.unusedRecoveryCodes > 0) parts.push(`${u.unusedRecoveryCodes} Recovery`);
+        tdFac.appendChild(el('span', parts.length ? 'tag tag-ok' : 'tag tag-warn', parts.length ? parts.join(' / ') : 'Not enrolled'));
+        if (u.hasActiveLoginInvite) {
+          tdFac.appendChild(document.createTextNode(' '));
+          tdFac.appendChild(el('span', 'tag tag-accent', 'QR invite active'));
         }
-        tdFac.appendChild(facWrap);
+        if (u.hasActiveTemporaryBypass) {
+          tdFac.appendChild(document.createTextNode(' '));
+          tdFac.appendChild(el('span', 'tag tag-warn', 'Bypass active'));
+        }
         tr.appendChild(tdFac);
 
-        tr.appendChild(el('td', 'tabular', `${u.unusedRecoveryCodes} remaining`));
-
         const tdStatus = el('td');
-        if (u.isDisabled) tdStatus.appendChild(el('span', 'tag tag-err', 'Disabled'));
-        else if (u.lockoutUntilUtc && new Date(u.lockoutUntilUtc) > new Date()) tdStatus.appendChild(el('span', 'tag tag-err', 'Locked out'));
-        else if (u.isBreakGlass) tdStatus.appendChild(el('span', 'tag tag-warn', 'Break-glass'));
-        else tdStatus.appendChild(el('span', 'tag tag-ok', 'Active'));
+        if (u.isBreakGlass) {
+          tdStatus.appendChild(el('span', 'tag tag-warn', 'Break-glass'));
+        } else if (u.isDisabled) {
+          tdStatus.appendChild(el('span', 'tag tag-err', 'Disabled'));
+        } else if (u.lockoutUntilUtc && new Date(u.lockoutUntilUtc) > new Date()) {
+          tdStatus.appendChild(el('span', 'tag tag-err', 'Locked out'));
+        } else {
+          tdStatus.appendChild(el('span', 'tag tag-ok', 'Active'));
+        }
         tr.appendChild(tdStatus);
 
-        const tdAct = el('td');
-        const acts = el('div', 'row-actions');
-
-        const btnTotp = el('button', 'btn btn-sm', 'Enroll TOTP');
-        btnTotp.type = 'button';
-        btnTotp.addEventListener('click', () => provisionTotp(u));
-        acts.appendChild(btnTotp);
-
-        if (!u.totpCount && !u.pushDeviceCount && !u.isDisabled) {
-          const btnInvite = el('button', 'btn btn-sm', u.hasActiveLoginInvite ? 'Rotate QR invite' : 'Issue login QR invite');
-          btnInvite.type = 'button';
-          btnInvite.addEventListener('click', () => issueLoginInvite(u));
-          acts.appendChild(btnInvite);
-        }
-
-        const btnRec = el('button', 'btn btn-sm', 'Recovery codes');
-        btnRec.type = 'button';
-        btnRec.addEventListener('click', () => provisionRecoveryCodes(u));
-        acts.appendChild(btnRec);
-
-        const btnPair = el('button', 'btn btn-sm', 'Phone pairing code');
-        btnPair.type = 'button';
-        btnPair.addEventListener('click', () => issuePushPairingCode(u));
-        acts.appendChild(btnPair);
-
-        const btnBypass = el('button', 'btn btn-sm', 'Temp bypass');
-        btnBypass.type = 'button';
-        btnBypass.addEventListener('click', () => grantTemporaryBypass(u));
-        acts.appendChild(btnBypass);
-
-        const btnBg = el('button', 'btn btn-sm', u.isBreakGlass ? 'Remove break-glass' : 'Set break-glass');
-        btnBg.type = 'button';
-        btnBg.addEventListener('click', async () => {
-          await apiFetch(`/api/v1/admin/users/${u.id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ isBreakGlass: !u.isBreakGlass })
-          });
-          showBanner(`Updated break-glass setting for ${u.domain}\\${u.samAccountName}`, false);
-          loadUsers();
-        });
-        acts.appendChild(btnBg);
-
-        if (u.lockoutUntilUtc && new Date(u.lockoutUntilUtc) > new Date()) {
-          const btnUnlock = el('button', 'btn btn-sm', 'Unlock');
-          btnUnlock.type = 'button';
-          btnUnlock.addEventListener('click', async () => {
-            await apiFetch(`/api/v1/admin/users/${u.id}`, {
-              method: 'PATCH',
-              body: JSON.stringify({ unlockAccount: true })
-            });
-            showBanner(`Unlocked ${u.domain}\\${u.samAccountName}`, false);
-            loadUsers();
-          });
-          acts.appendChild(btnUnlock);
-        }
-
-        tdAct.appendChild(acts);
-        tr.appendChild(tdAct);
+        tr.appendChild(el('td', 'mono', formatUtc(u.lastAuthenticatedAtUtc)));
         body.appendChild(tr);
       }
     } catch (err) {
@@ -437,159 +716,447 @@
     }
   }
 
-  async function provisionTotp(user) {
+  // ---------- User Detail Drawer (U1 + C2 + C4 + U4) ----------
+  function closeUserDrawer() {
+    activeDrawerUserId = null;
+    els.userDrawerBackdrop.classList.add('hidden');
+    clearChildren(els.drawerBody);
+  }
+
+  els.drawerCloseBtn.addEventListener('click', closeUserDrawer);
+  els.userDrawerBackdrop.addEventListener('click', (ev) => {
+    if (ev.target === els.userDrawerBackdrop) closeUserDrawer();
+  });
+
+  async function openUserDrawer(userId) {
+    activeDrawerUserId = userId;
+    els.userDrawerBackdrop.classList.remove('hidden');
+    clearChildren(els.drawerBody);
+    els.drawerBody.appendChild(el('div', 'empty-state', 'Loading account details...'));
+
     try {
-      const res = await apiFetch(`/api/v1/admin/users/${user.id}/totp`, {
-        method: 'POST',
-        body: JSON.stringify({ label: 'DomainGate Authenticator' })
+      const u = await apiFetch(`/api/v1/admin/users/${userId}`);
+      if (activeDrawerUserId !== userId) return;
+      renderUserDrawer(u);
+    } catch (err) {
+      clearChildren(els.drawerBody);
+      els.drawerBody.appendChild(el('div', 'banner banner-err', err.message));
+    }
+  }
+
+  function renderUserDrawer(u) {
+    const fullAccount = `${u.domain}\\${u.samAccountName}`;
+    els.drawerUserTitle.textContent = fullAccount;
+    els.drawerUserSubtitle.textContent = `${u.displayName || '-'} · Last sign-in: ${formatUtc(u.lastAuthenticatedAtUtc)}`;
+    clearChildren(els.drawerBody);
+
+    // 1. Factors section (C2: revoke TOTP, revoke Push device, regenerate recovery codes)
+    const secFactors = el('section', 'drawer-section');
+    const facHdr = el('div', 'drawer-section-header');
+    facHdr.appendChild(el('h3', 'drawer-section-title', 'Enrolled factors'));
+    const btnRec = applyRoleGate(el('button', 'btn btn-sm', `Regenerate recovery codes (${u.unusedRecoveryCodes} left)`), 'Operator');
+    btnRec.type = 'button';
+    btnRec.addEventListener('click', async () => {
+      const c = await openConfirmModal({
+        title: `Regenerate recovery codes for ${fullAccount}`,
+        description: 'Any existing unused recovery codes for this user will be invalidated and replaced with 10 new single-use codes.',
+        confirmLabel: 'Generate 10 codes',
+        danger: false
       });
+      if (!c) return;
+      try {
+        const res = await apiFetch(`/api/v1/admin/users/${u.id}/recovery-codes`, { method: 'POST' });
+        openSecretModal({
+          title: `Recovery codes for ${fullAccount}`,
+          subtitle: 'Only Argon2id hashes are stored by the server. Store these offline now.',
+          secretText: res.codes.join('\n')
+        });
+        await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+      } catch (err) { showBanner(err.message, true); }
+    });
+    facHdr.appendChild(btnRec);
+    secFactors.appendChild(facHdr);
 
-      const box = els.enrollmentResult;
-      clearChildren(box);
-      box.classList.remove('hidden');
+    if (!u.totpEnrollments.length && !u.pushDevices.length) {
+      secFactors.appendChild(el('div', 'stat-meta', 'No active TOTP authenticators or push devices enrolled.'));
+    }
 
-      box.appendChild(el('div', 'panel-title', `TOTP provisioning for ${user.domain}\\${user.samAccountName}`));
-      const layout = el('div', 'qr-layout');
-
-      const qrFrame = el('div', 'qr-frame');
-      const img = document.createElement('img');
-      img.src = res.qrDataUri;
-      img.alt = 'TOTP enrollment QR code';
-      qrFrame.appendChild(img);
-      layout.appendChild(qrFrame);
-
-      const details = el('div', 'field');
-      details.appendChild(el('div', 'stat-meta', 'Scan this QR code with REINER SCT Authenticator, Microsoft Authenticator, or any RFC 6238 app, then confirm with a live 6-digit code.'));
-      details.appendChild(el('div', 'mono', `Secret: ${res.base32Secret}`));
-
-      const confirmForm = el('form', 'row-actions');
-      const codeInput = el('input', 'input mono');
-      codeInput.type = 'text';
-      codeInput.placeholder = '6-digit code';
-      codeInput.maxLength = 6;
-      codeInput.required = true;
-      const submitBtn = el('button', 'btn btn-primary btn-sm', 'Confirm enrollment');
-      submitBtn.type = 'submit';
-      confirmForm.appendChild(codeInput);
-      confirmForm.appendChild(submitBtn);
-
-      confirmForm.addEventListener('submit', async (ev) => {
-        ev.preventDefault();
+    for (const t of u.totpEnrollments) {
+      const row = el('div', 'factor-row');
+      const info = el('div');
+      info.appendChild(el('div', '', `TOTP: ${t.label} (${t.isConfirmed ? 'Confirmed' : 'Pending confirmation'})`));
+      info.appendChild(el('div', 'stat-meta mono', `Added ${formatUtc(t.createdAtUtc)}`));
+      row.appendChild(info);
+      const btnRev = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Revoke'), 'SuperAdmin');
+      btnRev.type = 'button';
+      btnRev.addEventListener('click', async () => {
+        const c = await openConfirmModal({
+          title: `Revoke TOTP authenticator for ${fullAccount}`,
+          description: `Deactivate "${t.label}"? The user will no longer be able to sign in with codes from this authenticator.`,
+          confirmLabel: 'Revoke TOTP',
+          danger: true
+        });
+        if (!c) return;
         try {
-          await apiFetch(`/api/v1/admin/users/${user.id}/totp/${res.enrollmentId}/confirm`, {
-            method: 'POST',
-            body: JSON.stringify({ code: codeInput.value.trim() })
-          });
-          box.classList.add('hidden');
-          showBanner(`TOTP confirmed for ${user.domain}\\${user.samAccountName}`, false);
-          loadUsers();
-        } catch (err) {
-          showBanner(err.message, true);
-        }
+          await apiFetch(`/api/v1/admin/users/${u.id}/totp/${t.id}`, { method: 'DELETE' });
+          showBanner(`Revoked TOTP "${t.label}" for ${fullAccount}`, false);
+          await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+        } catch (err) { showBanner(err.message, true); }
       });
-
-      details.appendChild(confirmForm);
-      layout.appendChild(details);
-      box.appendChild(layout);
-      loadUsers();
-    } catch (err) {
-      showBanner(err.message, true);
+      row.appendChild(btnRev);
+      secFactors.appendChild(row);
     }
-  }
 
-  async function issueLoginInvite(user) {
-    try {
-      const res = await apiFetch(`/api/v1/admin/users/${user.id}/login-enrollment-invite`, {
-        method: 'POST',
-        body: JSON.stringify({ ttlHours: 24 })
+    for (const d of u.pushDevices) {
+      const row = el('div', 'factor-row');
+      const info = el('div');
+      info.appendChild(el('div', '', `Push device: ${d.deviceName}`));
+      info.appendChild(el('div', 'stat-meta mono', `Last seen ${formatUtc(d.lastSeenAtUtc)}`));
+      row.appendChild(info);
+      const btnRev = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Revoke'), 'SuperAdmin');
+      btnRev.type = 'button';
+      btnRev.addEventListener('click', async () => {
+        const c = await openConfirmModal({
+          title: `Remove push device for ${fullAccount}`,
+          description: `Revoke "${d.deviceName}"? Push approvals from this phone will be rejected immediately.`,
+          confirmLabel: 'Remove device',
+          danger: true
+        });
+        if (!c) return;
+        try {
+          await apiFetch(`/api/v1/admin/users/${u.id}/push-devices/${d.id}`, { method: 'DELETE' });
+          showBanner(`Removed push device "${d.deviceName}" for ${fullAccount}`, false);
+          await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+        } catch (err) { showBanner(err.message, true); }
       });
-      const box = els.enrollmentResult;
-      clearChildren(box);
-      box.classList.remove('hidden');
-      box.appendChild(el('div', 'panel-title', `One-time login-screen QR invite for ${user.domain}\\${user.samAccountName}`));
-      box.appendChild(el('div', 'mono', `Invite code (shown once): ${res.inviteCode}`));
-      box.appendChild(el('div', 'stat-meta', `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Give this code to the user out-of-band; they enter it on the Windows/RDP sign-in screen to reveal their first-time QR code.`));
-      if (res.anyPolicyAllowsLoginEnrollment === false) {
-        box.appendChild(el('div', 'tag tag-warn', 'Action required: No enabled policy rule currently allows login-screen QR enrollment. Open Domain policies and click "Enable login QR" on the matching rule.'));
+      row.appendChild(btnRev);
+      secFactors.appendChild(row);
+    }
+    els.drawerBody.appendChild(secFactors);
+
+    // 2. Invites & Codes section (default: Login QR Invite & Push Pairing; Advanced: Admin-provisioned TOTP)
+    const secInv = el('section', 'drawer-section');
+    secInv.appendChild(el('h3', 'drawer-section-title', 'Invites & enrollment'));
+
+    const invRow = el('div', 'row-actions');
+    const btnInvite = applyRoleGate(el('button', 'btn btn-sm btn-primary', 'Issue login-screen QR invite (24h)'), 'Operator');
+    btnInvite.type = 'button';
+    btnInvite.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch(`/api/v1/admin/users/${u.id}/login-enrollment-invite`, {
+          method: 'POST',
+          body: JSON.stringify({ ttlHours: 24 })
+        });
+        const warn = res.anyPolicyAllowsLoginEnrollment === false
+          ? '\n\nWarning: No enabled policy currently allows login-screen QR enrollment.'
+          : '';
+        openSecretModal({
+          title: `One-time login QR invite for ${fullAccount}`,
+          subtitle: `Expires UTC: ${formatUtc(res.expiresAtUtc)}. User enters this code on the Windows/RDP sign-in screen to enroll their own phone without exposing the TOTP secret to admins.`,
+          secretText: `Invite code: ${res.inviteCode}${warn}`
+        });
+        await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+      } catch (err) { showBanner(err.message, true); }
+    });
+    invRow.appendChild(btnInvite);
+
+    if (u.hasActiveLoginInvite) {
+      const btnCancelInv = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Cancel login invite'), 'Operator');
+      btnCancelInv.type = 'button';
+      btnCancelInv.addEventListener('click', async () => {
+        const c = await openConfirmModal({
+          title: `Cancel login QR invite for ${fullAccount}`,
+          description: 'Invalidate the active one-time login-screen enrollment invite code?',
+          confirmLabel: 'Cancel invite',
+          danger: true
+        });
+        if (!c) return;
+        try {
+          await apiFetch(`/api/v1/admin/users/${u.id}/login-enrollment-invite`, { method: 'DELETE' });
+          showBanner(`Cancelled login invite for ${fullAccount}`, false);
+          await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+        } catch (err) { showBanner(err.message, true); }
+      });
+      invRow.appendChild(btnCancelInv);
+    }
+
+    const btnPair = applyRoleGate(el('button', 'btn btn-sm', 'Issue phone pairing code (15m)'), 'Operator');
+    btnPair.type = 'button';
+    btnPair.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch(`/api/v1/admin/users/${u.id}/push-pairing-code`, {
+          method: 'POST',
+          body: JSON.stringify({ validMinutes: 15 })
+        });
+        openSecretModal({
+          title: `Companion push pairing code for ${fullAccount}`,
+          subtitle: `Expires UTC: ${formatUtc(res.expiresAtUtc)}. User enters Domain (${res.domain}), Username (${res.username}), and this code in /companion.html.`,
+          secretText: `Domain: ${res.domain}\nUsername: ${res.username}\nPairing code: ${res.pairingCode}`
+        });
+        await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+      } catch (err) { showBanner(err.message, true); }
+    });
+    invRow.appendChild(btnPair);
+
+    if (u.hasActivePushPairingCode) {
+      const btnCancelPair = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Cancel pairing code'), 'Operator');
+      btnCancelPair.type = 'button';
+      btnCancelPair.addEventListener('click', async () => {
+        const c = await openConfirmModal({
+          title: `Cancel phone pairing code for ${fullAccount}`,
+          description: 'Invalidate the active Companion Push pairing code?',
+          confirmLabel: 'Cancel pairing code',
+          danger: true
+        });
+        if (!c) return;
+        try {
+          await apiFetch(`/api/v1/admin/users/${u.id}/push-pairing-code`, { method: 'DELETE' });
+          showBanner(`Cancelled pairing code for ${fullAccount}`, false);
+          await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+        } catch (err) { showBanner(err.message, true); }
+      });
+      invRow.appendChild(btnCancelPair);
+    }
+    secInv.appendChild(invRow);
+
+    if (u.hasActiveLoginInvite) {
+      secInv.appendChild(el('div', 'stat-meta mono', `Active login invite expires UTC: ${formatUtc(u.loginInviteExpiresAtUtc)}`));
+    }
+    if (u.hasActivePushPairingCode) {
+      secInv.appendChild(el('div', 'stat-meta mono', `Active push pairing code expires UTC: ${formatUtc(u.pushPairingCodeExpiresAtUtc)}`));
+    }
+
+    // C4: Admin-provisioned TOTP behind Advanced disclosure
+    const advTotp = el('details', 'advanced-details');
+    advTotp.appendChild(el('summary', '', 'Advanced: admin-provisioned TOTP (secret visible to admin)'));
+    advTotp.appendChild(el('p', 'stat-meta', 'Prefer login-screen QR invites so only the user sees the TOTP seed. Admin-provisioned enrollments are recorded separately in the audit log.'));
+    const btnAdminTotp = applyRoleGate(el('button', 'btn btn-sm', 'Provision TOTP in console'), 'Operator');
+    btnAdminTotp.type = 'button';
+    btnAdminTotp.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch(`/api/v1/admin/users/${u.id}/totp`, {
+          method: 'POST',
+          body: JSON.stringify({ label: 'Authenticator' })
+        });
+        openSecretModal({
+          title: `Admin-provisioned TOTP for ${fullAccount}`,
+          subtitle: 'Scan the QR code and enter the 6-digit code below to activate. This event is audited as TotpAdminProvisioned.',
+          secretText: `Base32 secret: ${res.base32Secret}\nURI: ${res.otpAuthUri}`,
+          qrDataUri: res.qrDataUri,
+          confirmTotpHandler: async (code) => {
+            await apiFetch(`/api/v1/admin/users/${u.id}/totp/${res.enrollmentId}/confirm`, {
+              method: 'POST',
+              body: JSON.stringify({ code })
+            });
+            showBanner(`TOTP confirmed for ${fullAccount}`, false);
+            await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+          }
+        });
+      } catch (err) { showBanner(err.message, true); }
+    });
+    advTotp.appendChild(btnAdminTotp);
+    secInv.appendChild(advTotp);
+    els.drawerBody.appendChild(secInv);
+
+    // 3. Temporary Bypass section (U4: real inline form, zero window.prompt; C2: revoke bypass)
+    const secBypass = el('section', 'drawer-section');
+    const byHdr = el('div', 'drawer-section-header');
+    byHdr.appendChild(el('h3', 'drawer-section-title', 'Temporary MFA bypass'));
+    if (u.hasActiveTemporaryBypass) {
+      const btnRevBypass = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Revoke active bypass'), 'Operator');
+      btnRevBypass.type = 'button';
+      btnRevBypass.addEventListener('click', async () => {
+        const c = await openConfirmModal({
+          title: `Revoke temporary bypass for ${fullAccount}`,
+          description: 'End the active temporary MFA exemption immediately?',
+          confirmLabel: 'Revoke bypass',
+          danger: true
+        });
+        if (!c) return;
+        try {
+          await apiFetch(`/api/v1/admin/users/${u.id}/temporary-bypass`, { method: 'DELETE' });
+          showBanner(`Revoked temporary bypass for ${fullAccount}`, false);
+          await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+        } catch (err) { showBanner(err.message, true); }
+      });
+      byHdr.appendChild(btnRevBypass);
+    }
+    secBypass.appendChild(byHdr);
+
+    if (u.hasActiveTemporaryBypass) {
+      secBypass.appendChild(el('div', 'banner banner-ok',
+        `Active until ${formatUtc(u.temporaryBypassUntilUtc)} UTC · Uses remaining: ${u.temporaryBypassRemainingUses ?? 'Unlimited'} · Granted by ${u.temporaryBypassGrantedBy || '-'} (${u.temporaryBypassReason || '-'})`));
+    }
+
+    const bypassForm = el('form', 'form-grid');
+    const fDur = el('div', 'field');
+    fDur.appendChild(el('label', '', isSuperAdmin() ? 'Duration (5–1440 min)' : 'Duration (5–60 min)'));
+    const inpDur = el('input', 'input tabular');
+    inpDur.type = 'number';
+    inpDur.min = '5';
+    inpDur.max = isSuperAdmin() ? '1440' : '60';
+    inpDur.value = '30';
+    inpDur.required = true;
+    fDur.appendChild(inpDur);
+
+    const fUses = el('div', 'field');
+    fUses.appendChild(el('label', '', 'Max sign-ins (blank = unlimited)'));
+    const inpUses = el('input', 'input tabular');
+    inpUses.type = 'number';
+    inpUses.min = '1';
+    inpUses.max = '50';
+    inpUses.value = '1';
+    fUses.appendChild(inpUses);
+
+    const fReason = el('div', 'field');
+    fReason.appendChild(el('label', '', 'Ticket / reason (required)'));
+    const inpReason = el('input', 'input');
+    inpReason.type = 'text';
+    inpReason.placeholder = 'e.g. INC-48210 phone lost';
+    inpReason.required = true;
+    fReason.appendChild(inpReason);
+
+    const btnGrant = applyRoleGate(el('button', 'btn btn-sm btn-primary', 'Grant bypass'), 'Operator');
+    btnGrant.type = 'submit';
+
+    bypassForm.appendChild(fDur);
+    bypassForm.appendChild(fUses);
+    bypassForm.appendChild(fReason);
+    bypassForm.appendChild(btnGrant);
+    bypassForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const durationMinutes = parseInt(inpDur.value, 10);
+      const maxUses = inpUses.value.trim() === '' ? null : parseInt(inpUses.value, 10);
+      const reason = inpReason.value.trim();
+      if (!reason) return;
+      try {
+        await apiFetch(`/api/v1/admin/users/${u.id}/temporary-bypass`, {
+          method: 'POST',
+          body: JSON.stringify({ durationMinutes, maxUses, reason })
+        });
+        showBanner(`Temporary bypass granted for ${fullAccount}`, false);
+        await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+      } catch (err) { showBanner(err.message, true); }
+    });
+    secBypass.appendChild(bypassForm);
+    els.drawerBody.appendChild(secBypass);
+
+    // 4. Account & Break-Glass controls (C1: typed confirmation + audit reason)
+    const secAcct = el('section', 'drawer-section');
+    secAcct.appendChild(el('h3', 'drawer-section-title', 'Account status & break-glass'));
+    const acctRow = el('div', 'row-actions');
+
+    const btnUnlock = applyRoleGate(el('button', 'btn btn-sm', 'Unlock account'), 'Operator');
+    btnUnlock.type = 'button';
+    btnUnlock.addEventListener('click', async () => {
+      const c = await openConfirmModal({
+        title: `Unlock ${fullAccount}`,
+        description: 'Reset failed attempt counter and clear any active MFA lockout for this user?',
+        confirmLabel: 'Unlock',
+        danger: false,
+        requireReason: true,
+        reasonLabel: 'Reason / ticket number'
+      });
+      if (!c) return;
+      try {
+        await apiFetch(`/api/v1/admin/users/${u.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ unlockAccount: true, reason: c.reason })
+        });
+        showBanner(`Unlocked ${fullAccount}`, false);
+        await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+      } catch (err) { showBanner(err.message, true); }
+    });
+    acctRow.appendChild(btnUnlock);
+
+    const btnDisable = applyRoleGate(el('button', 'btn btn-sm', u.isDisabled ? 'Enable account' : 'Disable account'), 'Operator');
+    btnDisable.type = 'button';
+    btnDisable.addEventListener('click', async () => {
+      const nextDisabled = !u.isDisabled;
+      const c = await openConfirmModal({
+        title: `${nextDisabled ? 'Disable' : 'Enable'} ${fullAccount}`,
+        description: nextDisabled
+          ? 'Disabling this user blocks all DomainGate MFA sign-ins immediately.'
+          : 'Re-enable this user for DomainGate MFA sign-ins?',
+        confirmLabel: nextDisabled ? 'Disable user' : 'Enable user',
+        danger: nextDisabled,
+        requireReason: true,
+        reasonLabel: 'Reason / ticket number'
+      });
+      if (!c) return;
+      try {
+        await apiFetch(`/api/v1/admin/users/${u.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ isDisabled: nextDisabled, reason: c.reason })
+        });
+        showBanner(`${nextDisabled ? 'Disabled' : 'Enabled'} ${fullAccount}`, false);
+        await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+      } catch (err) { showBanner(err.message, true); }
+    });
+    acctRow.appendChild(btnDisable);
+
+    const btnBg = applyRoleGate(el('button', u.isBreakGlass ? 'btn btn-sm' : 'btn btn-sm btn-danger', u.isBreakGlass ? 'Remove break-glass' : 'Set break-glass'), 'SuperAdmin');
+    btnBg.type = 'button';
+    btnBg.addEventListener('click', async () => {
+      const enabling = !u.isBreakGlass;
+      const c = await openConfirmModal({
+        title: enabling ? `Enable break-glass MFA exemption for ${fullAccount}` : `Remove break-glass exemption for ${fullAccount}`,
+        description: enabling
+          ? 'WARNING: Break-glass accounts bypass 2FA completely on policy rules with BypassBreakGlass enabled. Confirm the account name and enter a justification.'
+          : 'Re-require 2FA for this account on subsequent logons?',
+        confirmLabel: enabling ? 'Enable break-glass' : 'Remove break-glass',
+        danger: enabling,
+        requireTypedMatch: enabling ? fullAccount : null,
+        requireReason: true,
+        reasonLabel: 'Justification / change ticket (required)'
+      });
+      if (!c) return;
+      try {
+        await apiFetch(`/api/v1/admin/users/${u.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ isBreakGlass: enabling, reason: c.reason })
+        });
+        showBanner(`Updated break-glass state for ${fullAccount}`, false);
+        await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+      } catch (err) { showBanner(err.message, true); }
+    });
+    acctRow.appendChild(btnBg);
+    secAcct.appendChild(acctRow);
+    els.drawerBody.appendChild(secAcct);
+
+    // 5. Recent Activity (last 20 audit events for this user)
+    const secAct = el('section', 'drawer-section');
+    secAct.appendChild(el('h3', 'drawer-section-title', 'Recent activity (last 20 events)'));
+    const actList = u.recentActivity || [];
+    if (!actList.length) {
+      secAct.appendChild(el('div', 'stat-meta', 'No audit events recorded for this user yet.'));
+    } else {
+      const wrap = el('div', 'table-wrap');
+      const tbl = el('table');
+      const thead = el('thead');
+      const htr = el('tr');
+      ['Time (UTC)', 'Event', 'Endpoint', 'Outcome'].forEach(h => htr.appendChild(el('th', '', h)));
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+      const tb = el('tbody');
+      for (const ev of actList) {
+        const tr = el('tr');
+        tr.appendChild(el('td', 'mono', formatUtc(ev.timestampUtc)));
+        tr.appendChild(el('td', '', ev.eventType));
+        tr.appendChild(el('td', 'mono', ev.machineName));
+        const tdOut = el('td');
+        tdOut.appendChild(outcomeTag(ev.outcome));
+        tr.appendChild(tdOut);
+        tb.appendChild(tr);
       }
-      loadUsers();
-    } catch (err) {
-      showBanner(err.message, true);
+      tbl.appendChild(tb);
+      wrap.appendChild(tbl);
+      secAct.appendChild(wrap);
     }
+    els.drawerBody.appendChild(secAct);
   }
 
-  async function issuePushPairingCode(user) {
-    try {
-      const res = await apiFetch(`/api/v1/admin/users/${user.id}/push-pairing-code`, {
-        method: 'POST',
-        body: JSON.stringify({ validMinutes: 15 })
-      });
-      const box = els.enrollmentResult;
-      clearChildren(box);
-      box.classList.remove('hidden');
-      box.appendChild(el('div', 'panel-title', `One-time phone push pairing code for ${user.domain}\\${user.samAccountName}`));
-      box.appendChild(el('div', 'mono', `Pairing code (shown once): ${res.pairingCode}`));
-      box.appendChild(el('div', 'stat-meta', `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Give this code to the user; they open /companion.html on their phone and enter Domain (${res.domain}), Username (${res.username}), and this code — no admin login on their phone is needed.`));
-      loadUsers();
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  }
-
-  async function grantTemporaryBypass(user) {
-    const minsRaw = window.prompt(`Grant temporary MFA bypass for ${user.domain}\\${user.samAccountName}.\nDuration in minutes (5–60 for Operator, up to 1440 for SuperAdmin):`, '30');
-    if (minsRaw === null) return;
-    const durationMinutes = parseInt(minsRaw, 10);
-    if (!Number.isFinite(durationMinutes) || durationMinutes < 5) {
-      showBanner('Enter a valid duration of at least 5 minutes.', true);
-      return;
-    }
-    const usesRaw = window.prompt('Maximum sign-in uses (enter 1 for one-time bypass, or leave blank for time-limited):', '1');
-    if (usesRaw === null) return;
-    const maxUses = usesRaw.trim() === '' ? null : parseInt(usesRaw, 10);
-    const reason = window.prompt('Ticket number or reason (required for audit log):', '');
-    if (!reason || !reason.trim()) {
-      showBanner('A ticket or reason is required to grant a temporary bypass.', true);
-      return;
-    }
-    try {
-      const res = await apiFetch(`/api/v1/admin/users/${user.id}/temporary-bypass`, {
-        method: 'POST',
-        body: JSON.stringify({ durationMinutes, maxUses, reason: reason.trim() })
-      });
-      const box = els.enrollmentResult;
-      clearChildren(box);
-      box.classList.remove('hidden');
-      box.appendChild(el('div', 'panel-title', `Temporary MFA bypass granted for ${user.domain}\\${user.samAccountName}`));
-      box.appendChild(el('div', 'mono', `Expires UTC: ${formatUtc(res.expiresAtUtc)} | Max uses: ${res.remainingUses ?? 'Unlimited'} | Granted by: ${res.grantedBy}`));
-      box.appendChild(el('div', 'stat-meta', `Reason: ${res.reason}`));
-      showBanner(`Temporary bypass granted for ${user.domain}\\${user.samAccountName}`, false);
-      loadUsers();
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  }
-
-  async function provisionRecoveryCodes(user) {
-    try {
-      const res = await apiFetch(`/api/v1/admin/users/${user.id}/recovery-codes`, { method: 'POST' });
-      const box = els.enrollmentResult;
-      clearChildren(box);
-      box.classList.remove('hidden');
-      box.appendChild(el('div', 'panel-title', `Single-use recovery codes for ${user.domain}\\${user.samAccountName}`));
-      box.appendChild(el('div', 'stat-meta', 'Store these codes offline. Only Argon2id hashes are retained by the server and these values cannot be displayed again.'));
-
-      const grid = el('div', 'code-grid');
-      for (const code of res.codes) {
-        grid.appendChild(el('div', 'code-cell', code));
-      }
-      box.appendChild(grid);
-      loadUsers();
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  }
-
+  // ---------- Policies ----------
   async function loadPolicies() {
     try {
       const policies = await apiFetch('/api/v1/admin/policies');
@@ -612,9 +1179,7 @@
         tdQr.appendChild(el('span', p.allowLoginScreenEnrollment ? 'tag tag-accent' : 'tag', p.allowLoginScreenEnrollment ? 'Allowed' : 'Off'));
         tr.appendChild(tdQr);
 
-        const tdTw = el('td', 'mono', p.trustedMachineWindowMinutes > 0 ? `${p.trustedMachineWindowMinutes}m${p.trustedWindowIncludeLogon ? ' (+Logon)' : ' (RDP/Unlock)'}` : 'Off');
-        tr.appendChild(tdTw);
-
+        tr.appendChild(el('td', 'mono', p.trustedMachineWindowMinutes > 0 ? `${p.trustedMachineWindowMinutes}m${p.trustedWindowIncludeLogon ? ' (+Logon)' : ' (RDP/Unlock)'}` : 'Off'));
         tr.appendChild(el('td', '', p.failBehavior));
         const tdState = el('td');
         tdState.appendChild(el('span', p.isEnabled ? 'tag tag-ok' : 'tag', p.isEnabled ? 'Enabled' : 'Disabled'));
@@ -622,7 +1187,7 @@
 
         const tdAct = el('td');
         const actWrap = el('div', 'row-actions');
-        const btnQr = el('button', 'btn btn-sm', p.allowLoginScreenEnrollment ? 'Disable login QR' : 'Enable login QR');
+        const btnQr = applyRoleGate(el('button', 'btn btn-sm', p.allowLoginScreenEnrollment ? 'Disable login QR' : 'Enable login QR'), 'SuperAdmin');
         btnQr.type = 'button';
         btnQr.addEventListener('click', async () => {
           try {
@@ -648,22 +1213,22 @@
             });
             showBanner(`${!p.allowLoginScreenEnrollment ? 'Enabled' : 'Disabled'} login-screen QR enrollment on "${p.name}"`, false);
             loadPolicies();
-          } catch (err) {
-            showBanner(err.message, true);
-          }
+          } catch (err) { showBanner(err.message, true); }
         });
         actWrap.appendChild(btnQr);
 
-        const btnTw = el('button', 'btn btn-sm', 'Trusted window');
-        btnTw.type = 'button';
-        btnTw.addEventListener('click', async () => {
-          const val = window.prompt(`Set trusted-machine window in minutes for "${p.name}" (0 = disabled, e.g. 15 for 15-minute RDP/Unlock grace):`, String(p.trustedMachineWindowMinutes || 15));
-          if (val === null) return;
-          const mins = parseInt(val, 10);
-          if (!Number.isFinite(mins) || mins < 0 || mins > 1440) {
-            showBanner('Enter a number between 0 and 1440 minutes.', true);
-            return;
-          }
+        const btnToggle = applyRoleGate(el('button', 'btn btn-sm', p.isEnabled ? 'Disable' : 'Enable'), 'SuperAdmin');
+        btnToggle.type = 'button';
+        btnToggle.addEventListener('click', async () => {
+          const c = await openConfirmModal({
+            title: `${p.isEnabled ? 'Disable' : 'Enable'} policy "${p.name}"`,
+            description: p.isEnabled
+              ? 'Disabling this rule removes it from evaluation. Ensure another enabled rule still covers affected users.'
+              : 'Re-enable this policy rule?',
+            confirmLabel: p.isEnabled ? 'Disable rule' : 'Enable rule',
+            danger: p.isEnabled
+          });
+          if (!c) return;
           try {
             await apiFetch(`/api/v1/admin/policies/${p.id}`, {
               method: 'PUT',
@@ -677,21 +1242,19 @@
                 requireForRdp: p.requireForRdp,
                 requireForUac: p.requireForUac,
                 allowUnenrolledGrace: p.allowUnenrolledGrace,
-                allowLoginScreenEnrollment: !!p.allowLoginScreenEnrollment,
-                trustedMachineWindowMinutes: mins,
+                allowLoginScreenEnrollment: p.allowLoginScreenEnrollment,
+                trustedMachineWindowMinutes: p.trustedMachineWindowMinutes || 0,
                 trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
                 bypassBreakGlass: p.bypassBreakGlass,
                 failBehavior: p.failBehavior,
-                isEnabled: p.isEnabled
+                isEnabled: !p.isEnabled
               })
             });
-            showBanner(`Updated trusted-machine window on "${p.name}" to ${mins === 0 ? 'Off' : mins + 'm'}`, false);
+            showBanner(`Updated "${p.name}"`, false);
             loadPolicies();
-          } catch (err) {
-            showBanner(err.message, true);
-          }
+          } catch (err) { showBanner(err.message, true); }
         });
-        actWrap.appendChild(btnTw);
+        actWrap.appendChild(btnToggle);
         tdAct.appendChild(actWrap);
         tr.appendChild(tdAct);
         body.appendChild(tr);
@@ -701,6 +1264,7 @@
     }
   }
 
+  // ---------- Machines (C1 typed confirmation on Revoke; C3 secret modal; U3 role gates) ----------
   async function loadMachines() {
     try {
       const machines = await apiFetch('/api/v1/admin/machines');
@@ -708,67 +1272,121 @@
       clearChildren(body);
       if (!machines.length) {
         const tr = el('tr');
-        const td = el('td', 'empty-state', 'Register a Windows domain workstation above to generate its Credential Provider credentials');
+        const td = el('td', 'empty-state', 'No workstations registered yet.');
         td.colSpan = 6;
         tr.appendChild(td);
-        body.appendChild(tr);
         return;
       }
 
       for (const m of machines) {
         const tr = el('tr');
-        tr.appendChild(el('td', 'mono', `${m.domain}\\${m.machineName}`));
-        tr.appendChild(el('td', 'mono', m.apiKeyPrefix));
+        const tdName = el('td');
+        tdName.appendChild(el('div', 'mono', `${m.domain}\\${m.machineName}`));
+        if (m.enrollmentRequestedFromIp) {
+          tdName.appendChild(el('div', 'stat-meta mono', `Req IP: ${m.enrollmentRequestedFromIp}`));
+        }
+        tr.appendChild(tdName);
+        tr.appendChild(el('td', 'mono', m.apiKeyPrefix || '-'));
         tr.appendChild(el('td', 'mono', m.clientCertThumbprint || '-'));
         tr.appendChild(el('td', 'mono', formatUtc(m.lastSeenAtUtc)));
+
         const tdSt = el('td');
-        const statusLabel = m.approvalStatus === 'Pending'
-          ? `Pending approval${m.enrollmentRequestedFromIp ? ' (' + m.enrollmentRequestedFromIp + ')' : ''}`
-          : (m.isActive ? 'Active' : (m.quarantinedAtUtc ? 'Quarantined' : (m.approvalStatus === 'Rejected' ? 'Rejected' : 'Revoked')));
-        const statusClass = (m.approvalStatus === 'Pending' || m.quarantinedAtUtc) ? 'tag tag-warn' : (m.isActive ? 'tag tag-ok' : 'tag tag-err');
-        tdSt.appendChild(el('span', statusClass, statusLabel));
+        const isQuarantined = !m.isActive && m.approvalStatus === 'Approved' && !!m.quarantinedAtUtc;
+        if (m.approvalStatus === 'Pending') {
+          tdSt.appendChild(el('span', 'tag tag-warn', 'Pending approval'));
+        } else if (m.approvalStatus === 'Rejected') {
+          tdSt.appendChild(el('span', 'tag tag-err', 'Rejected'));
+        } else if (isQuarantined) {
+          tdSt.appendChild(el('span', 'tag tag-err', 'Quarantined'));
+        } else if (m.isActive) {
+          tdSt.appendChild(el('span', 'tag tag-ok', 'Active'));
+        } else {
+          tdSt.appendChild(el('span', 'tag', 'Revoked'));
+        }
         tr.appendChild(tdSt);
 
         const tdAct = el('td');
-        const mActs = el('div', 'row-actions');
+        const actWrap = el('div', 'row-actions');
         if (m.approvalStatus === 'Pending') {
-          const btnApprove = el('button', 'btn btn-primary btn-sm', 'Approve');
-          btnApprove.type = 'button';
-          btnApprove.addEventListener('click', async () => {
-            await apiFetch(`/api/v1/admin/machines/${m.id}/approve`, { method: 'POST' });
-            showBanner(`Approved auto-enrolled workstation ${m.domain}\\${m.machineName}`, false);
-            loadMachines();
+          const btnApp = applyRoleGate(el('button', 'btn btn-sm btn-primary', 'Approve'), 'SuperAdmin');
+          btnApp.type = 'button';
+          btnApp.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `Approve ${m.domain}\\${m.machineName}`,
+              description: `Issue workstation API & HMAC keys to this pending auto-enrollment request (requester IP: ${m.enrollmentRequestedFromIp || 'unknown'})?`,
+              confirmLabel: 'Approve endpoint',
+              danger: false
+            });
+            if (!c) return;
+            try {
+              await apiFetch(`/api/v1/admin/machines/${m.id}/approve`, { method: 'POST' });
+              showBanner(`Approved ${m.machineName}`, false);
+              loadMachines();
+            } catch (err) { showBanner(err.message, true); }
           });
-          mActs.appendChild(btnApprove);
+          actWrap.appendChild(btnApp);
 
-          const btnReject = el('button', 'btn btn-danger btn-sm', 'Reject');
-          btnReject.type = 'button';
-          btnReject.addEventListener('click', async () => {
-            await apiFetch(`/api/v1/admin/machines/${m.id}/reject`, { method: 'POST' });
-            showBanner(`Rejected workstation ${m.domain}\\${m.machineName}`, false);
-            loadMachines();
+          const btnRej = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Reject'), 'SuperAdmin');
+          btnRej.type = 'button';
+          btnRej.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `Reject ${m.domain}\\${m.machineName}`,
+              description: 'Reject this pending auto-enrollment request?',
+              confirmLabel: 'Reject request',
+              danger: true
+            });
+            if (!c) return;
+            try {
+              await apiFetch(`/api/v1/admin/machines/${m.id}/reject`, { method: 'POST' });
+              showBanner(`Rejected ${m.machineName}`, false);
+              loadMachines();
+            } catch (err) { showBanner(err.message, true); }
           });
-          mActs.appendChild(btnReject);
+          actWrap.appendChild(btnRej);
+        } else if (isQuarantined) {
+          const btnRe = applyRoleGate(el('button', 'btn btn-sm btn-primary', 'Reactivate'), 'SuperAdmin');
+          btnRe.type = 'button';
+          btnRe.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `Reactivate quarantined endpoint ${m.machineName}`,
+              description: `Clear spray quarantine (${m.quarantineReason || 'spray threshold'}) and allow ${m.machineName} to authenticate again?`,
+              confirmLabel: 'Reactivate',
+              danger: false
+            });
+            if (!c) return;
+            try {
+              await apiFetch(`/api/v1/admin/machines/${m.id}/reactivate`, { method: 'POST' });
+              showBanner(`Reactivated ${m.machineName}`, false);
+              loadMachines();
+            } catch (err) { showBanner(err.message, true); }
+          });
+          actWrap.appendChild(btnRe);
         } else if (m.isActive) {
-          const btnRevoke = el('button', 'btn btn-danger btn-sm', 'Revoke');
-          btnRevoke.type = 'button';
-          btnRevoke.addEventListener('click', async () => {
-            await apiFetch(`/api/v1/admin/machines/${m.id}`, { method: 'DELETE' });
-            showBanner(`Revoked endpoint ${m.domain}\\${m.machineName}`, false);
-            loadMachines();
+          const btnRev = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Revoke'), 'SuperAdmin');
+          btnRev.type = 'button';
+          btnRev.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `Revoke workstation ${m.domain}\\${m.machineName}`,
+              description: 'Revoking immediately invalidates this workstation\'s API key and HMAC key. With fail-closed policy, users will not be able to sign in on this machine until it is re-registered.',
+              confirmLabel: 'Revoke workstation',
+              danger: true,
+              requireTypedMatch: m.machineName,
+              requireReason: true,
+              reasonLabel: 'Reason / ticket number (required)'
+            });
+            if (!c) return;
+            try {
+              const q = c.reason ? `?reason=${encodeURIComponent(c.reason)}` : '';
+              await apiFetch(`/api/v1/admin/machines/${m.id}${q}`, { method: 'DELETE' });
+              showBanner(`Revoked ${m.machineName}`, false);
+              loadMachines();
+            } catch (err) { showBanner(err.message, true); }
           });
-          mActs.appendChild(btnRevoke);
-        } else if (m.quarantinedAtUtc && m.approvalStatus === 'Approved') {
-          const btnReactivate = el('button', 'btn btn-primary btn-sm', 'Reactivate');
-          btnReactivate.type = 'button';
-          btnReactivate.addEventListener('click', async () => {
-            await apiFetch(`/api/v1/admin/machines/${m.id}/reactivate`, { method: 'POST' });
-            showBanner(`Reactivated / un-quarantined endpoint ${m.domain}\\${m.machineName}`, false);
-            loadMachines();
-          });
-          mActs.appendChild(btnReactivate);
+          actWrap.appendChild(btnRev);
+        } else {
+          actWrap.appendChild(el('span', 'stat-meta', '-'));
         }
-        tdAct.appendChild(mActs);
+        tdAct.appendChild(actWrap);
         tr.appendChild(tdAct);
         body.appendChild(tr);
       }
@@ -777,6 +1395,144 @@
     }
   }
 
+  // ---------- Admin Accounts Tab (F1: SuperAdmin only) ----------
+  async function loadAdmins() {
+    if (!isSuperAdmin()) return;
+    try {
+      const list = await apiFetch('/api/v1/admin/accounts');
+      const body = document.getElementById('adminsTableBody');
+      clearChildren(body);
+      for (const a of list) {
+        const tr = el('tr');
+        tr.appendChild(el('td', 'mono', a.username));
+        tr.appendChild(el('td', '', a.authSource || 'Local'));
+
+        const tdRole = el('td');
+        const sel = el('select', 'select');
+        sel.style.height = '30px';
+        sel.style.minWidth = '120px';
+        ['SuperAdmin', 'Operator', 'Auditor'].forEach(r => {
+          const opt = document.createElement('option');
+          opt.value = r;
+          opt.textContent = r;
+          if (a.role === r) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        if (a.username === currentAdmin.username) {
+          sel.disabled = true;
+          sel.title = 'Cannot change your own role';
+        }
+        sel.addEventListener('change', async () => {
+          const newRole = sel.value;
+          const c = await openConfirmModal({
+            title: `Change role for ${a.username}`,
+            description: `Change console role from ${a.role} to ${newRole}? Existing sessions for this admin will be revoked.`,
+            confirmLabel: 'Change role',
+            danger: newRole === 'SuperAdmin'
+          });
+          if (!c) { sel.value = a.role; return; }
+          try {
+            await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ role: newRole })
+            });
+            showBanner(`Updated role for ${a.username} to ${newRole}`, false);
+            loadAdmins();
+          } catch (err) {
+            sel.value = a.role;
+            showBanner(err.message, true);
+          }
+        });
+        tdRole.appendChild(sel);
+        tr.appendChild(tdRole);
+
+        const tdMfa = el('td');
+        tdMfa.appendChild(el('span', a.isMfaEnrolled ? 'tag tag-ok' : 'tag tag-warn', a.isMfaEnrolled ? 'Enrolled' : 'Pending'));
+        tr.appendChild(tdMfa);
+
+        const tdSt = el('td');
+        if (!a.isActive) tdSt.appendChild(el('span', 'tag tag-err', 'Disabled'));
+        else if (a.lockoutUntilUtc && new Date(a.lockoutUntilUtc) > new Date()) tdSt.appendChild(el('span', 'tag tag-err', 'Locked'));
+        else if (a.mustChangePassword) tdSt.appendChild(el('span', 'tag tag-warn', 'Must change pw'));
+        else tdSt.appendChild(el('span', 'tag tag-ok', 'Active'));
+        tr.appendChild(tdSt);
+
+        tr.appendChild(el('td', 'mono', formatUtc(a.lastLoginAtUtc)));
+
+        const tdAct = el('td');
+        const actWrap = el('div', 'row-actions');
+        if (a.username !== currentAdmin.username) {
+          const btnToggle = el('button', a.isActive ? 'btn btn-sm btn-danger' : 'btn btn-sm', a.isActive ? 'Disable' : 'Enable');
+          btnToggle.type = 'button';
+          btnToggle.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `${a.isActive ? 'Disable' : 'Enable'} admin ${a.username}`,
+              description: a.isActive
+                ? 'Disabling immediately revokes all active console sessions for this administrator.'
+                : 'Re-enable this administrator account?',
+              confirmLabel: a.isActive ? 'Disable admin' : 'Enable admin',
+              danger: a.isActive
+            });
+            if (!c) return;
+            try {
+              await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ isActive: !a.isActive })
+              });
+              showBanner(`${a.isActive ? 'Disabled' : 'Enabled'} ${a.username}`, false);
+              loadAdmins();
+            } catch (err) { showBanner(err.message, true); }
+          });
+          actWrap.appendChild(btnToggle);
+        }
+
+        if (a.lockoutUntilUtc && new Date(a.lockoutUntilUtc) > new Date()) {
+          const btnUnl = el('button', 'btn btn-sm', 'Unlock');
+          btnUnl.type = 'button';
+          btnUnl.addEventListener('click', async () => {
+            try {
+              await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ unlockAccount: true })
+              });
+              showBanner(`Unlocked admin ${a.username}`, false);
+              loadAdmins();
+            } catch (err) { showBanner(err.message, true); }
+          });
+          actWrap.appendChild(btnUnl);
+        }
+
+        if (a.isMfaEnrolled && a.username !== currentAdmin.username) {
+          const btnRst = el('button', 'btn btn-sm', 'Reset MFA');
+          btnRst.type = 'button';
+          btnRst.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `Reset MFA for admin ${a.username}`,
+              description: 'Clear this administrator\'s TOTP secret and revoke their active sessions so they must re-enroll MFA at next login?',
+              confirmLabel: 'Reset MFA',
+              danger: true,
+              requireTypedMatch: a.username
+            });
+            if (!c) return;
+            try {
+              await apiFetch(`/api/v1/admin/accounts/${a.id}/reset-mfa`, { method: 'POST' });
+              showBanner(`Reset MFA for ${a.username}`, false);
+              loadAdmins();
+            } catch (err) { showBanner(err.message, true); }
+          });
+          actWrap.appendChild(btnRst);
+        }
+
+        tdAct.appendChild(actWrap);
+        tr.appendChild(tdAct);
+        body.appendChild(tr);
+      }
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  // ---------- Audit Log ----------
   async function loadAudit() {
     try {
       const params = new URLSearchParams();
@@ -786,16 +1542,16 @@
       if (u) params.set('username', u);
       if (m) params.set('machineName', m);
       if (o) params.set('outcome', o);
+      params.set('limit', '150');
 
-      const events = await apiFetch(`/api/v1/admin/audit?${params.toString()}`);
+      const events = await apiFetch('/api/v1/admin/audit?' + params.toString());
       const body = document.getElementById('auditTableBody');
       clearChildren(body);
       if (!events.length) {
         const tr = el('tr');
-        const td = el('td', 'empty-state', 'No matching audit events');
+        const td = el('td', 'empty-state', 'No matching audit events.');
         td.colSpan = 8;
         tr.appendChild(td);
-        body.appendChild(tr);
         return;
       }
 
@@ -818,13 +1574,7 @@
     }
   }
 
-  // Event bindings
-  document.querySelectorAll('.nav-item[data-tab]').forEach(btn => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-  });
-
-  els.refreshDashboardBtn.addEventListener('click', loadDashboard);
-
+  // ---------- Form Event Bindings ----------
   els.loginForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     els.loginError.classList.add('hidden');
@@ -844,42 +1594,60 @@
     }
   });
 
-  els.loginMfaVerifyBtn.addEventListener('click', async () => {
+  async function submitAdminMfaCode() {
     els.loginError.classList.add('hidden');
+    const code = els.loginMfaCode.value.trim();
+    if (!code) return;
     try {
-      const endpoint = pendingMfaEnroll ? '/api/v1/admin/mfa/confirm' : '/api/v1/admin/login/mfa';
-      const user = await apiFetch(endpoint, {
-        method: 'POST',
-        body: JSON.stringify({ code: els.loginMfaCode.value.trim() })
-      });
+      const url = pendingMfaEnroll ? '/api/v1/admin/mfa/confirm' : '/api/v1/admin/login/mfa';
+      await apiFetch(url, { method: 'POST', body: JSON.stringify({ code }) });
       els.loginMfaCode.value = '';
-      showApp(user);
-      loadDashboard();
+      const me = await apiFetch('/api/v1/admin/me');
+      showApp(me);
+      switchTab('overview');
     } catch (err) {
       els.loginError.textContent = err.message;
       els.loginError.classList.remove('hidden');
     }
+  }
+
+  els.loginMfaVerifyBtn.addEventListener('click', submitAdminMfaCode);
+  els.loginMfaCode.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      submitAdminMfaCode();
+    }
   });
 
   els.logoutBtn.addEventListener('click', async () => {
-    await fetch('/api/v1/admin/logout', { method: 'POST', credentials: 'same-origin' });
+    try { await apiFetch('/api/v1/admin/logout', { method: 'POST' }); } catch {}
+    closeAllOverlays();
     showLogin();
   });
 
-  document.getElementById('adUserSearchForm')?.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    loadAdUsers();
+  document.querySelectorAll('.nav-item[data-tab]').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
+
+  els.refreshDashboardBtn.addEventListener('click', loadDashboard);
+
+  const adSearchForm = document.getElementById('adUserSearchForm');
+  if (adSearchForm) {
+    adSearchForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      loadAdUsers();
+    });
+  }
 
   document.getElementById('createUserForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const sam = document.getElementById('newUserSam').value.trim();
-    if (!sam) {
-      showBanner('Select a user from Active Directory first', true);
-      return;
-    }
     try {
-      await apiFetch('/api/v1/admin/users', {
+      const sam = document.getElementById('newUserSam').value.trim();
+      if (!sam) {
+        showBanner('Select a user from Active Directory search results first.', true);
+        return;
+      }
+      const res = await apiFetch('/api/v1/admin/users', {
         method: 'POST',
         body: JSON.stringify({
           domain: document.getElementById('newUserDomain').value.trim(),
@@ -891,78 +1659,42 @@
       document.getElementById('newUserSam').value = '';
       document.getElementById('newUserDisplay').value = '';
       document.getElementById('newUserBreakGlass').checked = false;
-      showBanner('User enabled for DomainGate 2FA — they will scan QR on first Windows/RDP login', false);
-      loadAdUsers();
-      loadUsers();
+      showBanner(`2FA enabled for ${res.domain}\\${res.samAccountName}. Opening account panel...`, false);
+      await Promise.all([loadAdUsers(), loadUsers()]);
+      openUserDrawer(res.id);
     } catch (err) {
       showBanner(err.message, true);
     }
   });
 
-  document.getElementById('bulkOnboardForm')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const groupNameOrDn = document.getElementById('bulkGroupInput').value.trim();
-    const ttlHours = Number(document.getElementById('bulkTtlHours').value || 24);
-    if (!groupNameOrDn) return;
-    try {
-      const res = await apiFetch('/api/v1/admin/users/bulk-onboard', {
-        method: 'POST',
-        body: JSON.stringify({ groupNameOrDn, ttlHours })
-      });
-      const box = document.getElementById('bulkOnboardResult');
-      clearChildren(box);
-      box.classList.remove('hidden');
-      box.appendChild(el('div', 'panel-title', `Bulk onboarded ${res.onboarded.length} user(s) (${res.skipped.length} skipped)`));
-      if (res.anyPolicyAllowsLoginEnrollment === false) {
-        box.appendChild(el('div', 'tag tag-warn', 'Action required: Enable "Login QR" on the matching rule in Domain policies so users can redeem these invite codes on the logon screen.'));
-      }
-      if (res.onboarded.length > 0) {
-        const actions = el('div', 'row-actions');
-        const printBtn = el('button', 'btn btn-sm', 'Print invite sheet');
-        printBtn.type = 'button';
-        printBtn.addEventListener('click', () => window.print());
-        actions.appendChild(printBtn);
-
-        const csvBtn = el('button', 'btn btn-sm', 'Download CSV');
-        csvBtn.type = 'button';
-        csvBtn.addEventListener('click', () => {
-          const rows = [['Domain', 'Username', 'DisplayName', 'InviteCode', 'ExpiresUtc']];
-          for (const o of res.onboarded) rows.push([o.domain, o.samAccountName, o.displayName || '', o.inviteCode, o.expiresAtUtc]);
-          const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
-          const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `domaingate-invites-${Date.now()}.csv`;
-          a.click();
-          URL.revokeObjectURL(url);
+  const bulkForm = document.getElementById('bulkOnboardForm');
+  if (bulkForm) {
+    bulkForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      try {
+        const res = await apiFetch('/api/v1/admin/users/bulk-onboard', {
+          method: 'POST',
+          body: JSON.stringify({
+            groupNameOrDn: document.getElementById('bulkGroupInput').value.trim(),
+            ttlHours: parseInt(document.getElementById('bulkTtlHours').value, 10) || 24
+          })
         });
-        actions.appendChild(csvBtn);
-        box.appendChild(actions);
-
-        const tbl = el('table');
-        const thead = el('thead');
-        const htr = el('tr');
-        for (const h of ['Account', 'Display name', 'One-time invite code', 'Expires UTC']) htr.appendChild(el('th', '', h));
-        thead.appendChild(htr);
-        tbl.appendChild(thead);
-        const tb = el('tbody');
-        for (const o of res.onboarded) {
-          const tr = el('tr');
-          tr.appendChild(el('td', 'mono', `${o.domain}\\${o.samAccountName}`));
-          tr.appendChild(el('td', '', o.displayName || '-'));
-          tr.appendChild(el('td', 'mono', o.inviteCode));
-          tr.appendChild(el('td', 'mono', formatUtc(o.expiresAtUtc)));
-          tb.appendChild(tr);
+        const lines = (res.onboarded || []).map(o => `${o.domain}\\${o.samAccountName}\t${o.inviteCode}\t(expires ${formatUtc(o.expiresAtUtc)} UTC)`);
+        if (lines.length) {
+          openSecretModal({
+            title: `Bulk onboarding invites (${lines.length} generated)`,
+            subtitle: `${(res.skipped || []).length} skipped. Copy and distribute these one-time invite codes securely.`,
+            secretText: lines.join('\n')
+          });
+        } else {
+          showBanner(res.message || `No new invites generated (${(res.skipped || []).length} skipped).`, false);
         }
-        tbl.appendChild(tb);
-        box.appendChild(tbl);
+        loadUsers();
+      } catch (err) {
+        showBanner(err.message, true);
       }
-      loadUsers();
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  });
+    });
+  }
 
   document.getElementById('createPolicyForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -971,24 +1703,24 @@
         method: 'POST',
         body: JSON.stringify({
           name: document.getElementById('polName').value.trim(),
-          priority: Number(document.getElementById('polPriority').value),
-          targetAdGroup: document.getElementById('polGroup').value.trim(),
+          priority: parseInt(document.getElementById('polPriority').value, 10) || 100,
+          targetAdGroup: document.getElementById('polGroup').value.trim() || '*',
           targetOuDn: document.getElementById('polOu').value.trim() || null,
           requireForLogon: document.getElementById('polLogon').checked,
           requireForUnlock: document.getElementById('polUnlock').checked,
           requireForRdp: document.getElementById('polRdp').checked,
           requireForUac: document.getElementById('polUac').checked,
           allowUnenrolledGrace: document.getElementById('polGrace').checked,
-          allowLoginScreenEnrollment: document.getElementById('polLoginEnroll')?.checked || false,
-          trustedMachineWindowMinutes: Number(document.getElementById('polTrustedWindow')?.value || 0),
-          trustedWindowIncludeLogon: document.getElementById('polTrustedLogon')?.checked || false,
+          allowLoginScreenEnrollment: document.getElementById('polLoginEnroll').checked,
+          trustedMachineWindowMinutes: parseInt(document.getElementById('polTrustedWindow').value, 10) || 0,
+          trustedWindowIncludeLogon: document.getElementById('polTrustedLogon').checked,
           bypassBreakGlass: true,
           failBehavior: 'FailClosed',
           isEnabled: true
         })
       });
       document.getElementById('polName').value = '';
-      showBanner('Policy rule saved', false);
+      showBanner('Policy rule created.', false);
       loadPolicies();
     } catch (err) {
       showBanner(err.message, true);
@@ -1006,33 +1738,71 @@
           clientCertThumbprint: document.getElementById('machThumb').value.trim() || null
         })
       });
-      const box = els.machineSecretResult;
-      clearChildren(box);
-      box.classList.remove('hidden');
-      box.appendChild(el('div', 'panel-title', 'Endpoint credentials generated (shown once)'));
-      box.appendChild(el('div', 'mono', `API Key: ${res.apiKeyPlaintext}`));
-      box.appendChild(el('div', 'mono', `HMAC Key (Base64): ${res.hmacSecretBase64}`));
-      box.appendChild(el('div', 'stat-meta', 'Apply to workstation via Register-DomainGateMachine or GPO ADMX policy.'));
+      document.getElementById('machName').value = '';
+      document.getElementById('machThumb').value = '';
+      openSecretModal({
+        title: `One-time workstation credentials for ${res.domain}\\${res.machineName}`,
+        subtitle: 'Pass both keys to Register-DomainGateMachine on the endpoint. Only the key hash and encrypted HMAC are retained on the server.',
+        secretText: `Machine API Key: ${res.apiKey}\nMachine HMAC Key (Base64): ${res.hmacSecretBase64}`
+      });
       loadMachines();
     } catch (err) {
       showBanner(err.message, true);
     }
   });
 
+  const createAdminForm = document.getElementById('createAdminForm');
+  if (createAdminForm) {
+    createAdminForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiFetch('/api/v1/admin/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: document.getElementById('newAdminUser').value.trim(),
+            password: document.getElementById('newAdminPass').value,
+            role: document.getElementById('newAdminRole').value
+          })
+        });
+        document.getElementById('newAdminUser').value = '';
+        document.getElementById('newAdminPass').value = '';
+        showBanner('Local admin account created.', false);
+        loadAdmins();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+  }
+
   document.getElementById('auditFilterForm').addEventListener('submit', (ev) => {
     ev.preventDefault();
     loadAudit();
   });
 
-  // Bootstrap check
-  apiFetch('/api/v1/admin/me')
-    .then(user => {
-      if (!user.mfaVerified) {
+  // Escape key closes non-mandatory modals / drawer
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    if (!els.confirmModalBackdrop.classList.contains('hidden')) closeConfirmModal(null);
+    else if (!els.secretModalBackdrop.classList.contains('hidden')) clearSecretModal();
+    else if (!els.changePasswordBackdrop.classList.contains('hidden') && !changePasswordMandatory) els.changePasswordBackdrop.classList.add('hidden');
+    else if (!els.userDrawerBackdrop.classList.contains('hidden')) closeUserDrawer();
+  });
+
+  // Boot
+  (async () => {
+    try {
+      const me = await apiFetch('/api/v1/admin/me');
+      if (me && me.mfaVerified) {
+        showApp(me);
+        switchTab('overview');
+      } else if (me) {
         showLogin();
-        return;
+        await enterAdminMfaStep(false);
+      } else {
+        showLogin();
       }
-      showApp(user);
-      loadDashboard();
-    })
-    .catch(() => showLogin());
+    } catch {
+      showLogin();
+    }
+  })();
 })();

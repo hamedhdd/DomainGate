@@ -81,6 +81,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
           <span>Audit log</span>
         </button>
+        <button class="nav-item hidden" id="navAdminAccounts" data-tab="admins" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="11" r="2.5"/></svg>
+          <span>Admin accounts</span>
+        </button>
       </nav>
 
       <div class="nav-group">
@@ -99,7 +103,13 @@
         <div class="status-row">
           <span id="adminIdentityText" class="mono">-</span>
         </div>
-        <button id="logoutBtn" class="btn btn-sm" type="button">Sign out</button>
+        <div class="status-row">
+          <span id="consoleVersionText" class="stat-meta mono">DomainGate</span>
+        </div>
+        <div class="footer-actions">
+          <button id="changePasswordBtn" class="btn btn-sm hidden" type="button">Change password</button>
+          <button id="logoutBtn" class="btn btn-sm" type="button">Sign out</button>
+        </div>
       </div>
     </aside>
 
@@ -318,6 +328,7 @@
         <div class="panel">
           <div class="panel-header">
             <h2 class="panel-title">Directory accounts</h2>
+            <span class="stat-meta">Select any user to manage factors, invites, bypasses, and activity</span>
           </div>
           <div class="table-wrap">
             <table>
@@ -325,9 +336,8 @@
                 <tr>
                   <th>Account</th>
                   <th>Factors</th>
-                  <th>Recovery codes</th>
                   <th>Status</th>
-                  <th>Actions</th>
+                  <th>Last sign-in (UTC)</th>
                 </tr>
               </thead>
               <tbody id="usersTableBody"></tbody>
@@ -435,27 +445,34 @@
 
         <div class="panel">
           <div class="panel-header">
-            <h2 class="panel-title">Register or rotate workstation</h2>
+            <h2 class="panel-title">Endpoint onboarding</h2>
+            <span class="stat-meta">Recommended: AD computer auto-enrollment with admin approval</span>
           </div>
           <div class="panel-body">
-            <form id="registerMachineForm" class="form-grid">
-              <div class="field">
-                <label for="machDomain">Domain (read-only)</label>
-                <input id="machDomain" class="input mono" type="text" readonly required>
-              </div>
-              <div class="field">
-                <label for="machName">Computer name</label>
-                <input id="machName" class="input" type="text" placeholder="WKSTN-01" required>
-              </div>
-              <div class="field">
-                <label for="machThumb">mTLS cert thumbprint (optional)</label>
-                <input id="machThumb" class="input mono" type="text" placeholder="SHA-1 / SHA-256 thumbprint">
-              </div>
-              <div>
-                <button class="btn btn-primary" type="submit">Register endpoint</button>
-              </div>
-            </form>
-            <div id="machineSecretResult" class="result-box hidden"></div>
+            <p class="stat-meta" style="margin: 0 0 12px 0;">
+              For domain-joined workstations, enable <span class="mono">DomainGate:EnableMachineAutoEnroll</span> and run
+              <span class="mono">Request-DomainGateAutoEnrollment</span> as <span class="mono">SYSTEM</span> so each machine authenticates with its AD computer account and receives keys automatically after approval below.
+            </p>
+            <details class="advanced-details" id="manualMachineDetails">
+              <summary>Advanced: manual workstation registration (static API &amp; HMAC keys)</summary>
+              <form id="registerMachineForm" class="form-grid">
+                <div class="field">
+                  <label for="machDomain">Domain (read-only)</label>
+                  <input id="machDomain" class="input mono" type="text" readonly required>
+                </div>
+                <div class="field">
+                  <label for="machName">Computer name</label>
+                  <input id="machName" class="input" type="text" placeholder="WKSTN-01" required>
+                </div>
+                <div class="field">
+                  <label for="machThumb">mTLS cert thumbprint (optional)</label>
+                  <input id="machThumb" class="input mono" type="text" placeholder="SHA-1 / SHA-256 thumbprint">
+                </div>
+                <div>
+                  <button id="registerMachineSubmitBtn" class="btn btn-primary" type="submit">Register endpoint</button>
+                </div>
+              </form>
+            </details>
           </div>
         </div>
 
@@ -541,7 +558,161 @@
           </div>
         </div>
       </section>
+      <!-- Tab: Admin Accounts (SuperAdmin only) -->
+      <section id="tab-admins" class="tab-view hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Admin accounts</h1>
+            <p class="page-subtitle">Manage local break-glass and Active Directory console administrators, roles, and MFA resets</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Create local admin account</h2>
+          </div>
+          <div class="panel-body">
+            <form id="createAdminForm" class="form-grid">
+              <div class="field">
+                <label for="newAdminUser">Username</label>
+                <input id="newAdminUser" class="input mono" type="text" placeholder="secops-admin" required>
+              </div>
+              <div class="field">
+                <label for="newAdminPass">Initial password (min 12 chars)</label>
+                <input id="newAdminPass" class="input" type="password" minlength="12" autocomplete="new-password" required>
+              </div>
+              <div class="field">
+                <label for="newAdminRole">Role</label>
+                <select id="newAdminRole" class="select">
+                  <option value="Operator">Operator (helpdesk)</option>
+                  <option value="Auditor">Auditor (read-only)</option>
+                  <option value="SuperAdmin">SuperAdmin (full control)</option>
+                </select>
+              </div>
+              <div>
+                <button class="btn btn-primary" type="submit">Create admin</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Console administrators</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>Source</th>
+                  <th>Role</th>
+                  <th>MFA</th>
+                  <th>Status</th>
+                  <th>Last sign-in (UTC)</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="adminsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </main>
+  </div>
+
+  <!-- Slide-over User Detail Drawer -->
+  <div id="userDrawerBackdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drawerUserTitle">
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <div>
+          <h2 id="drawerUserTitle" class="modal-title mono">-</h2>
+          <p id="drawerUserSubtitle" class="modal-subtitle">-</p>
+        </div>
+        <button id="drawerCloseBtn" class="btn btn-sm" type="button">Close</button>
+      </div>
+      <div id="drawerBody" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <!-- Reusable Confirmation Modal -->
+  <div id="confirmModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <form id="confirmModalForm" class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="confirmModalTitle" class="modal-title">Confirm action</h2>
+          <p id="confirmModalDesc" class="modal-subtitle"></p>
+        </div>
+      </div>
+      <div id="confirmTypedGroup" class="field hidden">
+        <label id="confirmTypedLabel" for="confirmTypedInput">Type to confirm</label>
+        <input id="confirmTypedInput" class="input mono" type="text" autocomplete="off">
+      </div>
+      <div id="confirmReasonGroup" class="field hidden">
+        <label id="confirmReasonLabel" for="confirmReasonInput">Reason / ticket number</label>
+        <input id="confirmReasonInput" class="input" type="text" placeholder="e.g. INC-48210" autocomplete="off">
+      </div>
+      <div id="confirmModalError" class="banner banner-err hidden" role="alert"></div>
+      <div class="modal-footer">
+        <button id="confirmCancelBtn" class="btn" type="button">Cancel</button>
+        <button id="confirmSubmitBtn" class="btn btn-danger" type="submit">Confirm</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- One-Time Secret Reveal Modal (auto-clears on tab change or 2-minute timeout) -->
+  <div id="secretModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="secretModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="secretModalTitle" class="modal-title">One-time secret</h2>
+          <p id="secretModalSubtitle" class="modal-subtitle"></p>
+        </div>
+        <span id="secretModalCountdown" class="tag tag-warn mono">02:00</span>
+      </div>
+      <div id="secretModalQrWrap" class="qr-frame hidden"><img id="secretModalQrImg" alt="Enrollment QR code"></div>
+      <pre id="secretModalText" class="secret-pre"></pre>
+      <div id="secretModalConfirmRow" class="field hidden">
+        <label for="secretModalConfirmCode">Enter 6-digit code from authenticator to confirm</label>
+        <div class="row-actions">
+          <input id="secretModalConfirmCode" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="000000" style="max-width: 140px;">
+          <button id="secretModalConfirmBtn" class="btn btn-primary" type="button">Confirm TOTP</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="secretModalCopyBtn" class="btn" type="button">Copy</button>
+        <button id="secretModalDoneBtn" class="btn btn-primary" type="button">I've saved it</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Change My Password Modal (mandatory when MustChangePassword is true) -->
+  <div id="changePasswordBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="changePasswordTitle">
+    <form id="changePasswordForm" class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="changePasswordTitle" class="modal-title">Change console password</h2>
+          <p id="changePasswordSubtitle" class="modal-subtitle">Set a new password of at least 12 characters.</p>
+        </div>
+      </div>
+      <div id="changePasswordError" class="banner banner-err hidden" role="alert"></div>
+      <div class="field">
+        <label for="cpCurrentPassword">Current password</label>
+        <input id="cpCurrentPassword" class="input" type="password" autocomplete="current-password" required>
+      </div>
+      <div class="field">
+        <label for="cpNewPassword">New password (min 12 characters)</label>
+        <input id="cpNewPassword" class="input" type="password" minlength="12" autocomplete="new-password" required>
+      </div>
+      <div class="field">
+        <label for="cpConfirmPassword">Confirm new password</label>
+        <input id="cpConfirmPassword" class="input" type="password" minlength="12" autocomplete="new-password" required>
+      </div>
+      <div class="modal-footer">
+        <button id="cpCancelBtn" class="btn" type="button">Cancel</button>
+        <button id="cpSubmitBtn" class="btn btn-primary" type="submit">Update password</button>
+      </div>
+    </form>
   </div>
 
   <script src="/js/admin.js"></script>

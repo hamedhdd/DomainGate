@@ -147,7 +147,14 @@ public static class DatabaseSchemaUpgrader
         }
         catch (Exception ex) when (IsDdlPermissionException(ex, out string detail))
         {
-            ThrowDdlPermissionException(provider, detail, ex, logger);
+            string dbName = db.Database.GetDbConnection().Database;
+            if (string.IsNullOrWhiteSpace(dbName)) dbName = "DomainGate";
+            string msg =
+                $"Database '{dbName}' does not exist and the DomainGate service account cannot create it ({provider}: {detail}). " +
+                "Create the database first (a DBA can do this; recommended for production) and give the account db_ddladmin plus read/write access " +
+                "(or apply the script from --print-schema-upgrade-sql), or grant it dbcreator (SQL Server) / CREATEDB (PostgreSQL).";
+            logger.LogCritical(ex, "{Message}", msg);
+            throw new InvalidOperationException(msg, ex);
         }
 
         // Now open the database connection and hold the database-wide lock across BOTH EnsureCreatedAsync and UpgradeSchemaCoreAsync.

@@ -281,6 +281,7 @@ Test-DomainGateConnection
 1. **Back up the database before upgrading.**
    - **SQLite**: Stop `DomainGateAuthServer` and copy `C:\Services\DomainGateServer\data\domaingate.db` (and `-wal`/`-shm` if present) plus `master.key.dpapi` to a safe backup location.
    - **SQL Server / PostgreSQL**: Take a full database backup (`BACKUP DATABASE` / `pg_dump`) before deploying new binaries.
+   - **Recommended production setup**: Have a DBA pre-create the `DomainGate` database ahead of time rather than granting `dbcreator` (SQL Server) or `CREATEDB` (PostgreSQL) to the DomainGate service account.
 2. **Schema upgrade permissions & multi-node safety**:
    - On startup, DomainGate automatically acquires an exclusive database lock (`sp_getapplock` on SQL Server, `pg_advisory_lock` on PostgreSQL) so multiple HA nodes starting simultaneously never race on `ALTER TABLE`, applies all missing tables and columns idempotently, and verifies every `DbSet` before accepting traffic.
    - Automatic schema upgrades require **`db_ddladmin`** on SQL Server or **table-owner rights** on PostgreSQL.

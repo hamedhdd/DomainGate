@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.6] - 2026-12-22
+
+### Fixed
+- **Clear Missing-Database Permission Error (`DatabaseSchemaUpgrader.cs`, `docs/DEPLOYMENT_GUIDE.md`):** Separated the `CREATE DATABASE` permission catch in `EnsureCreatedAndUpgradeAsync` from the schema-upgrade catch so a missing database with insufficient `dbcreator`/`CREATEDB` rights reports `"Database '<name>' does not exist and the DomainGate service account cannot create it..."` instead of the `db_ddladmin` / `--print-schema-upgrade-sql` schema-upgrade error. Documented DBA pre-creation of the database as the recommended production setup in `docs/DEPLOYMENT_GUIDE.md`.
+
 ## [2.2.5] - 2026-12-22
 
 ### Fixed

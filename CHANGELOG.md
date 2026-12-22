@@ -2,6 +2,12 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.12] - 2026-12-22
+
+### Fixed (Sealed Placeholder Preservation & Failed Fresh-Install Retry Guidance)
+- **Preserve Existing `data\db.connstr.dpapi` on `__SEALED_DPAPI__` (`SetupSteps.cs`):** `WriteServerConfigStep` now treats `DatabaseConnectionString == "__SEALED_DPAPI__"` as "keep existing sealed file" — failing early if `data\db.connstr.dpapi` does not exist instead of deleting it and leaving a broken placeholder.
+- **Failed Fresh-Install Retry Guidance (`SetupSteps.cs`):** Clarified the fresh-install pre-existing file refusal message to explain that a folder left behind by a previous failed DomainGate install can be safely deleted before retrying.
+
 ## [2.2.11] - 2026-12-22
 
 ### Security & Fixed (Fresh-Install `data\` Planting, Orphan Sealed DB File & Certificate/gMSA Hygiene)

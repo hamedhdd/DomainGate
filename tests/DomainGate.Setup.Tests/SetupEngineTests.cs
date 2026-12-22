@@ -1198,6 +1198,74 @@ public sealed class SetupEngineTests : IDisposable
         Assert.False(File.Exists(sealedPath));
     }
 
+    [Fact]
+    public async Task WriteServerConfigStep_SealedPlaceholder_PreservesExistingFileAndFailsWhenMissing()
+    {
+        string targetDir = Path.Combine(_tempDir, "keep-sealed-target");
+        string dataDir = Path.Combine(targetDir, "data");
+        Directory.CreateDirectory(dataDir);
+
+        var step = new WriteServerConfigStep(new CertificateInspector());
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            TlsCertThumbprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            ServiceAccount = @"NT AUTHORITY\SYSTEM",
+            DatabaseProvider = "SqlServer",
+            DatabaseConnectionString = DpapiDbConnectionStringSealer.SealedPlaceholder,
+            AdMode = "Ldaps",
+            DomainControllerFqdn = "dc01.corp.local",
+            BaseDn = "DC=corp,DC=local"
+        };
+
+        // Missing db.connstr.dpapi -> fails early
+        var missingRes = await step.ExecuteAsync(opts);
+        Assert.False(missingRes.Succeeded);
+        Assert.Contains("does not exist", missingRes.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Existing db.connstr.dpapi -> preserved untouched
+        string origConnStr = "Server=sql01;Database=DG;User Id=u;Password=KeepMe#123;";
+        string sealedPath = DpapiDbConnectionStringSealer.SealAndVerify(dataDir, origConnStr);
+        var okRes = await step.ExecuteAsync(opts);
+        Assert.True(okRes.Succeeded, okRes.Message);
+        Assert.True(File.Exists(sealedPath));
+        Assert.Equal(origConnStr, DbConnectionStringProtector.ResolveConnectionString(DpapiDbConnectionStringSealer.SealedPlaceholder, dataDir));
+    }
+
+    [Fact]
+    public async Task FailedFreshInstallRetry_RefusesLeftoverData_ThenSucceedsAfterDelete()
+    {
+        string srcDir = Path.Combine(_tempDir, "retry-src");
+        string targetDir = Path.Combine(_tempDir, "retry-target");
+        Directory.CreateDirectory(srcDir);
+        await File.WriteAllTextAsync(Path.Combine(srcDir, "DomainGate.Server.exe"), "EXE");
+
+        // Simulate leftover data\domaingate.db from a failed fresh install
+        Directory.CreateDirectory(Path.Combine(targetDir, "data"));
+        await File.WriteAllTextAsync(Path.Combine(targetDir, "data", "domaingate.db"), "LEFTOVER");
+
+        var step = new CopyServerBinariesAndHardenAclStep(new FakeRegistryKeyStore(), rollbackContext: null, serviceLifecycle: new FakeServiceLifecycle(exists: false));
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ServerSourceDirectory = srcDir,
+            ServiceAccount = @"NT AUTHORITY\SYSTEM"
+        };
+
+        var refused = await step.ExecuteAsync(opts);
+        Assert.False(refused.Succeeded);
+        Assert.Contains("failed DomainGate install", refused.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Delete leftover folder and retry -> succeeds
+        Directory.Delete(targetDir, recursive: true);
+        var retried = await step.ExecuteAsync(opts);
+        Assert.True(retried.Succeeded, retried.Message);
+        RestoreOwnerAccessRecursive(targetDir);
+        Assert.True(File.Exists(Path.Combine(targetDir, "DomainGate.Server.exe")));
+    }
+
     private sealed class CancelOnAclCertInspector(Action onGrant) : ICertificateInspector
     {
         private readonly CertificateInspector _inner = new();

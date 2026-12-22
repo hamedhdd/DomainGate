@@ -641,7 +641,7 @@ public sealed class CopyServerBinariesAndHardenAclStep(
             if (unexpected is not null)
             {
                 return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
-                    $"Refusing fresh install into existing folder '{options.InstallDirectory}' because it contains unexpected pre-existing file '{unexpected}' not in the server package. Remove or empty the folder (or use the default under %ProgramFiles%\\DomainGate\\Server) to prevent DLL/data planting.", warnings));
+                    $"Refusing fresh install into existing folder '{options.InstallDirectory}' because it contains unexpected pre-existing file '{unexpected}' not in the server package. If this folder was left behind by a previous failed DomainGate install, you can safely delete it and retry; otherwise empty the folder or use the default under %ProgramFiles%\\DomainGate\\Server to prevent DLL/data planting.", warnings));
             }
         }
 
@@ -860,11 +860,24 @@ public sealed class WriteServerConfigStep(
         }
 
         string effectiveConnStrForJson = options.DatabaseConnectionString;
-        bool sealDbConnStr = DpapiDbConnectionStringSealer.ContainsPlaintextPassword(options.DatabaseConnectionString);
+        bool keepExistingSealedDb = string.Equals(
+            options.DatabaseConnectionString?.Trim(),
+            DpapiDbConnectionStringSealer.SealedPlaceholder,
+            StringComparison.Ordinal);
+        bool sealDbConnStr = !keepExistingSealedDb
+            && DpapiDbConnectionStringSealer.ContainsPlaintextPassword(options.DatabaseConnectionString);
         if (sealDbConnStr)
         {
             effectiveConnStrForJson = DpapiDbConnectionStringSealer.SealedPlaceholder;
             warnings.Add("Database connection string contains a SQL password; it will be sealed via Windows DPAPI into data\\db.connstr.dpapi instead of plaintext appsettings.Production.json. For SQL Server, Integrated Security with the gMSA is recommended.");
+        }
+
+        string dataDir = Path.Combine(options.InstallDirectory, "data");
+        string sealedDbPath = Path.Combine(dataDir, DpapiDbConnectionStringSealer.SealedFileName);
+        if (keepExistingSealedDb && !options.DryRun && !File.Exists(sealedDbPath))
+        {
+            return new InstallStepResult(StepId, StepName, false, false,
+                $"Database:ConnectionString is set to '{DpapiDbConnectionStringSealer.SealedPlaceholder}', but '{sealedDbPath}' does not exist. Supply the real connection string so setup can seal it, or switch to Integrated Security.", warnings);
         }
 
         var configObj = new Dictionary<string, object?>
@@ -897,8 +910,6 @@ public sealed class WriteServerConfigStep(
         }
 
         Directory.CreateDirectory(options.InstallDirectory);
-        string dataDir = Path.Combine(options.InstallDirectory, "data");
-        string sealedDbPath = Path.Combine(dataDir, DpapiDbConnectionStringSealer.SealedFileName);
         if (sealDbConnStr)
         {
             if (rollbackContext is not null)
@@ -906,9 +917,9 @@ public sealed class WriteServerConfigStep(
                 rollbackContext.SnapshotExistingSealedDbConnStr(sealedDbPath);
                 rollbackContext.DbConnStrModified = true;
             }
-            DpapiDbConnectionStringSealer.SealAndVerify(dataDir, options.DatabaseConnectionString);
+            DpapiDbConnectionStringSealer.SealAndVerify(dataDir, options.DatabaseConnectionString!);
         }
-        else if (File.Exists(sealedDbPath))
+        else if (!keepExistingSealedDb && File.Exists(sealedDbPath))
         {
             // Connection string no longer carries a SQL password (e.g. switched to Integrated Security) — remove stale sealed password file.
             if (rollbackContext is not null)

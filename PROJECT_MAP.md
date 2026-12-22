@@ -142,7 +142,7 @@ DomainGate/
 
 | Table | Primary Key | Key Indexes / Constraints | Foreign Keys |
 | :--- | :--- | :--- | :--- |
-| `Users` | `Id` (`Guid`, client-generated) | `UNIQUE (Domain, SamAccountName)` | — |
+| `Users` | `Id` (`Guid`, client-generated) | `UNIQUE (Domain, SamAccountName)`, `LockoutCount` | — |
 | `TotpEnrollments` | `Id` (`Guid`) | `LastUsedTimeStep` monotonic anti-replay | `UserId -> Users.Id` (Cascade) |
 | `PushDevices` | `Id` (`Guid`) | `PublicKeySpkiPem` (ECDSA >= P-256), `DeviceTokenHash` | `UserId -> Users.Id` (Cascade) |
 | `PushChallenges` | `Id` (`Guid`) | `(UserId, Status, ExpiresAtUtc)` | `UserId -> Users.Id` (Cascade) |
@@ -151,7 +151,11 @@ DomainGate/
 | `PolicyRules` | `Id` (`Guid`) | `(IsEnabled, Priority)` | — |
 | `AuditEvents` | `Id` (`long` identity) | `(TimestampUtc)`, `(Username, TimestampUtc)` | — |
 | `ConsumedDecisionTokens` | `Nonce` (`string[64]`) | `INDEX (ExpiresAtUtc)` (unique PK prevents restart/HA replay) | — |
-| `AdminAccounts` | `Id` (`Guid`) | `UNIQUE (Username)` | — |
+| `TrustedMachineSessions` | `Id` (`Guid`) | `UNIQUE (UserId, MachineName)`, `INDEX (TrustedUntilUtc)` | `UserId -> Users.Id` (Cascade) |
+| `AdminAccounts` | `Id` (`Guid`) | `UNIQUE (Username)`, `TotpKeyVersion` | — |
+| `AdminSessions` | `TokenHash` (`string[128]`) | `INDEX (AdminId)`, `INDEX (ExpiresAtUtc)` (SHA-256 opaque session tokens) | — |
+| `RateLimitEvents` | `Id` (`Guid`) | `INDEX (BucketKey, TimestampUtc)`, `INDEX (ExpiresAtUtc)` (shared cross-node limiter) | — |
+| `UserMachineLockouts` | `Id` (`Guid`) | `UNIQUE (UserId, MachineName)` (per-(user, machine) escalating lockout counter) | — |
 
 ---
 

@@ -56,7 +56,7 @@
           <RegistryValue Name="EnableForRdp" Type="integer" Value="1" />
           <RegistryValue Name="EnableForUac" Type="integer" Value="1" />
           <RegistryValue Name="FailOpenOnServerError" Type="integer" Value="0" />
-          <RegistryValue Name="AllowSafeModeBypass" Type="integer" Value="1" />
+          <RegistryValue Name="AllowSafeModeBypass" Type="integer" Value="0" />
           <RegistryValue Name="TimeoutMs" Type="integer" Value="8000" />
         </RegistryKey>
       </Component>

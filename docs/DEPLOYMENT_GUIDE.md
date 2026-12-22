@@ -253,6 +253,7 @@ Download and extract `DomainGateSetupWizard-1.5.4-win-x64.zip` from the latest G
      - Leave **Additional allowlisted provider GUIDs** empty unless explicitly authorizing hardware Smartcard/FIDO2 alongside DomainGate.
    - **Failure Mode and Safe Mode Recovery:**
      - Keep **Pilot only: allow login if Auth Server is unreachable** **UNCHECKED** (`Fail-Closed`) in production!
+     - Keep **Bypass third-party provider filter in Windows Safe Mode** **UNCHECKED** (`AllowSafeModeBypass=0`, the default) so DomainGate continues guarding Safe Mode logons. Use remote **WinRM** (`Invoke-Command`) from a management workstation for emergency recovery.
 
 3. **Deploy `DomainGateEndpoint-1.5.4-x64.msi` Across the Domain:**
    - Via **GPO Software Installation** (*Computer Configuration -> Policies -> Software Settings -> Software installation -> New -> Package* pointing to a DFS/UNC share holding `DomainGateEndpoint-1.5.4-x64.msi`), OR via **Intune / SCCM / PDQ**:
@@ -262,7 +263,7 @@ Download and extract `DomainGateSetupWizard-1.5.4-win-x64.zip` from the latest G
    - For fleets, **AD CS Machine mTLS certificates** eliminate per-machine API/HMAC key distribution; otherwise automate `Register-DomainGateMachine` during workstation onboarding.
 
 4. **Pair with Endpoint OS Hardening (Mandatory for Production):**
-   - Enable **BitLocker** + **UEFI/BIOS password** + **Windows LAPS** via GPO/Intune to protect against physical Safe Mode bypasses.
+   - Enable **BitLocker** and **Windows LAPS** via GPO/Intune, and keep `AllowSafeModeBypass=0` (default) so DomainGate still enforces MFA in Windows Safe Mode; use remote **WinRM** as the emergency recovery path.
    - Restrict **SMB (445)**, **WinRM (5985/5986)**, and **RDP (3389)** with Windows Firewall rules; use **RD Gateway / NPS** for NLA RDP until Phase 2 PKINIT is deployed.
 
 ---
@@ -276,14 +277,10 @@ Get-DomainGateStatus
 Test-DomainGateConnection
 ```
 
-### Emergency Uninstallation / Rollback (Remote WinRM or Safe Mode)
-If a workstation cannot reach the Auth Server or gets misconfigured in a lab:
+### Emergency Uninstallation / Rollback (Remote WinRM)
+If a workstation cannot reach the Auth Server or gets misconfigured in a lab, recover remotely via **WinRM** from an admin workstation:
 ```powershell
-# Remotely via WinRM from an admin workstation:
 Invoke-Command -ComputerName WKSTN-01 -FilePath .\deploy\scripts\Uninstall-DomainGateLab.ps1
-
-# Or locally after booting into Windows Safe Mode:
-powershell -ExecutionPolicy Bypass -File deploy\scripts\Uninstall-DomainGateLab.ps1
 ```
 This immediately unregisters the DomainGate Credential Provider & Filter CLSIDs and restores the built-in Windows Password Provider without rebooting.
 

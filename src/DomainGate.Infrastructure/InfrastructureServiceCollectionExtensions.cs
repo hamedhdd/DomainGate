@@ -30,7 +30,8 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
         services.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
         services.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
-        services.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
+        services.AddSingleton<IRateLimiter, EfRateLimiter>();
+        services.AddSingleton<IUserMachineFailureTracker, EfUserMachineFailureTracker>();
         services.AddSingleton<IPkinitCertificateIssuer, UnconfiguredPkinitCertificateIssuer>();
         services.AddSingleton<ISmsNotificationProvider, UnconfiguredSmsNotificationProvider>();
 

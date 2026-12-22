@@ -95,6 +95,20 @@ public interface IRateLimiter
     void Reset(string bucketKey);
 }
 
+public interface IUserMachineFailureTracker
+{
+    Task<bool> RecordMachineFailureAndCheckSprayAsync(
+        string machineName,
+        Guid userId,
+        DateTimeOffset utcNow,
+        int distinctUserThreshold,
+        TimeSpan window,
+        CancellationToken ct = default);
+    Task<int> GetUserMachineLockoutCountAsync(Guid userId, string machineName, CancellationToken ct = default);
+    Task<int> IncrementUserMachineLockoutCountAsync(Guid userId, string machineName, DateTimeOffset utcNow, CancellationToken ct = default);
+    Task ResetUserMachineLockoutCountAsync(Guid userId, string machineName, CancellationToken ct = default);
+}
+
 public interface IAuditLogger
 {
     Task WriteAsync(AuditEventEntry entry, CancellationToken ct = default);

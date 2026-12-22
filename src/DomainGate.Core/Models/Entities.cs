@@ -10,6 +10,7 @@ public sealed class UserAccount
     public bool IsBreakGlass { get; set; }
     public bool IsDisabled { get; set; }
     public int FailedAttempts { get; set; }
+    public int LockoutCount { get; set; }
     public DateTimeOffset? LockoutUntilUtc { get; set; }
     public AuthCompletionMode PreferredCompletionMode { get; set; } = AuthCompletionMode.PasswordValidated;
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
@@ -220,15 +221,45 @@ public sealed class AdminAccount
     public string AuthSource { get; set; } = "Local"; // Local | ActiveDirectory
     public bool IsActive { get; set; } = true;
     public int FailedAttempts { get; set; }
+    public int LockoutCount { get; set; }
     public DateTimeOffset? LockoutUntilUtc { get; set; }
 
     // Mandatory Admin TOTP MFA state
     public string? EncryptedTotpSecretBase64 { get; set; }
     public string? TotpNonceBase64 { get; set; }
     public string? TotpTagBase64 { get; set; }
+    public int TotpKeyVersion { get; set; } = 1;
     public bool IsMfaEnrolled { get; set; }
     public long TotpLastUsedTimeStep { get; set; } = -1;
 
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastLoginAtUtc { get; set; }
+}
+
+public sealed class AdminSession
+{
+    public string TokenHash { get; set; } = string.Empty;
+    public Guid AdminId { get; set; }
+    public string Username { get; set; } = string.Empty;
+    public string Role { get; set; } = "Operator";
+    public bool MfaVerified { get; set; }
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+    public DateTimeOffset LastActivityUtc { get; set; }
+}
+
+public sealed class RateLimitEvent
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string BucketKey { get; set; } = string.Empty;
+    public DateTimeOffset TimestampUtc { get; set; }
+    public DateTimeOffset ExpiresAtUtc { get; set; }
+}
+
+public sealed class UserMachineLockout
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid UserId { get; set; }
+    public string MachineName { get; set; } = string.Empty;
+    public int LockoutCount { get; set; }
+    public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }

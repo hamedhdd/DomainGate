@@ -34,7 +34,7 @@
       </presentation>
       <presentation id="ResilienceAndRecovery">
         <checkBox refId="FailOpenOnServerError" defaultChecked="false">Pilot only: allow login if Auth Server is unreachable (NOT recommended for production)</checkBox>
-        <checkBox refId="AllowSafeModeBypass" defaultChecked="true">Bypass third-party provider filter in Windows Safe Mode</checkBox>
+        <checkBox refId="AllowSafeModeBypass" defaultChecked="false">Bypass third-party provider filter in Windows Safe Mode</checkBox>
       </presentation>
     </presentationTable>
   </resources>

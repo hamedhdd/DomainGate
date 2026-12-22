@@ -5,6 +5,8 @@ using System.Text;
 using System.Text.Json;
 using DomainGate.Core.Crypto;
 using DomainGate.Core.Models;
+using DomainGate.Core.Services;
+using DomainGate.Infrastructure.Persistence;
 using DomainGate.Infrastructure.Services;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -1226,6 +1228,158 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
                 Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.Include(db.Users, u => u.TotpEnrollments),
                 u => u.SamAccountName == "administrator");
             Assert.Equal(currentStep, admUser.TotpEnrollments.First().LastUsedTimeStep);
+        }
+    }
+
+    [Fact]
+    public async Task V203SecurityFixes_StaleAdTotp_KeyVersionDecrypt_DbSessions_EscalatingLockout_And_MachineSpray()
+    {
+        // 1. Stale AD admin TOTP secret rejected after user TOTP revocation + DB-backed AdminSessionStore persistence
+        await using var adFactory = _factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("DomainGate:AdAdminAuth:Enabled", "true");
+            b.UseSetting("DomainGate:AdAdminAuth:SuperAdminGroup", "CN=Domain Admins,CN=Users,DC=corp,DC=local");
+        });
+        using var adClient = adFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        string admSecret;
+        using (var scope = adFactory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var admUser = await enroll.EnsureUserAsync("CORP", "administrator", "Administrator");
+            var prov = await enroll.BeginTotpEnrollmentAsync(admUser.Id, "Admin Phone", "DomainGate", autoConfirm: true);
+            admSecret = prov.Base32Secret;
+        }
+
+        // Log in with password -> creates AdminAccount & DB-backed pre-MFA AdminSession
+        Assert.Equal(HttpStatusCode.OK, (await adClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "administrator", password = "AdAdminPass!2026" })).StatusCode);
+
+        // Verify AdminSession is persisted in the DB (accessible from a brand-new AdminSessionStore instance)
+        using (var scope = adFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGate.Infrastructure.Persistence.DomainGateDbContext>();
+            var rows = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(db.AdminSessions);
+            Assert.NotEmpty(rows);
+        }
+
+        // Revoke user's TOTP enrollment in DB, then try old TOTP code on /api/v1/admin/login/mfa -> must return 401 and wipe copied secret
+        using (var scope = adFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGate.Infrastructure.Persistence.DomainGateDbContext>();
+            var admUser = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(
+                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.Include(db.Users, u => u.TotpEnrollments),
+                u => u.SamAccountName == "administrator");
+            foreach (var t in admUser.TotpEnrollments) t.IsActive = false;
+            await db.SaveChangesAsync();
+        }
+
+        var totpAlgo = new TotpAlgorithm();
+        string codeNow = totpAlgo.ComputeCode(totpAlgo.DecodeBase32(admSecret), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        using (var mfaReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/login/mfa") { Content = JsonContent.Create(new { code = codeNow }) })
+        {
+            mfaReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var mfaResp = await adClient.SendAsync(mfaReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, mfaResp.StatusCode);
+        }
+
+        using (var scope = adFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGate.Infrastructure.Persistence.DomainGateDbContext>();
+            var admAcct = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.AdminAccounts, a => a.Username == "administrator");
+            Assert.False(admAcct.IsMfaEnrolled);
+            Assert.Null(admAcct.EncryptedTotpSecretBase64);
+        }
+
+        // 2. CryptographicException on corrupted/mismatched admin TOTP secret returns 401 (never 500)
+        using var localClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        Assert.Equal(HttpStatusCode.OK, (await localClient.PostAsJsonAsync("/api/v1/admin/login", new { username = "secadmin", password = "StrongTestAdmin!2026" })).StatusCode);
+        using (var enrollReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/mfa/enroll"))
+        {
+            enrollReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await localClient.SendAsync(enrollReq)).StatusCode);
+        }
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var localAdmin = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.AdminAccounts, a => a.Username == "secadmin");
+            localAdmin.TotpTagBase64 = Convert.ToBase64String(new byte[16]); // corrupt tag to force CryptographicException
+            await db.SaveChangesAsync();
+        }
+        using (var badDecryptReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/mfa/confirm") { Content = JsonContent.Create(new { code = "123456" }) })
+        {
+            badDecryptReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var resp = await localClient.SendAsync(badDecryptReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
+        }
+
+        // 3. Escalating lockout (5m -> 10m -> 20m + RepeatedLockout) & per-(user, machine) isolation + machine spray quarantine
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            var u = await enroll.EnsureUserAsync("CORP", "escalateuser", "Escalate User");
+            var prov = await enroll.BeginTotpEnrollmentAsync(u.Id, "Phone", "DomainGate", autoConfirm: true);
+
+            // Lockout #1 on WS-ESC-1 -> 5m (300s)
+            for (int i = 0; i < 5; i++)
+            {
+                var r = await orch.VerifyFactorAsync(new MfaVerificationRequest("CORP", "escalateuser", MfaFactorType.Totp, "000000", "WS-ESC-1", "10.0.0.10", LogonScenario.InteractiveLogon, "c1"));
+                Assert.False(r.Succeeded);
+                if (i < 4) Assert.Contains("5-minute lockout", r.Message);
+                else Assert.Equal(300, r.LockoutRemainingSeconds);
+            }
+
+            // Clear LockoutUntilUtc to simulate 5m elapsed; LockoutCount stays 1 -> next warning says 10-minute lockout, Lockout #2 = 600s
+            u.LockoutUntilUtc = null;
+            await db.SaveChangesAsync();
+            for (int i = 0; i < 5; i++)
+            {
+                var r = await orch.VerifyFactorAsync(new MfaVerificationRequest("CORP", "escalateuser", MfaFactorType.Totp, "000000", "WS-ESC-1", "10.0.0.10", LogonScenario.InteractiveLogon, "c2"));
+                if (i < 4) Assert.Contains("10-minute lockout", r.Message);
+                else Assert.Equal(600, r.LockoutRemainingSeconds);
+            }
+
+            // Lockout #3 on WS-ESC-1 -> 20m (1200s) and RepeatedLockout audit event
+            var rl = scope.ServiceProvider.GetRequiredService<DomainGate.Core.Interfaces.IRateLimiter>();
+            rl.Reset("verify:CORP\\escalateuser");
+            rl.Reset("verify-machine:WS-ESC-1");
+            u.LockoutUntilUtc = null;
+            await db.SaveChangesAsync();
+            for (int i = 0; i < 5; i++)
+            {
+                var r = await orch.VerifyFactorAsync(new MfaVerificationRequest("CORP", "escalateuser", MfaFactorType.Totp, "000000", "WS-ESC-1", "10.0.0.10", LogonScenario.InteractiveLogon, "c3"));
+                if (i == 4) Assert.Equal(1200, r.LockoutRemainingSeconds);
+            }
+            Assert.True(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(
+                db.AuditEvents, e => e.Username == "escalateuser" && e.Outcome == "RepeatedLockout"));
+
+            // Different workstation WS-ESC-2 starts at 5-minute lockout (not escalated by WS-ESC-1)
+            u.LockoutUntilUtc = null;
+            await db.SaveChangesAsync();
+            var otherWs = await orch.VerifyFactorAsync(new MfaVerificationRequest("CORP", "escalateuser", MfaFactorType.Totp, "000000", "WS-ESC-2", "10.0.0.11", LogonScenario.InteractiveLogon, "c4"));
+            Assert.Contains("5-minute lockout", otherWs.Message);
+
+            // Successful verification resets LockoutCount to 0
+            string validCode = totpAlgo.ComputeCode(totpAlgo.DecodeBase32(prov.Base32Secret), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+            var okRes = await orch.VerifyFactorAsync(new MfaVerificationRequest("CORP", "escalateuser", MfaFactorType.Totp, validCode, "WS-ESC-1", "10.0.0.10", LogonScenario.InteractiveLogon, "c5"));
+            Assert.True(okRes.Succeeded);
+            Assert.Equal(0, u.LockoutCount);
+
+            // Machine spray detection: 15 distinct failing users on SPRAY-WS -> quarantines machine and suppresses 15th user's FailedAttempts
+            var machineReg = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            await machineReg.RegisterOrRotateMachineAsync("CORP", "SPRAY-WS", null);
+            UserAccount? lastSprayUser = null;
+            for (int idx = 1; idx <= 15; idx++)
+            {
+                var su = await enroll.EnsureUserAsync("CORP", $"spray{idx}", $"Spray {idx}");
+                await enroll.BeginTotpEnrollmentAsync(su.Id, "Phone", "DomainGate", autoConfirm: true);
+                await orch.VerifyFactorAsync(new MfaVerificationRequest("CORP", $"spray{idx}", MfaFactorType.Totp, "000000", "SPRAY-WS", "10.0.0.99", LogonScenario.InteractiveLogon, $"sp{idx}"));
+                lastSprayUser = su;
+            }
+            Assert.Equal(0, lastSprayUser!.FailedAttempts);
+            var sprayMach = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.MachineName == "SPRAY-WS");
+            Assert.False(sprayMach.IsActive);
         }
     }
 }

@@ -19,6 +19,9 @@ public sealed class DomainGateDbContext : DbContext
     public DbSet<ConsumedDecisionToken> ConsumedDecisionTokens => Set<ConsumedDecisionToken>();
     public DbSet<TrustedMachineSession> TrustedMachineSessions => Set<TrustedMachineSession>();
     public DbSet<AdminAccount> AdminAccounts => Set<AdminAccount>();
+    public DbSet<AdminSession> AdminSessions => Set<AdminSession>();
+    public DbSet<RateLimitEvent> RateLimitEvents => Set<RateLimitEvent>();
+    public DbSet<UserMachineLockout> UserMachineLockouts => Set<UserMachineLockout>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -149,6 +152,33 @@ public sealed class DomainGateDbContext : DbContext
             e.Property(x => x.Id).ValueGeneratedNever();
             e.Property(x => x.Username).HasMaxLength(128).IsRequired();
             e.HasIndex(x => x.Username).IsUnique();
+        });
+
+        modelBuilder.Entity<AdminSession>(e =>
+        {
+            e.HasKey(x => x.TokenHash);
+            e.Property(x => x.TokenHash).HasMaxLength(128).ValueGeneratedNever();
+            e.Property(x => x.Username).HasMaxLength(128).IsRequired();
+            e.Property(x => x.Role).HasMaxLength(32).IsRequired();
+            e.HasIndex(x => x.AdminId);
+            e.HasIndex(x => x.ExpiresAtUtc);
+        });
+
+        modelBuilder.Entity<RateLimitEvent>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedNever();
+            e.Property(x => x.BucketKey).HasMaxLength(256).IsRequired();
+            e.HasIndex(x => new { x.BucketKey, x.TimestampUtc });
+            e.HasIndex(x => x.ExpiresAtUtc);
+        });
+
+        modelBuilder.Entity<UserMachineLockout>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedNever();
+            e.Property(x => x.MachineName).HasMaxLength(128).IsRequired();
+            e.HasIndex(x => new { x.UserId, x.MachineName }).IsUnique();
         });
 
         // SQLite does not support native DateTimeOffset comparisons/ordering; store UTC timestamps as Unix ms integers on SQLite.

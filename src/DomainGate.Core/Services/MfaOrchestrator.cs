@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
@@ -11,7 +12,10 @@ namespace DomainGate.Core.Services;
 public sealed class MfaOrchestrator
 {
     private const int MaxConsecutiveFailures = 5;
-    private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(5);
+    private const int MachineSprayDistinctUserThreshold = 15;
+    private static readonly TimeSpan BaseLockoutDuration = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan MaxLockoutDuration = TimeSpan.FromHours(4);
+    private static readonly TimeSpan MachineSprayWindow = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan PushLifetime = TimeSpan.FromSeconds(60);
 
     private readonly IUserRepository _users;
@@ -25,6 +29,8 @@ public sealed class MfaOrchestrator
     private readonly IDomainCanonicalizer _domainCanonicalizer;
     private readonly ITrustedMachineSessionRepository? _trustedSessions;
     private readonly IPolicyEngine? _policyEngine;
+    private readonly IMachineRepository? _machines;
+    private readonly IUserMachineFailureTracker _failureTracker;
 
     public MfaOrchestrator(
         IUserRepository users,
@@ -37,7 +43,9 @@ public sealed class MfaOrchestrator
         TimeProvider? timeProvider = null,
         IDomainCanonicalizer? domainCanonicalizer = null,
         ITrustedMachineSessionRepository? trustedSessions = null,
-        IPolicyEngine? policyEngine = null)
+        IPolicyEngine? policyEngine = null,
+        IMachineRepository? machines = null,
+        IUserMachineFailureTracker? failureTracker = null)
     {
         _users = users;
         _pushChallenges = pushChallenges;
@@ -50,6 +58,26 @@ public sealed class MfaOrchestrator
         _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
         _trustedSessions = trustedSessions;
         _policyEngine = policyEngine;
+        _machines = machines;
+        _failureTracker = failureTracker ?? new InMemoryUserMachineFailureTracker();
+    }
+
+    private static TimeSpan ComputeLockoutDuration(int lockoutCount)
+    {
+        int shift = Math.Clamp(lockoutCount, 0, 10);
+        double minutes = Math.Min(MaxLockoutDuration.TotalMinutes, BaseLockoutDuration.TotalMinutes * Math.Pow(2, shift));
+        return TimeSpan.FromMinutes(minutes);
+    }
+
+    private static string FormatLockoutDurationLabel(TimeSpan duration)
+    {
+        int totalMinutes = Math.Max(1, (int)Math.Round(duration.TotalMinutes));
+        if (totalMinutes >= 60 && totalMinutes % 60 == 0)
+        {
+            int hours = totalMinutes / 60;
+            return $"{hours}-hour";
+        }
+        return $"{totalMinutes}-minute";
     }
 
     private static string FormatWaitDuration(int totalSeconds)
@@ -105,9 +133,11 @@ public sealed class MfaOrchestrator
         if (result.Succeeded)
         {
             user.FailedAttempts = 0;
+            user.LockoutCount = 0;
             user.LockoutUntilUtc = null;
             user.LastAuthenticatedAtUtc = now;
             await _users.SaveChangesAsync(ct);
+            await _failureTracker.ResetUserMachineLockoutCountAsync(user.Id, machine, ct);
 
             var (token, exp) = _decisionTokens.IssueDecisionToken(domain, username, request.MachineName, request.Scenario, request.Factor);
             await WriteAuditAsync(request, "MfaVerify", "Succeeded", request.Factor.ToString(), result.Message, ct);
@@ -115,28 +145,58 @@ public sealed class MfaOrchestrator
             return result with { DecisionToken = token, DecisionExpiresUtc = exp };
         }
 
+        // Cross-user machine spray detection: if >= 15 distinct users fail on this machine within 10 minutes,
+        // stop counting this machine's failures toward user lockouts, alert SIEM, and quarantine the machine.
+        bool isMachineSpraying = await _failureTracker.RecordMachineFailureAndCheckSprayAsync(
+            machine, user.Id, now, MachineSprayDistinctUserThreshold, MachineSprayWindow, ct);
+        if (isMachineSpraying)
+        {
+            if (_machines is not null)
+            {
+                var regMachine = await _machines.FindByNameAsync(domain, machine, ct);
+                if (regMachine is not null && regMachine.IsActive)
+                {
+                    regMachine.IsActive = false;
+                    await _machines.SaveChangesAsync(ct);
+                }
+            }
+
+            await WriteAuditAsync(request, "SecurityAlert_MachineSprayDetected", "MachineQuarantined", request.Factor.ToString(),
+                $"Machine '{machine}' exceeded {MachineSprayDistinctUserThreshold} distinct failing users in {MachineSprayWindow.TotalMinutes}m; suppressed user lockout and quarantined machine.", ct);
+            return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode,
+                "Verification failed. Machine activity has been flagged for review.");
+        }
+
+        int pairLockoutCount = await _failureTracker.GetUserMachineLockoutCountAsync(user.Id, machine, ct);
         user.FailedAttempts++;
         bool lockedNow = user.FailedAttempts >= MaxConsecutiveFailures;
         int remaining = Math.Max(0, MaxConsecutiveFailures - user.FailedAttempts);
         int? lockSecs = null;
         string failMsg;
+        string auditOutcome;
         if (lockedNow)
         {
-            user.LockoutUntilUtc = now.Add(LockoutDuration);
+            var lockoutSpan = ComputeLockoutDuration(pairLockoutCount);
+            int newPairLockoutCount = await _failureTracker.IncrementUserMachineLockoutCountAsync(user.Id, machine, now, ct);
+            user.LockoutCount = Math.Max(user.LockoutCount, newPairLockoutCount);
+            user.LockoutUntilUtc = now.Add(lockoutSpan);
             user.FailedAttempts = 0;
-            lockSecs = (int)LockoutDuration.TotalSeconds;
+            lockSecs = (int)lockoutSpan.TotalSeconds;
             failMsg = $"Too many failed attempts. Account locked for {FormatWaitDuration(lockSecs.Value)}.";
+            auditOutcome = newPairLockoutCount >= 3 ? "RepeatedLockout" : "LockedOut";
             if (_trustedSessions is not null)
                 await _trustedSessions.RevokeForUserAsync(user.Id, ct);
         }
         else
         {
-            failMsg = $"Invalid code. {remaining} {(remaining == 1 ? "try" : "tries")} remaining before 5-minute lockout.";
+            var nextLockoutSpan = ComputeLockoutDuration(pairLockoutCount);
+            failMsg = $"Invalid code. {remaining} {(remaining == 1 ? "try" : "tries")} remaining before {FormatLockoutDurationLabel(nextLockoutSpan)} lockout.";
+            auditOutcome = "Failed";
         }
         await _users.SaveChangesAsync(ct);
 
-        await WriteAuditAsync(request, "MfaVerify", lockedNow ? "LockedOut" : "Failed", request.Factor.ToString(),
-            lockedNow ? $"Account locked for {LockoutDuration.TotalMinutes}m after {MaxConsecutiveFailures} failures." : $"Factor verification rejected ({remaining} tries remaining).", ct);
+        await WriteAuditAsync(request, "MfaVerify", auditOutcome, request.Factor.ToString(),
+            lockedNow ? $"Account locked for {FormatWaitDuration(lockSecs!.Value)} after {MaxConsecutiveFailures} failures (lockout #{user.LockoutCount})." : $"Factor verification rejected ({remaining} tries remaining).", ct);
         return new MfaVerificationResult(false, request.Factor, user.PreferredCompletionMode, failMsg, null, null, remaining, lockSecs);
     }
 
@@ -398,4 +458,35 @@ public sealed class MfaOrchestrator
             req.Scenario,
             factor,
             detail), ct);
+}
+
+internal sealed class InMemoryUserMachineFailureTracker : IUserMachineFailureTracker
+{
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<Guid, DateTimeOffset>> _machineFailures = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<(Guid UserId, string Machine), int> _pairLockouts = new();
+
+    public Task<bool> RecordMachineFailureAndCheckSprayAsync(
+        string machineName, Guid userId, DateTimeOffset utcNow, int distinctUserThreshold, TimeSpan window, CancellationToken ct = default)
+    {
+        var map = _machineFailures.GetOrAdd(machineName, _ => new ConcurrentDictionary<Guid, DateTimeOffset>());
+        map[userId] = utcNow;
+        var cutoff = utcNow - window;
+        foreach (var kv in map)
+        {
+            if (kv.Value <= cutoff) map.TryRemove(kv.Key, out _);
+        }
+        return Task.FromResult(map.Count >= distinctUserThreshold);
+    }
+
+    public Task<int> GetUserMachineLockoutCountAsync(Guid userId, string machineName, CancellationToken ct = default) =>
+        Task.FromResult(_pairLockouts.GetValueOrDefault((userId, machineName), 0));
+
+    public Task<int> IncrementUserMachineLockoutCountAsync(Guid userId, string machineName, DateTimeOffset utcNow, CancellationToken ct = default) =>
+        Task.FromResult(_pairLockouts.AddOrUpdate((userId, machineName), 1, (_, c) => c + 1));
+
+    public Task ResetUserMachineLockoutCountAsync(Guid userId, string machineName, CancellationToken ct = default)
+    {
+        _pairLockouts.TryRemove((userId, machineName), out _);
+        return Task.CompletedTask;
+    }
 }

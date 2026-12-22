@@ -1,7 +1,7 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using DomainGate.Core.Models;
 using DomainGate.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 
@@ -16,8 +16,8 @@ public sealed record AdminSessionInfo(
     DateTimeOffset LastActivityUtc);
 
 /// <summary>
-/// Server-managed opaque session tokens with SHA-256 storage, MFA verification state,
-/// rotation on privilege/MFA step-up, absolute & idle expiry, and immediate revocation.
+/// Database-backed opaque session tokens with SHA-256 hash storage, MFA verification state,
+/// rotation on privilege/MFA step-up, absolute & idle expiry, and immediate revocation across servers.
 /// </summary>
 public sealed class AdminSessionStore
 {
@@ -26,11 +26,12 @@ public sealed class AdminSessionStore
     private static readonly TimeSpan PreMfaLifetime = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(30);
 
-    private readonly ConcurrentDictionary<string, AdminSessionInfo> _sessions = new(StringComparer.Ordinal);
+    private readonly IServiceScopeFactory _scopeFactory;
     private readonly TimeProvider _timeProvider;
 
-    public AdminSessionStore(TimeProvider? timeProvider = null)
+    public AdminSessionStore(IServiceScopeFactory scopeFactory, TimeProvider? timeProvider = null)
     {
+        _scopeFactory = scopeFactory;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
@@ -41,8 +42,26 @@ public sealed class AdminSessionStore
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
         string hash = HashToken(rawToken);
         var exp = now.Add(mfaVerified ? FullSessionLifetime : PreMfaLifetime);
+        var idleCutoff = now - IdleTimeout;
 
-        _sessions[hash] = new AdminSessionInfo(adminId, username, role, mfaVerified, exp, now);
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+
+        var expired = db.AdminSessions.Where(s => s.ExpiresAtUtc <= now || s.LastActivityUtc < idleCutoff);
+        db.AdminSessions.RemoveRange(expired);
+
+        db.AdminSessions.Add(new AdminSession
+        {
+            TokenHash = hash,
+            AdminId = adminId,
+            Username = username,
+            Role = role,
+            MfaVerified = mfaVerified,
+            ExpiresAtUtc = exp,
+            LastActivityUtc = now
+        });
+        db.SaveChanges();
+
         return rawToken;
     }
 
@@ -65,19 +84,32 @@ public sealed class AdminSessionStore
             return null;
 
         string hash = HashToken(rawToken);
-        if (!_sessions.TryGetValue(hash, out var session))
+        var now = _timeProvider.GetUtcNow();
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+
+        var session = db.AdminSessions.FirstOrDefault(s => s.TokenHash == hash);
+        if (session is null)
             return null;
 
-        var now = _timeProvider.GetUtcNow();
         if (now >= session.ExpiresAtUtc || (now - session.LastActivityUtc) > IdleTimeout)
         {
-            _sessions.TryRemove(hash, out _);
+            db.AdminSessions.Remove(session);
+            db.SaveChanges();
             return null;
         }
 
-        var updated = session with { LastActivityUtc = now };
-        _sessions[hash] = updated;
-        return updated;
+        session.LastActivityUtc = now;
+        db.SaveChanges();
+
+        return new AdminSessionInfo(
+            session.AdminId,
+            session.Username,
+            session.Role,
+            session.MfaVerified,
+            session.ExpiresAtUtc,
+            session.LastActivityUtc);
     }
 
     public void Revoke(string? rawToken)
@@ -85,15 +117,26 @@ public sealed class AdminSessionStore
         if (string.IsNullOrWhiteSpace(rawToken))
             return;
 
-        _sessions.TryRemove(HashToken(rawToken), out _);
+        string hash = HashToken(rawToken);
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+        var session = db.AdminSessions.FirstOrDefault(s => s.TokenHash == hash);
+        if (session is not null)
+        {
+            db.AdminSessions.Remove(session);
+            db.SaveChanges();
+        }
     }
 
     public void RevokeAllForAdmin(Guid adminId)
     {
-        foreach (var kv in _sessions)
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+        var sessions = db.AdminSessions.Where(s => s.AdminId == adminId).ToList();
+        if (sessions.Count > 0)
         {
-            if (kv.Value.AdminId == adminId)
-                _sessions.TryRemove(kv.Key, out _);
+            db.AdminSessions.RemoveRange(sessions);
+            db.SaveChanges();
         }
     }
 
@@ -173,7 +216,11 @@ public sealed class AdminNetworkAllowlistMiddleware
     private readonly RequestDelegate _next;
     private readonly List<IPNetwork> _allowedNetworks = [];
 
-    public AdminNetworkAllowlistMiddleware(RequestDelegate next, IConfiguration configuration, ILogger<AdminNetworkAllowlistMiddleware> logger)
+    public AdminNetworkAllowlistMiddleware(
+        RequestDelegate next,
+        IConfiguration configuration,
+        IHostEnvironment environment,
+        ILogger<AdminNetworkAllowlistMiddleware> logger)
     {
         _next = next;
         var raw = configuration.GetSection("DomainGate:AdminAllowedCidrs").Get<string[]>();
@@ -204,6 +251,11 @@ public sealed class AdminNetworkAllowlistMiddleware
                 throw new InvalidOperationException(
                     $"Invalid DomainGate:AdminAllowedCidrs configuration (bad entries: {string.Join(", ", invalidEntries)}). Refusing to start fail-open; fix CIDR syntax or remove the setting.");
             }
+        }
+        else if (environment.IsProduction())
+        {
+            logger.LogWarning(
+                "SECURITY WARNING: DomainGate:AdminAllowedCidrs is empty in Production. The Admin Console API (/api/v1/admin/*) is reachable from any network that can connect to this server. Configure DomainGate:AdminAllowedCidrs to restrict management access.");
         }
     }
 

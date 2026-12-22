@@ -152,9 +152,10 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
    Get-DomainGateStatus
    Test-DomainGateConnection
    ```
-5. **Emergency Rollback (Safe Mode or Remote WinRM):**
+5. **Emergency Rollback (Remote WinRM):**
+   `AllowSafeModeBypass` defaults to `0` (disabled) so Windows Safe Mode stays guarded by DomainGate; use remote **WinRM** (`Invoke-Command`) for emergency recovery:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File deploy\scripts\Uninstall-DomainGateLab.ps1
+   Invoke-Command -ComputerName WKSTN-01 -FilePath .\deploy\scripts\Uninstall-DomainGateLab.ps1
    ```
 
 ---

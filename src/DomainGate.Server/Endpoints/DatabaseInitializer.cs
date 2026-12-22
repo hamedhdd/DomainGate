@@ -178,6 +178,7 @@ public static class DatabaseInitializer
             await EnsureColumnAsync("Users", "TemporaryBypassRemainingUses", "INTEGER NULL");
             await EnsureColumnAsync("Users", "TemporaryBypassReason", "TEXT NULL");
             await EnsureColumnAsync("Users", "TemporaryBypassGrantedBy", "TEXT NULL");
+            await EnsureColumnAsync("Users", "LockoutCount", "INTEGER NOT NULL DEFAULT 0");
             await EnsureColumnAsync("RegisteredMachines", "ApprovalStatus", "TEXT NOT NULL DEFAULT 'Approved'");
             await EnsureColumnAsync("RegisteredMachines", "EnrollmentRequestedFromIp", "TEXT NULL");
             await EnsureColumnAsync("RegisteredMachines", "EnrollmentPickupTokenHash", "TEXT NULL");
@@ -186,6 +187,7 @@ public static class DatabaseInitializer
             await EnsureColumnAsync("RegisteredMachines", "PendingApiKeyNonce", "TEXT NULL");
             await EnsureColumnAsync("RegisteredMachines", "PendingApiKeyTag", "TEXT NULL");
             await EnsureColumnAsync("AdminAccounts", "AuthSource", "TEXT NOT NULL DEFAULT 'Local'");
+            await EnsureColumnAsync("AdminAccounts", "TotpKeyVersion", "INTEGER NOT NULL DEFAULT 1");
 
             using (var createTrusted = conn.CreateCommand())
             {
@@ -201,6 +203,36 @@ public static class DatabaseInitializer
                     );
                     CREATE UNIQUE INDEX IF NOT EXISTS "IX_TrustedMachineSessions_UserId_MachineName" ON "TrustedMachineSessions" ("UserId", "MachineName");
                     CREATE INDEX IF NOT EXISTS "IX_TrustedMachineSessions_TrustedUntilUtc" ON "TrustedMachineSessions" ("TrustedUntilUtc");
+
+                    CREATE TABLE IF NOT EXISTS "AdminSessions" (
+                        "TokenHash" TEXT NOT NULL CONSTRAINT "PK_AdminSessions" PRIMARY KEY,
+                        "AdminId" TEXT NOT NULL,
+                        "Username" TEXT NOT NULL,
+                        "Role" TEXT NOT NULL,
+                        "MfaVerified" INTEGER NOT NULL,
+                        "ExpiresAtUtc" INTEGER NOT NULL,
+                        "LastActivityUtc" INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS "IX_AdminSessions_AdminId" ON "AdminSessions" ("AdminId");
+                    CREATE INDEX IF NOT EXISTS "IX_AdminSessions_ExpiresAtUtc" ON "AdminSessions" ("ExpiresAtUtc");
+
+                    CREATE TABLE IF NOT EXISTS "RateLimitEvents" (
+                        "Id" TEXT NOT NULL CONSTRAINT "PK_RateLimitEvents" PRIMARY KEY,
+                        "BucketKey" TEXT NOT NULL,
+                        "TimestampUtc" INTEGER NOT NULL,
+                        "ExpiresAtUtc" INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS "IX_RateLimitEvents_BucketKey_TimestampUtc" ON "RateLimitEvents" ("BucketKey", "TimestampUtc");
+                    CREATE INDEX IF NOT EXISTS "IX_RateLimitEvents_ExpiresAtUtc" ON "RateLimitEvents" ("ExpiresAtUtc");
+
+                    CREATE TABLE IF NOT EXISTS "UserMachineLockouts" (
+                        "Id" TEXT NOT NULL CONSTRAINT "PK_UserMachineLockouts" PRIMARY KEY,
+                        "UserId" TEXT NOT NULL,
+                        "MachineName" TEXT NOT NULL,
+                        "LockoutCount" INTEGER NOT NULL DEFAULT 0,
+                        "UpdatedAtUtc" INTEGER NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS "IX_UserMachineLockouts_UserId_MachineName" ON "UserMachineLockouts" ("UserId", "MachineName");
                     """;
                 await createTrusted.ExecuteNonQueryAsync();
             }

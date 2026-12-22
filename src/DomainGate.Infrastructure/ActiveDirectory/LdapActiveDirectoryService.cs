@@ -399,13 +399,13 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
                 conn.SessionOptions.Signing = true;
                 conn.SessionOptions.Sealing = true;
                 conn.AuthType = AuthType.Kerberos;
-                conn.Credential = new NetworkCredential(username.Trim(), password, _options.DefaultDomain);
+                conn.Credential = new NetworkCredential(username.Trim(), password, effectiveDomain);
             }
             else
             {
                 conn.SessionOptions.SecureSocketLayer = true;
                 conn.AuthType = AuthType.Negotiate;
-                conn.Credential = new NetworkCredential(username.Trim(), password, _options.DefaultDomain);
+                conn.Credential = new NetworkCredential(username.Trim(), password, effectiveDomain);
             }
 
             try

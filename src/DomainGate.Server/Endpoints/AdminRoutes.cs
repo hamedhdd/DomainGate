@@ -96,47 +96,63 @@ public static class AdminRoutes
                 }
 
                 bool adCredOk = await adService.ValidateCredentialsAsync(adDomain, adSam, body.Password ?? string.Empty, ct);
+                // Always perform ResolveUserAsync even when adCredOk is false to avoid a timing oracle
+                // between "valid AD password with no admin role" and "invalid AD password".
+                var adUser = await adService.ResolveUserAsync(adDomain, adSam, ct);
                 if (adCredOk)
                 {
-                    var adUser = await adService.ResolveUserAsync(adDomain, adSam, ct);
                     string? mappedRole = adUser is not null && adUser.IsEnabled
                         ? ResolveAdAdminRole(adUser, adAdminAuth)
                         : null;
 
                     if (mappedRole is not null)
                     {
-                        if (admin is null)
+                        if (admin is null || !admin.IsMfaEnrolled)
                         {
-                            // SECURITY: Never allow password-only first-time admin TOTP enrollment (anti-TOFU).
+                            // SECURITY: Never allow password-only first-time (or post-revocation) admin TOTP enrollment (anti-TOFU).
                             // Require an already-confirmed DomainGate user TOTP (reused as the admin second factor)
                             // or prior provisioning by an existing SuperAdmin.
-                            var dgUser = await users.FindByDomainUserAsync(adOptions.DefaultDomain, adSam, ct);
+                            var dgUser = await users.FindByDomainUserAsync(adDomain, adSam, ct);
                             var confirmedTotp = dgUser?.TotpEnrollments.FirstOrDefault(t => t.IsActive && t.IsConfirmed);
                             if (confirmedTotp is null)
                             {
                                 await audit.WriteAsync(new AuditEventEntry(
                                     http.Items["CorrelationId"]?.ToString() ?? "-", "AdminLogin", "DeniedNoMfa",
                                     "ADMIN", normUser, "CONSOLE", ip, LogonScenario.Unknown, null,
-                                    "Blocked first-time AD admin login: no confirmed DomainGate user TOTP enrolled (anti-TOFU)."), ct);
+                                    "Blocked AD admin login: no confirmed DomainGate user TOTP enrolled (anti-TOFU)."), ct);
                                 return Results.Problem(
                                     "AD administrator accounts must already have a confirmed DomainGate 2FA authenticator enrolled before signing in to the Admin Console.",
                                     statusCode: StatusCodes.Status403Forbidden);
                             }
 
-                            admin = new AdminAccount
+                            if (admin is null)
                             {
-                                Username = normUser,
-                                PasswordHash = "AD_MANAGED",
-                                Role = mappedRole,
-                                AuthSource = "ActiveDirectory",
-                                IsActive = true,
-                                IsMfaEnrolled = true,
-                                EncryptedTotpSecretBase64 = confirmedTotp.EncryptedSecretBase64,
-                                TotpNonceBase64 = confirmedTotp.NonceBase64,
-                                TotpTagBase64 = confirmedTotp.TagBase64,
-                                TotpLastUsedTimeStep = confirmedTotp.LastUsedTimeStep
-                            };
-                            db.AdminAccounts.Add(admin);
+                                admin = new AdminAccount
+                                {
+                                    Username = normUser,
+                                    PasswordHash = "AD_MANAGED",
+                                    Role = mappedRole,
+                                    AuthSource = "ActiveDirectory",
+                                    IsActive = true,
+                                    IsMfaEnrolled = true,
+                                    EncryptedTotpSecretBase64 = confirmedTotp.EncryptedSecretBase64,
+                                    TotpNonceBase64 = confirmedTotp.NonceBase64,
+                                    TotpTagBase64 = confirmedTotp.TagBase64,
+                                    TotpKeyVersion = confirmedTotp.KeyVersion,
+                                    TotpLastUsedTimeStep = confirmedTotp.LastUsedTimeStep
+                                };
+                                db.AdminAccounts.Add(admin);
+                            }
+                            else
+                            {
+                                admin.Role = mappedRole;
+                                admin.IsMfaEnrolled = true;
+                                admin.EncryptedTotpSecretBase64 = confirmedTotp.EncryptedSecretBase64;
+                                admin.TotpNonceBase64 = confirmedTotp.NonceBase64;
+                                admin.TotpTagBase64 = confirmedTotp.TagBase64;
+                                admin.TotpKeyVersion = confirmedTotp.KeyVersion;
+                                admin.TotpLastUsedTimeStep = Math.Max(admin.TotpLastUsedTimeStep, confirmedTotp.LastUsedTimeStep);
+                            }
                             await db.SaveChangesAsync(ct);
                         }
                         else if (!admin.Role.Equals(mappedRole, StringComparison.OrdinalIgnoreCase))
@@ -246,6 +262,7 @@ public static class AdminRoutes
                 admin.EncryptedTotpSecretBase64 = enc.CiphertextBase64;
                 admin.TotpNonceBase64 = enc.NonceBase64;
                 admin.TotpTagBase64 = enc.TagBase64;
+                admin.TotpKeyVersion = enc.KeyVersion;
                 await db.SaveChangesAsync(ct);
 
                 string uri = $"otpauth://totp/DomainGate-Admin:{Uri.EscapeDataString(admin.Username)}?secret={base32}&issuer=DomainGate-Admin&algorithm=SHA1&digits=6&period=30";
@@ -1414,18 +1431,54 @@ public static class AdminRoutes
         long effectiveLastUsedStep = admin.TotpLastUsedTimeStep;
         if (admin.AuthSource == "ActiveDirectory")
         {
-            string adSam = admin.Username.Contains('\\') ? admin.Username[(admin.Username.IndexOf('\\') + 1)..] : admin.Username;
+            var adOptions = http.RequestServices.GetRequiredService<DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions>();
+            var domainCanonicalizer = http.RequestServices.GetRequiredService<IDomainCanonicalizer>();
+            string adDomain = adOptions.DefaultDomain;
+            string adSam = admin.Username;
+            int slash = admin.Username.IndexOf('\\');
+            if (slash > 0 && slash < admin.Username.Length - 1)
+            {
+                adDomain = admin.Username[..slash];
+                adSam = admin.Username[(slash + 1)..];
+            }
+            string canonicalDomain = domainCanonicalizer.Canonicalize(adDomain);
             var linkedUser = await db.Users
                 .Include(u => u.TotpEnrollments)
-                .FirstOrDefaultAsync(u => u.SamAccountName == adSam, ct);
+                .FirstOrDefaultAsync(u => u.Domain == canonicalDomain && u.SamAccountName == adSam, ct);
             linkedUserTotp = linkedUser?.TotpEnrollments.FirstOrDefault(t =>
                 t.IsActive && t.IsConfirmed && t.EncryptedSecretBase64 == admin.EncryptedTotpSecretBase64);
-            if (linkedUserTotp is not null)
-                effectiveLastUsedStep = Math.Max(effectiveLastUsedStep, linkedUserTotp.LastUsedTimeStep);
+            if (linkedUserTotp is null)
+            {
+                admin.EncryptedTotpSecretBase64 = null;
+                admin.TotpNonceBase64 = null;
+                admin.TotpTagBase64 = null;
+                admin.TotpKeyVersion = 1;
+                admin.IsMfaEnrolled = false;
+                await db.SaveChangesAsync(ct);
+
+                await audit.WriteAsync(new AuditEventEntry(
+                    http.Items["CorrelationId"]?.ToString() ?? "-", "AdminMfa", "RevokedSecretRejected",
+                    "ADMIN", admin.Username, "CONSOLE", ip, LogonScenario.Unknown, "Totp",
+                    "Rejected AD admin TOTP: linked DomainGate user TOTP enrollment was revoked or missing."), ct);
+                return Results.Unauthorized();
+            }
+            effectiveLastUsedStep = Math.Max(effectiveLastUsedStep, linkedUserTotp.LastUsedTimeStep);
         }
 
-        byte[] secret = protector.Decrypt(new EncryptedPayload(
-            admin.EncryptedTotpSecretBase64, admin.TotpNonceBase64, admin.TotpTagBase64));
+        byte[] secret;
+        try
+        {
+            secret = protector.Decrypt(new EncryptedPayload(
+                admin.EncryptedTotpSecretBase64, admin.TotpNonceBase64, admin.TotpTagBase64, admin.TotpKeyVersion));
+        }
+        catch (CryptographicException)
+        {
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "AdminMfa", "DecryptFailed",
+                "ADMIN", admin.Username, "CONSOLE", ip, LogonScenario.Unknown, "Totp",
+                "Failed to decrypt admin TOTP secret (key version mismatch or corrupted payload)."), ct);
+            return Results.Unauthorized();
+        }
 
         bool verified;
         long matchedStep;

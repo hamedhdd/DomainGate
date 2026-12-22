@@ -2,6 +2,26 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.0.3] - 2026-12-22
+
+### Security
+- **Stale AD Admin TOTP Secret Rejection (`AdminRoutes.cs`):**
+  - When an AD-backed Admin Console account's linked `UserAccount` TOTP enrollment is revoked or missing (matched on both canonical domain and `SamAccountName`), `/mfa/confirm` and `/login/mfa` now refuse the login (`401 Unauthorized`), wipe the admin's copied secret (`EncryptedTotpSecretBase64`, nonce, tag, `IsMfaEnrolled = false`), and emit a `RevokedSecretRejected` audit event.
+  - `POST /api/v1/admin/login` also re-validates unenrolled AD admins against their confirmed user TOTP before allowing step-up.
+- **Safe Mode Bypass Disabled by Default (`Config.h`, `DomainGateEndpoint.wxs`, `DomainGate.adml`, `DEPLOYMENT_GUIDE.md`):**
+  - Changed `AllowSafeModeBypass` default to `false` / `0` across C++ `ProviderConfig`, WiX MSI, and ADMX/ADML templates so Safe Mode remains guarded by DomainGate unless explicitly overridden; updated `DEPLOYMENT_GUIDE.md` to point to remote WinRM as the emergency recovery path.
+- **Escalating Per-(User, Machine) Lockout & Cross-User Machine Spray Quarantine (`Entities.cs`, `DatabaseInitializer.cs`, `MfaOrchestrator.cs`, `EfUserMachineFailureTracker.cs`):**
+  - Added `UserAccount.LockoutCount` and `UserMachineLockouts` table. Lockout duration now escalates per `(user, machine)` pair as `5 min × 2^LockoutCount` (capped at 4 hours), resetting only upon successful verification. Emits distinct `RepeatedLockout` audit events starting at the 3rd lockout and displays the exact next lockout duration in remaining-attempts messages.
+  - Added cross-user per-machine failure tracking (`>= 15` distinct failing users within 10 minutes); when triggered, suppresses user lockouts from that workstation, emits `SecurityAlert_MachineSprayDetected`, and quarantines the machine (`IsActive = false`).
+- **Database-Backed Admin Sessions & Shared Rate Limiter (`AdminSessionStore.cs`, `EfRateLimiter.cs`, `DomainGateDbContext.cs`):**
+  - Migrated `AdminSessionStore` to the shared `AdminSessions` database table (SHA-256 token hash, expiry, idle timeout, and immediate revocation across multi-server nodes).
+  - Migrated `IRateLimiter` to `EfRateLimiter` backed by the shared `RateLimitEvents` table so push, verify, mobile pairing, and admin login rate limits apply across all server nodes.
+- **Admin TOTP Key Version & Safe Decrypt (`AdminAccount.TotpKeyVersion`, `AdminRoutes.cs`):**
+  - Added `TotpKeyVersion` to `AdminAccount`, persisted it during AD admin sync and local enrollment, passed it into `EncryptedPayload`, and caught `CryptographicException` to return `401 Unauthorized` instead of `500`.
+- **Multi-Domain LDAP Bind & Admin Login Timing/Allowlist Hardening (`LdapActiveDirectoryService.cs`, `AdminRoutes.cs`, `AdminSessionStore.cs`):**
+  - Passed `effectiveDomain` instead of `_options.DefaultDomain` to `NetworkCredential` in `ValidateCredentialsAsync`.
+  - Always executes `ResolveUserAsync` during AD admin login to eliminate the timing oracle between invalid AD passwords and valid AD passwords without an admin role, and logs a Production startup `SECURITY WARNING` when `DomainGate:AdminAllowedCidrs` is empty.
+
 ## [2.0.2] - 2026-12-16
 
 ### Security

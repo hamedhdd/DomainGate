@@ -21,7 +21,7 @@ struct ProviderConfig {
     bool enableForUac = true;
     bool applyCredUiToAllPrompts = false; // Default false: intercept UAC elevation only, not generic CredUI dialogs
     bool failOpenOnServerError = false;   // Default strictly Fail-Closed
-    bool allowSafeModeBypass = true;
+    bool allowSafeModeBypass = false;
     DWORD timeoutMs = 8000;
 
 #ifdef DOMAINGATE_ENABLE_TEST_HOOKS

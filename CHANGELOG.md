@@ -2,6 +2,18 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.1.5] - 2026-12-22
+
+### Added & Fixed
+- **Distributed Schema Upgrade Locking (`DatabaseSchemaUpgrader.cs`):**
+  - Holds an exclusive session lock across multi-node HA startups (`EXEC sp_getapplock @Resource='DomainGateSchema'` on SQL Server; `SELECT pg_advisory_lock(...)` on PostgreSQL, released in `finally`) so concurrent node startups never race on `ALTER TABLE`.
+- **Least-Privilege DBA Upgrade Workflow (`DatabaseSchemaUpgrader.cs`, `Program.cs`, `docs/DEPLOYMENT_GUIDE.md`):**
+  - Catches DDL permission errors (SQL Server errors `229`/`262`/`297`/`1088`; PostgreSQL SQLSTATE `42501`) and logs/throws an actionable message explaining required `db_ddladmin` / table-owner rights or manual script application.
+  - Added CLI switch `DomainGate.Server.exe --print-schema-upgrade-sql [sqlserver|postgres|sqlite]` to print the complete idempotent SQL upgrade script without connecting to the database or starting Kestrel.
+  - Added database backup and DBA upgrade guidance to `docs/DEPLOYMENT_GUIDE.md`.
+- **Real SQL Server 2022 & PostgreSQL 16 Upgrade Verification (`DatabaseUpgradeAndSchemaGuardTests.cs`, `.github/workflows/db-upgrade-tests.yml`):**
+  - Added real-engine v2.0.2 -> v2.1.5 upgrade tests (including concurrent dual-node locking, idempotent DBA script execution, and live HMAC machine authentication) executed in GitHub Actions against real `mcr.microsoft.com/mssql/server:2022-latest` and `postgres:16-alpine` containers.
+
 ## [2.1.4] - 2026-12-22
 
 ### Fixed & Security

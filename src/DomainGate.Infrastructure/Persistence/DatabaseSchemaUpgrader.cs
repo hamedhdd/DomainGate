@@ -1,7 +1,10 @@
 using System.Data;
 using System.Data.Common;
+using System.Text;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Npgsql;
 
 namespace DomainGate.Infrastructure.Persistence;
 
@@ -30,12 +33,15 @@ public sealed record SchemaColumnMigration(
     int? MaxLength = null);
 
 /// <summary>
-/// Idempotent multi-provider schema upgrader (SQLite, SQL Server, PostgreSQL) plus startup schema guard.
-/// Ensures existing databases created via EnsureCreatedAsync on older DomainGate versions receive all
-/// added tables and columns before any application query executes, and fails fast if any DbSet is out of sync.
+/// Idempotent multi-provider schema upgrader (SQLite, SQL Server, PostgreSQL) with distributed
+/// startup locking, actionable DDL permission diagnostics, DBA SQL script generation, and
+/// a fail-fast startup DbSet schema guard.
 /// </summary>
 public static class DatabaseSchemaUpgrader
 {
+    public const string SqlServerLockResource = "DomainGateSchema";
+    public const long PostgreSqlAdvisoryLockKey = 724918364201947123L;
+
     public static IReadOnlyList<SchemaColumnMigration> ColumnMigrations { get; } =
     [
         // PolicyRules
@@ -82,13 +88,16 @@ public static class DatabaseSchemaUpgrader
         new("SelfServiceSessions", "PendingStepUpChallengeId", SchemaColumnType.Guid, true)
     ];
 
-    public static DatabaseProviderKind DetectProvider(DomainGateDbContext db)
+    public static DatabaseProviderKind DetectProvider(DomainGateDbContext db) =>
+        ParseProvider(db.Database.ProviderName);
+
+    public static DatabaseProviderKind ParseProvider(string? providerName)
     {
-        var name = db.Database.ProviderName ?? string.Empty;
+        var name = providerName ?? string.Empty;
         if (name.Contains("SqlServer", StringComparison.OrdinalIgnoreCase))
             return DatabaseProviderKind.SqlServer;
         if (name.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("PostgreSQL", StringComparison.OrdinalIgnoreCase))
+            name.Contains("Postgres", StringComparison.OrdinalIgnoreCase))
             return DatabaseProviderKind.PostgreSql;
         return DatabaseProviderKind.Sqlite;
     }
@@ -103,8 +112,12 @@ public static class DatabaseSchemaUpgrader
         bool wasClosed = conn.State != ConnectionState.Open;
         if (wasClosed) await conn.OpenAsync(ct);
 
+        bool lockAcquired = false;
         try
         {
+            // Hold a database-wide exclusive lock across multi-node startups so two nodes never race on ALTER TABLE.
+            lockAcquired = await AcquireSchemaLockAsync(conn, provider, ct);
+
             // 1. Ensure all tables added since v1.0 / v2.0.2 exist first (so subsequent column checks see them).
             foreach (var stmt in BuildCreateMissingTableStatements(provider))
             {
@@ -127,10 +140,145 @@ public static class DatabaseSchemaUpgrader
                     provider, col.Table, col.Column);
             }
         }
+        catch (Exception ex) when (IsDdlPermissionException(ex, out string detail))
+        {
+            string providerArg = provider switch
+            {
+                DatabaseProviderKind.SqlServer => "sqlserver",
+                DatabaseProviderKind.PostgreSql => "postgres",
+                _ => "sqlite"
+            };
+            string message =
+                $"Database schema upgrade failed due to insufficient permissions ({provider}: {detail}). " +
+                $"The DomainGate service account needs db_ddladmin (SQL Server) or table-owner rights (PostgreSQL) for this upgrade, " +
+                $"or run 'DomainGate.Server.exe --print-schema-upgrade-sql {providerArg}' and have a DBA apply the script manually.";
+            logger.LogCritical(ex, "{Message}", message);
+            throw new InvalidOperationException(message, ex);
+        }
         finally
         {
+            if (lockAcquired)
+            {
+                await ReleaseSchemaLockAsync(conn, provider, logger);
+            }
             if (wasClosed) await conn.CloseAsync();
         }
+    }
+
+    public static bool IsDdlPermissionException(Exception ex, out string detail)
+    {
+        for (Exception? cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is SqlException sqlEx && sqlEx.Number is 229 or 262 or 297 or 1088)
+            {
+                detail = $"SQL Server error {sqlEx.Number}: {sqlEx.Message}";
+                return true;
+            }
+            if (cur is PostgresException pgEx && string.Equals(pgEx.SqlState, "42501", StringComparison.Ordinal))
+            {
+                detail = $"PostgreSQL SQLSTATE 42501: {pgEx.MessageText}";
+                return true;
+            }
+        }
+
+        detail = string.Empty;
+        return false;
+    }
+
+    private static async Task<bool> AcquireSchemaLockAsync(
+        DbConnection conn,
+        DatabaseProviderKind provider,
+        CancellationToken ct)
+    {
+        if (provider == DatabaseProviderKind.SqlServer)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                $"DECLARE @res int; EXEC @res = sp_getapplock @Resource = N'{SqlServerLockResource}', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 60000; SELECT @res;";
+            var obj = await cmd.ExecuteScalarAsync(ct);
+            int code = obj is null or DBNull ? -999 : Convert.ToInt32(obj);
+            if (code < 0)
+            {
+                throw new TimeoutException(
+                    $"Could not acquire SQL Server schema upgrade applock '{SqlServerLockResource}' within 60s (sp_getapplock returned {code}).");
+            }
+            return true;
+        }
+
+        if (provider == DatabaseProviderKind.PostgreSql)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT pg_advisory_lock({PostgreSqlAdvisoryLockKey});";
+            await cmd.ExecuteNonQueryAsync(ct);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static async Task ReleaseSchemaLockAsync(
+        DbConnection conn,
+        DatabaseProviderKind provider,
+        ILogger logger)
+    {
+        try
+        {
+            if (conn.State != ConnectionState.Open) return;
+
+            if (provider == DatabaseProviderKind.SqlServer)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"EXEC sp_releaseapplock @Resource = N'{SqlServerLockResource}', @LockOwner = 'Session';";
+                await cmd.ExecuteNonQueryAsync();
+            }
+            else if (provider == DatabaseProviderKind.PostgreSql)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"SELECT pg_advisory_unlock({PostgreSqlAdvisoryLockKey});";
+                await cmd.ExecuteNonQueryAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to explicitly release {Provider} schema upgrade lock (connection close will release it).", provider);
+        }
+    }
+
+    /// <summary>
+    /// Prints a complete, idempotent SQL upgrade script for DBAs running least-privilege service accounts.
+    /// </summary>
+    public static string GenerateUpgradeScript(DatabaseProviderKind provider)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"-- DomainGate Schema Upgrade Script ({provider})");
+        sb.AppendLine("-- IMPORTANT: Back up your DomainGate database before applying this script.");
+        sb.AppendLine("-- Safe to re-run (idempotent on SQL Server and PostgreSQL).");
+        sb.AppendLine();
+
+        sb.AppendLine("-- 1. Missing tables");
+        foreach (var stmt in BuildCreateMissingTableStatements(provider))
+        {
+            sb.AppendLine(stmt.Trim());
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("-- 2. Missing columns");
+        foreach (var col in ColumnMigrations)
+        {
+            string addSql = BuildAddColumnSql(provider, col);
+            if (provider == DatabaseProviderKind.SqlServer)
+            {
+                sb.AppendLine(
+                    $"IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = N'{col.Table}' AND COLUMN_NAME = N'{col.Column}')");
+                sb.AppendLine($"    {addSql}");
+            }
+            else
+            {
+                sb.AppendLine(addSql);
+            }
+        }
+
+        return sb.ToString();
     }
 
     /// <summary>

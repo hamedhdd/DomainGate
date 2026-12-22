@@ -277,6 +277,23 @@ Get-DomainGateStatus
 Test-DomainGateConnection
 ```
 
+### Upgrading DomainGate Auth Server (SQLite, SQL Server, PostgreSQL)
+1. **Back up the database before upgrading.**
+   - **SQLite**: Stop `DomainGateAuthServer` and copy `C:\Services\DomainGateServer\data\domaingate.db` (and `-wal`/`-shm` if present) plus `master.key.dpapi` to a safe backup location.
+   - **SQL Server / PostgreSQL**: Take a full database backup (`BACKUP DATABASE` / `pg_dump`) before deploying new binaries.
+2. **Schema upgrade permissions & multi-node safety**:
+   - On startup, DomainGate automatically acquires an exclusive database lock (`sp_getapplock` on SQL Server, `pg_advisory_lock` on PostgreSQL) so multiple HA nodes starting simultaneously never race on `ALTER TABLE`, applies all missing tables and columns idempotently, and verifies every `DbSet` before accepting traffic.
+   - Automatic schema upgrades require **`db_ddladmin`** on SQL Server or **table-owner rights** on PostgreSQL.
+   - **Least-privilege DBAs (`db_datareader` / `db_datawriter` only):** Generate the exact idempotent SQL script without starting Kestrel or touching the database, and have your DBA apply it before starting the new server version:
+     ```powershell
+     # SQL Server
+     C:\Services\DomainGateServer\DomainGate.Server.exe --print-schema-upgrade-sql sqlserver > upgrade-sqlserver.sql
+
+     # PostgreSQL
+     C:\Services\DomainGateServer\DomainGate.Server.exe --print-schema-upgrade-sql postgres > upgrade-postgres.sql
+     ```
+     If you omit the provider argument, the CLI reads `Database:Provider` from `appsettings.Production.json` / `appsettings.json`.
+
 ### Emergency Uninstallation / Rollback (Remote WinRM)
 If a workstation cannot reach the Auth Server or gets misconfigured in a lab, recover remotely via **WinRM** from an admin workstation:
 ```powershell

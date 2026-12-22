@@ -1,10 +1,33 @@
 using System.Security.Authentication;
 using System.Text.Json.Serialization;
 using DomainGate.Infrastructure;
+using DomainGate.Infrastructure.Persistence;
 using DomainGate.Server.Endpoints;
 using DomainGate.Server.Security;
 using Microsoft.AspNetCore.Authentication.Negotiate;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+
+// CLI mode: print idempotent schema upgrade SQL for DBAs without touching the DB or starting Kestrel.
+int printSqlIdx = Array.FindIndex(args, a => string.Equals(a, "--print-schema-upgrade-sql", StringComparison.OrdinalIgnoreCase));
+if (printSqlIdx >= 0)
+{
+    string? explicitProvider = printSqlIdx + 1 < args.Length && !args[printSqlIdx + 1].StartsWith('-')
+        ? args[printSqlIdx + 1]
+        : null;
+    if (string.IsNullOrWhiteSpace(explicitProvider))
+    {
+        var cfg = new ConfigurationBuilder()
+            .SetBasePath(AppContext.BaseDirectory)
+            .AddJsonFile("appsettings.json", optional: true)
+            .AddJsonFile("appsettings.Production.json", optional: true)
+            .AddEnvironmentVariables()
+            .Build();
+        explicitProvider = cfg["Database:Provider"] ?? "Sqlite";
+    }
+    var providerKind = DatabaseSchemaUpgrader.ParseProvider(explicitProvider);
+    Console.Write(DatabaseSchemaUpgrader.GenerateUpgradeScript(providerKind));
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 

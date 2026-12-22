@@ -8,10 +8,11 @@ using DomainGate.Infrastructure.Crypto;
 using DomainGate.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 using Xunit;
 
 namespace DomainGate.Server.Tests;
@@ -26,188 +27,14 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
         string dbPath = Path.Combine(tempDir, "legacy-v202.db");
         string masterKeyB64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 
-        // Provision keys identically to InfrastructureServiceCollectionExtensions so the v2.0.2 machine row authenticates.
-        var (vaultKey, _, tokenHashKey) = MasterKeyProvider.LoadOrProvisionAllKeys(Path.Combine(tempDir, "data"), masterKeyB64);
-        var protector = new AesGcmSecretProtector(vaultKey);
-        var tokenHasher = new HmacTokenHasher(tokenHashKey);
+        var (apiKeyPrefix, fullApiKey, apiKeyHash, hmacKeyBytes, encHmac) = CreateMachineCredentials(tempDir, masterKeyB64);
 
-        string apiKeyPrefix = "dgm_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
-        string fullApiKey = apiKeyPrefix + "." + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
-        string apiKeyHash = tokenHasher.Hash(fullApiKey);
-        byte[] hmacKeyBytes = RandomNumberGenerator.GetBytes(32);
-        string hmacKeyB64 = Convert.ToBase64String(hmacKeyBytes);
-        var encHmac = protector.Encrypt(hmacKeyBytes);
-
-        // 1. Build a database with the exact v2.0.2 schema (no AdminSessions, SelfServiceSessions,
-        //    RateLimitEvents, RateLimitCounters, UserMachineLockouts; no HmacKeyVersion, QuarantinedAtUtc,
-        //    QuarantineReason, LockoutCount, TotpKeyVersion, IsSelfService).
+        // 1. Build a SQLite database with the exact v2.0.2 schema.
         await using (var conn = new SqliteConnection($"Data Source={dbPath}"))
         {
             await conn.OpenAsync();
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                CREATE TABLE "Users" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "Domain" TEXT NOT NULL,
-                    "SamAccountName" TEXT NOT NULL,
-                    "UserPrincipalName" TEXT NULL,
-                    "DisplayName" TEXT NOT NULL,
-                    "IsBreakGlass" INTEGER NOT NULL,
-                    "IsDisabled" INTEGER NOT NULL,
-                    "FailedAttempts" INTEGER NOT NULL,
-                    "LockoutUntilUtc" INTEGER NULL,
-                    "PreferredCompletionMode" INTEGER NOT NULL,
-                    "CreatedAtUtc" INTEGER NOT NULL,
-                    "LastAuthenticatedAtUtc" INTEGER NULL,
-                    "LoginEnrollmentCodeHash" TEXT NULL,
-                    "LoginEnrollmentCodeExpiresAtUtc" INTEGER NULL,
-                    "LoginEnrollmentFailedAttempts" INTEGER NOT NULL,
-                    "PushPairingCodeHash" TEXT NULL,
-                    "PushPairingCodeExpiresAtUtc" INTEGER NULL,
-                    "PushPairingCodeFailedAttempts" INTEGER NOT NULL,
-                    "TemporaryBypassUntilUtc" INTEGER NULL,
-                    "TemporaryBypassRemainingUses" INTEGER NULL,
-                    "TemporaryBypassReason" TEXT NULL,
-                    "TemporaryBypassGrantedBy" TEXT NULL
-                );
-                CREATE TABLE "TotpEnrollments" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "UserId" TEXT NOT NULL,
-                    "Label" TEXT NOT NULL,
-                    "EncryptedSecretBase64" TEXT NOT NULL,
-                    "NonceBase64" TEXT NOT NULL,
-                    "TagBase64" TEXT NOT NULL,
-                    "KeyVersion" INTEGER NOT NULL,
-                    "Digits" INTEGER NOT NULL,
-                    "PeriodSeconds" INTEGER NOT NULL,
-                    "HashAlgorithm" TEXT NOT NULL,
-                    "IsConfirmed" INTEGER NOT NULL,
-                    "IsActive" INTEGER NOT NULL,
-                    "LastUsedTimeStep" INTEGER NOT NULL,
-                    "CreatedAtUtc" INTEGER NOT NULL
-                );
-                CREATE TABLE "PushDevices" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "UserId" TEXT NOT NULL,
-                    "DeviceName" TEXT NOT NULL,
-                    "PublicKeySpkiPem" TEXT NOT NULL,
-                    "DeviceTokenHash" TEXT NOT NULL,
-                    "IsActive" INTEGER NOT NULL,
-                    "CreatedAtUtc" INTEGER NOT NULL,
-                    "LastSeenAtUtc" INTEGER NULL
-                );
-                CREATE TABLE "PushChallenges" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "UserId" TEXT NOT NULL,
-                    "MachineName" TEXT NOT NULL,
-                    "ClientIp" TEXT NOT NULL,
-                    "Scenario" INTEGER NOT NULL,
-                    "MatchNumber" TEXT NOT NULL,
-                    "ChallengeNonce" TEXT NOT NULL,
-                    "Status" INTEGER NOT NULL,
-                    "MatchFailures" INTEGER NOT NULL,
-                    "CreatedAtUtc" INTEGER NOT NULL,
-                    "ExpiresAtUtc" INTEGER NOT NULL,
-                    "ResolvedAtUtc" INTEGER NULL,
-                    "ResolvedByDeviceId" TEXT NULL,
-                    "DecisionTokenIssued" INTEGER NOT NULL,
-                    "DecisionTokenIssuedAtUtc" INTEGER NULL,
-                    "CorrelationId" TEXT NOT NULL
-                );
-                CREATE TABLE "RecoveryCodes" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "UserId" TEXT NOT NULL,
-                    "CodeHash" TEXT NOT NULL,
-                    "IsUsed" INTEGER NOT NULL,
-                    "UsedAtUtc" INTEGER NULL,
-                    "CreatedAtUtc" INTEGER NOT NULL
-                );
-                CREATE TABLE "RegisteredMachines" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "MachineName" TEXT NOT NULL,
-                    "Domain" TEXT NOT NULL,
-                    "ClientCertThumbprint" TEXT NULL,
-                    "ApiKeyPrefix" TEXT NOT NULL,
-                    "ApiKeyHash" TEXT NOT NULL,
-                    "EncryptedHmacKeyBase64" TEXT NOT NULL,
-                    "HmacNonceBase64" TEXT NOT NULL,
-                    "HmacTagBase64" TEXT NOT NULL,
-                    "IsActive" INTEGER NOT NULL,
-                    "ApprovalStatus" TEXT NOT NULL,
-                    "EnrollmentRequestedFromIp" TEXT NULL,
-                    "EnrollmentPickupTokenHash" TEXT NULL,
-                    "EnrollmentPickupExpiresAtUtc" INTEGER NULL,
-                    "PendingApiKeyCiphertext" TEXT NULL,
-                    "PendingApiKeyNonce" TEXT NULL,
-                    "PendingApiKeyTag" TEXT NULL,
-                    "AgentVersion" TEXT NOT NULL,
-                    "CreatedAtUtc" INTEGER NOT NULL,
-                    "LastSeenAtUtc" INTEGER NULL
-                );
-                CREATE TABLE "PolicyRules" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "Name" TEXT NOT NULL,
-                    "Priority" INTEGER NOT NULL,
-                    "TargetAdGroup" TEXT NOT NULL,
-                    "TargetOuDn" TEXT NULL,
-                    "RequireForLogon" INTEGER NOT NULL,
-                    "RequireForUnlock" INTEGER NOT NULL,
-                    "RequireForRdp" INTEGER NOT NULL,
-                    "RequireForUac" INTEGER NOT NULL,
-                    "AllowUnenrolledGrace" INTEGER NOT NULL,
-                    "AllowLoginScreenEnrollment" INTEGER NOT NULL,
-                    "TrustedMachineWindowMinutes" INTEGER NOT NULL,
-                    "TrustedWindowIncludeLogon" INTEGER NOT NULL,
-                    "BypassBreakGlass" INTEGER NOT NULL,
-                    "FailBehavior" INTEGER NOT NULL,
-                    "IsEnabled" INTEGER NOT NULL,
-                    "UpdatedAtUtc" INTEGER NOT NULL
-                );
-                CREATE TABLE "AuditEvents" (
-                    "Id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-                    "TimestampUtc" INTEGER NOT NULL,
-                    "CorrelationId" TEXT NOT NULL,
-                    "EventType" TEXT NOT NULL,
-                    "Outcome" TEXT NOT NULL,
-                    "Domain" TEXT NOT NULL,
-                    "Username" TEXT NOT NULL,
-                    "MachineName" TEXT NOT NULL,
-                    "ClientIp" TEXT NOT NULL,
-                    "Scenario" INTEGER NOT NULL,
-                    "FactorUsed" TEXT NULL,
-                    "Detail" TEXT NOT NULL
-                );
-                CREATE TABLE "ConsumedDecisionTokens" (
-                    "Nonce" TEXT NOT NULL PRIMARY KEY,
-                    "ExpiresAtUtc" INTEGER NOT NULL,
-                    "ConsumedAtUtc" INTEGER NOT NULL
-                );
-                CREATE TABLE "TrustedMachineSessions" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "UserId" TEXT NOT NULL,
-                    "MachineName" TEXT NOT NULL,
-                    "TrustedUntilUtc" INTEGER NOT NULL,
-                    "CreatedAtUtc" INTEGER NOT NULL,
-                    "LastUsedAtUtc" INTEGER NOT NULL
-                );
-                CREATE TABLE "AdminAccounts" (
-                    "Id" TEXT NOT NULL PRIMARY KEY,
-                    "Username" TEXT NOT NULL,
-                    "PasswordHash" TEXT NOT NULL,
-                    "Role" TEXT NOT NULL,
-                    "AuthSource" TEXT NOT NULL,
-                    "IsActive" INTEGER NOT NULL,
-                    "FailedAttempts" INTEGER NOT NULL,
-                    "LockoutUntilUtc" INTEGER NULL,
-                    "EncryptedTotpSecretBase64" TEXT NULL,
-                    "TotpNonceBase64" TEXT NULL,
-                    "TotpTagBase64" TEXT NULL,
-                    "IsMfaEnrolled" INTEGER NOT NULL,
-                    "TotpLastUsedTimeStep" INTEGER NOT NULL,
-                    "CreatedAtUtc" INTEGER NOT NULL,
-                    "LastLoginAtUtc" INTEGER NULL
-                );
-                """;
+            cmd.CommandText = V202SqliteSchema;
             await cmd.ExecuteNonQueryAsync();
 
             long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -227,55 +54,205 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
             await insertMachine.ExecuteNonQueryAsync();
         }
 
-        // 2. Boot the full server against the legacy v2.0.2 DB — triggers DatabaseInitializer.InitializeAsync,
-        //    DatabaseSchemaUpgrader.UpgradeSchemaAsync, and DatabaseSchemaUpgrader.VerifyAllDbSetsAsync.
+        // 2. Boot the full server against the legacy v2.0.2 DB and exercise live HMAC machine auth.
         try
         {
-            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
-            {
-                builder.UseContentRoot(tempDir);
-                builder.UseSetting("Database:Provider", "Sqlite");
-                builder.UseSetting("Database:ConnectionString", $"Data Source={dbPath}");
-                builder.UseSetting("ActiveDirectory:Mode", "Local");
-                builder.UseSetting("ActiveDirectory:DefaultDomain", "CORP");
-                builder.UseSetting("ActiveDirectory:DnsDomainName", "corp.local");
-                builder.UseSetting("DomainGate:MasterKeyBase64", masterKeyB64);
-                builder.UseSetting("DomainGate:BootstrapAdminUser", "secadmin");
-                builder.UseSetting("DomainGate:BootstrapAdminPassword", "StrongTestAdmin!2026");
-            });
-
-            using var client = factory.CreateClient();
-
-            // 3. Exercise live HMAC-signed machine auth from the pre-existing v2.0.2 machine row.
-            string path = "/api/v1/auth/policy";
-            string bodyText = JsonSerializer.Serialize(new
-            {
-                domain = "CORP",
-                username = "jdoe",
-                machineName = "WS-LEGACY-01",
-                clientIp = "10.0.0.50",
-                scenario = "InteractiveLogon"
-            });
-            string bodyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(bodyText))).ToLowerInvariant();
-            long ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            string canonical = $"{ts}.POST.{path}.{bodyHash}";
-            string sigHex = Convert.ToHexString(HMACSHA256.HashData(hmacKeyBytes, Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
-
-            using var req = new HttpRequestMessage(HttpMethod.Post, path);
-            req.Content = new StringContent(bodyText, Encoding.UTF8, "application/json");
-            req.Headers.Add("X-DomainGate-Machine-Key", fullApiKey);
-            req.Headers.Add("X-DomainGate-Timestamp", ts.ToString());
-            req.Headers.Add("X-DomainGate-Signature", sigHex);
-            req.Headers.Add("X-DomainGate-Request-Nonce", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
-
-            var resp = await client.SendAsync(req);
-            string respBody = await resp.Content.ReadAsStringAsync();
-            Assert.True(resp.StatusCode == HttpStatusCode.OK, $"Expected 200 OK, got {(int)resp.StatusCode} {resp.StatusCode}: {respBody}");
-            Assert.True(resp.Headers.Contains("X-DomainGate-Response-Signature"));
+            await BootServerAndAssertMachineAuthAsync(
+                tempDir, "Sqlite", $"Data Source={dbPath}", masterKeyB64, fullApiKey, hmacKeyBytes);
         }
         finally
         {
             SqliteConnection.ClearAllPools();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UpgradeFromV202Schema_RealSqlServer_AppliesAllTablesAndColumns_AndMachineAuthSucceeds()
+    {
+        string? adminConnStr = Environment.GetEnvironmentVariable("DOMAINGATE_TEST_SQLSERVER_CONNSTR");
+        if (string.IsNullOrWhiteSpace(adminConnStr))
+            return; // Set DOMAINGATE_TEST_SQLSERVER_CONNSTR (or run in CI db-upgrade-tests workflow) to execute against real SQL Server.
+
+        string dbName = "DomainGateV202_" + Guid.NewGuid().ToString("N")[..10];
+        string tempDir = Path.Combine(Path.GetTempPath(), dbName);
+        Directory.CreateDirectory(tempDir);
+        string masterKeyB64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var (apiKeyPrefix, fullApiKey, apiKeyHash, hmacKeyBytes, encHmac) = CreateMachineCredentials(tempDir, masterKeyB64);
+
+        var csb = new SqlConnectionStringBuilder(adminConnStr);
+        await using (var masterConn = new SqlConnection(csb.ConnectionString))
+        {
+            await masterConn.OpenAsync();
+            await using var createDb = masterConn.CreateCommand();
+            createDb.CommandText = $"CREATE DATABASE [{dbName}];";
+            await createDb.ExecuteNonQueryAsync();
+        }
+
+        csb.InitialCatalog = dbName;
+        string testConnStr = csb.ConnectionString;
+
+        try
+        {
+            // 1. Create exact v2.0.2 SQL Server schema and seed a v2.0.2 machine row.
+            await using (var conn = new SqlConnection(testConnStr))
+            {
+                await conn.OpenAsync();
+                await using var ddl = conn.CreateCommand();
+                ddl.CommandText = V202SqlServerSchema;
+                await ddl.ExecuteNonQueryAsync();
+
+                await using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO [dbo].[RegisteredMachines]
+                    ([Id],[MachineName],[Domain],[ApiKeyPrefix],[ApiKeyHash],[EncryptedHmacKeyBase64],[HmacNonceBase64],[HmacTagBase64],[IsActive],[ApprovalStatus],[AgentVersion],[CreatedAtUtc])
+                    VALUES (@id,N'WS-LEGACY-01',N'CORP',@prefix,@hash,@enc,@nonce,@tag,1,N'Approved',N'2.0.2',@now);
+                    """;
+                ins.Parameters.AddWithValue("@id", Guid.NewGuid());
+                ins.Parameters.AddWithValue("@prefix", apiKeyPrefix);
+                ins.Parameters.AddWithValue("@hash", apiKeyHash);
+                ins.Parameters.AddWithValue("@enc", encHmac.CiphertextBase64);
+                ins.Parameters.AddWithValue("@nonce", encHmac.NonceBase64);
+                ins.Parameters.AddWithValue("@tag", encHmac.TagBase64);
+                ins.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow);
+                await ins.ExecuteNonQueryAsync();
+            }
+
+            // 2. Prove two nodes upgrading concurrently serialize cleanly via sp_getapplock without racing.
+            var opts = new DbContextOptionsBuilder<DomainGateDbContext>().UseSqlServer(testConnStr).Options;
+            await Task.WhenAll(
+                Task.Run(async () =>
+                {
+                    await using var db1 = new DomainGateDbContext(opts);
+                    await DatabaseSchemaUpgrader.UpgradeSchemaAsync(db1, NullLogger.Instance);
+                }),
+                Task.Run(async () =>
+                {
+                    await using var db2 = new DomainGateDbContext(opts);
+                    await DatabaseSchemaUpgrader.UpgradeSchemaAsync(db2, NullLogger.Instance);
+                }));
+
+            // 3. Prove the printed DBA upgrade script is also idempotent on real SQL Server.
+            await using (var conn = new SqlConnection(testConnStr))
+            {
+                await conn.OpenAsync();
+                await using var scriptCmd = conn.CreateCommand();
+                scriptCmd.CommandText = DatabaseSchemaUpgrader.GenerateUpgradeScript(DatabaseProviderKind.SqlServer);
+                await scriptCmd.ExecuteNonQueryAsync();
+            }
+
+            // 4. Boot full server (InitializeAsync + VerifyAllDbSetsAsync) and exercise live HMAC machine auth.
+            await BootServerAndAssertMachineAuthAsync(
+                tempDir, "SqlServer", testConnStr, masterKeyB64, fullApiKey, hmacKeyBytes);
+        }
+        finally
+        {
+            SqlConnection.ClearAllPools();
+            try
+            {
+                var dropCsb = new SqlConnectionStringBuilder(adminConnStr);
+                await using var masterConn = new SqlConnection(dropCsb.ConnectionString);
+                await masterConn.OpenAsync();
+                await using var drop = masterConn.CreateCommand();
+                drop.CommandText = $"ALTER DATABASE [{dbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{dbName}];";
+                await drop.ExecuteNonQueryAsync();
+            }
+            catch { }
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UpgradeFromV202Schema_RealPostgreSql_AppliesAllTablesAndColumns_AndMachineAuthSucceeds()
+    {
+        string? adminConnStr = Environment.GetEnvironmentVariable("DOMAINGATE_TEST_POSTGRES_CONNSTR");
+        if (string.IsNullOrWhiteSpace(adminConnStr))
+            return; // Set DOMAINGATE_TEST_POSTGRES_CONNSTR (or run in CI db-upgrade-tests workflow) to execute against real PostgreSQL.
+
+        string dbName = "domaingate_v202_" + Guid.NewGuid().ToString("N")[..10];
+        string tempDir = Path.Combine(Path.GetTempPath(), dbName);
+        Directory.CreateDirectory(tempDir);
+        string masterKeyB64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var (apiKeyPrefix, fullApiKey, apiKeyHash, hmacKeyBytes, encHmac) = CreateMachineCredentials(tempDir, masterKeyB64);
+
+        var csb = new NpgsqlConnectionStringBuilder(adminConnStr);
+        await using (var adminConn = new NpgsqlConnection(csb.ConnectionString))
+        {
+            await adminConn.OpenAsync();
+            await using var createDb = adminConn.CreateCommand();
+            createDb.CommandText = $"CREATE DATABASE \"{dbName}\";";
+            await createDb.ExecuteNonQueryAsync();
+        }
+
+        csb.Database = dbName;
+        string testConnStr = csb.ConnectionString;
+
+        try
+        {
+            // 1. Create exact v2.0.2 PostgreSQL schema and seed a v2.0.2 machine row.
+            await using (var conn = new NpgsqlConnection(testConnStr))
+            {
+                await conn.OpenAsync();
+                await using var ddl = conn.CreateCommand();
+                ddl.CommandText = V202PostgreSqlSchema;
+                await ddl.ExecuteNonQueryAsync();
+
+                await using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO "RegisteredMachines"
+                    ("Id","MachineName","Domain","ApiKeyPrefix","ApiKeyHash","EncryptedHmacKeyBase64","HmacNonceBase64","HmacTagBase64","IsActive","ApprovalStatus","AgentVersion","CreatedAtUtc")
+                    VALUES (@id,'WS-LEGACY-01','CORP',@prefix,@hash,@enc,@nonce,@tag,TRUE,'Approved','2.0.2',@now);
+                    """;
+                ins.Parameters.AddWithValue("@id", Guid.NewGuid());
+                ins.Parameters.AddWithValue("@prefix", apiKeyPrefix);
+                ins.Parameters.AddWithValue("@hash", apiKeyHash);
+                ins.Parameters.AddWithValue("@enc", encHmac.CiphertextBase64);
+                ins.Parameters.AddWithValue("@nonce", encHmac.NonceBase64);
+                ins.Parameters.AddWithValue("@tag", encHmac.TagBase64);
+                ins.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow);
+                await ins.ExecuteNonQueryAsync();
+            }
+
+            // 2. Prove two nodes upgrading concurrently serialize cleanly via pg_advisory_lock without racing.
+            var opts = new DbContextOptionsBuilder<DomainGateDbContext>().UseNpgsql(testConnStr).Options;
+            await Task.WhenAll(
+                Task.Run(async () =>
+                {
+                    await using var db1 = new DomainGateDbContext(opts);
+                    await DatabaseSchemaUpgrader.UpgradeSchemaAsync(db1, NullLogger.Instance);
+                }),
+                Task.Run(async () =>
+                {
+                    await using var db2 = new DomainGateDbContext(opts);
+                    await DatabaseSchemaUpgrader.UpgradeSchemaAsync(db2, NullLogger.Instance);
+                }));
+
+            // 3. Prove the printed DBA upgrade script is also idempotent on real PostgreSQL.
+            await using (var conn = new NpgsqlConnection(testConnStr))
+            {
+                await conn.OpenAsync();
+                await using var scriptCmd = conn.CreateCommand();
+                scriptCmd.CommandText = DatabaseSchemaUpgrader.GenerateUpgradeScript(DatabaseProviderKind.PostgreSql);
+                await scriptCmd.ExecuteNonQueryAsync();
+            }
+
+            // 4. Boot full server (InitializeAsync + VerifyAllDbSetsAsync) and exercise live HMAC machine auth.
+            await BootServerAndAssertMachineAuthAsync(
+                tempDir, "PostgreSQL", testConnStr, masterKeyB64, fullApiKey, hmacKeyBytes);
+        }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            try
+            {
+                var dropCsb = new NpgsqlConnectionStringBuilder(adminConnStr);
+                await using var adminConn = new NpgsqlConnection(dropCsb.ConnectionString);
+                await adminConn.OpenAsync();
+                await using var drop = adminConn.CreateCommand();
+                drop.CommandText = $"DROP DATABASE IF EXISTS \"{dbName}\" WITH (FORCE);";
+                await drop.ExecuteNonQueryAsync();
+            }
+            catch { }
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
@@ -326,7 +303,6 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
         using var db = new DomainGateDbContext(optsBuilder.Options);
         var model = db.Model;
 
-        // 1. Every column migration must match a real property on the EF Core entity and produce valid provider SQL.
         foreach (var col in DatabaseSchemaUpgrader.ColumnMigrations)
         {
             var entity = model.GetEntityTypes().FirstOrDefault(e =>
@@ -356,8 +332,9 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
             }
         }
 
-        // 2. Every table added since v1.0 must have idempotent CREATE TABLE DDL containing every EF Core model column.
-        string allTableDdl = string.Join("\n", DatabaseSchemaUpgrader.BuildCreateMissingTableStatements(provider));
+        string script = DatabaseSchemaUpgrader.GenerateUpgradeScript(provider);
+        Assert.Contains("Back up your DomainGate database", script);
+
         string[] addedTables =
         [
             "ConsumedDecisionTokens",
@@ -373,11 +350,11 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
         {
             if (provider == DatabaseProviderKind.SqlServer)
             {
-                Assert.Contains($"IF OBJECT_ID(N'[dbo].[{table}]', N'U') IS NULL", allTableDdl);
+                Assert.Contains($"IF OBJECT_ID(N'[dbo].[{table}]', N'U') IS NULL", script);
             }
             else
             {
-                Assert.Contains($"CREATE TABLE IF NOT EXISTS \"{table}\"", allTableDdl);
+                Assert.Contains($"CREATE TABLE IF NOT EXISTS \"{table}\"", script);
             }
 
             var entity = model.GetEntityTypes().First(e =>
@@ -386,8 +363,565 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
             {
                 string colName = prop.GetColumnName();
                 string token = provider == DatabaseProviderKind.SqlServer ? $"[{colName}]" : $"\"{colName}\"";
-                Assert.Contains(token, allTableDdl);
+                Assert.Contains(token, script);
             }
         }
     }
+
+    private static (string Prefix, string FullApiKey, string ApiKeyHash, byte[] HmacKeyBytes, EncryptedPayload EncHmac)
+        CreateMachineCredentials(string tempDir, string masterKeyB64)
+    {
+        var (vaultKey, _, tokenHashKey) = MasterKeyProvider.LoadOrProvisionAllKeys(Path.Combine(tempDir, "data"), masterKeyB64);
+        var protector = new AesGcmSecretProtector(vaultKey);
+        var tokenHasher = new HmacTokenHasher(tokenHashKey);
+
+        string apiKeyPrefix = "dgm_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        string fullApiKey = apiKeyPrefix + "." + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        string apiKeyHash = tokenHasher.Hash(fullApiKey);
+        byte[] hmacKeyBytes = RandomNumberGenerator.GetBytes(32);
+        var encHmac = protector.Encrypt(hmacKeyBytes);
+        return (apiKeyPrefix, fullApiKey, apiKeyHash, hmacKeyBytes, encHmac);
+    }
+
+    private static async Task BootServerAndAssertMachineAuthAsync(
+        string tempDir,
+        string providerName,
+        string connectionString,
+        string masterKeyB64,
+        string fullApiKey,
+        byte[] hmacKeyBytes)
+    {
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseContentRoot(tempDir);
+            builder.UseSetting("Database:Provider", providerName);
+            builder.UseSetting("Database:ConnectionString", connectionString);
+            builder.UseSetting("ActiveDirectory:Mode", "Local");
+            builder.UseSetting("ActiveDirectory:DefaultDomain", "CORP");
+            builder.UseSetting("ActiveDirectory:DnsDomainName", "corp.local");
+            builder.UseSetting("DomainGate:MasterKeyBase64", masterKeyB64);
+            builder.UseSetting("DomainGate:BootstrapAdminUser", "secadmin");
+            builder.UseSetting("DomainGate:BootstrapAdminPassword", "StrongTestAdmin!2026");
+        });
+
+        using var client = factory.CreateClient();
+
+        string path = "/api/v1/auth/policy";
+        string bodyText = JsonSerializer.Serialize(new
+        {
+            domain = "CORP",
+            username = "jdoe",
+            machineName = "WS-LEGACY-01",
+            clientIp = "10.0.0.50",
+            scenario = "InteractiveLogon"
+        });
+        string bodyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(bodyText))).ToLowerInvariant();
+        long ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string canonical = $"{ts}.POST.{path}.{bodyHash}";
+        string sigHex = Convert.ToHexString(HMACSHA256.HashData(hmacKeyBytes, Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, path);
+        req.Content = new StringContent(bodyText, Encoding.UTF8, "application/json");
+        req.Headers.Add("X-DomainGate-Machine-Key", fullApiKey);
+        req.Headers.Add("X-DomainGate-Timestamp", ts.ToString());
+        req.Headers.Add("X-DomainGate-Signature", sigHex);
+        req.Headers.Add("X-DomainGate-Request-Nonce", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
+
+        var resp = await client.SendAsync(req);
+        string respBody = await resp.Content.ReadAsStringAsync();
+        Assert.True(resp.StatusCode == HttpStatusCode.OK, $"Expected 200 OK, got {(int)resp.StatusCode} {resp.StatusCode}: {respBody}");
+        Assert.True(resp.Headers.Contains("X-DomainGate-Response-Signature"));
+    }
+
+    private const string V202SqliteSchema = """
+        CREATE TABLE "Users" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "Domain" TEXT NOT NULL,
+            "SamAccountName" TEXT NOT NULL,
+            "UserPrincipalName" TEXT NULL,
+            "DisplayName" TEXT NOT NULL,
+            "IsBreakGlass" INTEGER NOT NULL,
+            "IsDisabled" INTEGER NOT NULL,
+            "FailedAttempts" INTEGER NOT NULL,
+            "LockoutUntilUtc" INTEGER NULL,
+            "PreferredCompletionMode" INTEGER NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL,
+            "LastAuthenticatedAtUtc" INTEGER NULL,
+            "LoginEnrollmentCodeHash" TEXT NULL,
+            "LoginEnrollmentCodeExpiresAtUtc" INTEGER NULL,
+            "LoginEnrollmentFailedAttempts" INTEGER NOT NULL,
+            "PushPairingCodeHash" TEXT NULL,
+            "PushPairingCodeExpiresAtUtc" INTEGER NULL,
+            "PushPairingCodeFailedAttempts" INTEGER NOT NULL,
+            "TemporaryBypassUntilUtc" INTEGER NULL,
+            "TemporaryBypassRemainingUses" INTEGER NULL,
+            "TemporaryBypassReason" TEXT NULL,
+            "TemporaryBypassGrantedBy" TEXT NULL
+        );
+        CREATE TABLE "TotpEnrollments" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "Label" TEXT NOT NULL,
+            "EncryptedSecretBase64" TEXT NOT NULL,
+            "NonceBase64" TEXT NOT NULL,
+            "TagBase64" TEXT NOT NULL,
+            "KeyVersion" INTEGER NOT NULL,
+            "Digits" INTEGER NOT NULL,
+            "PeriodSeconds" INTEGER NOT NULL,
+            "HashAlgorithm" TEXT NOT NULL,
+            "IsConfirmed" INTEGER NOT NULL,
+            "IsActive" INTEGER NOT NULL,
+            "LastUsedTimeStep" INTEGER NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL
+        );
+        CREATE TABLE "PushDevices" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "DeviceName" TEXT NOT NULL,
+            "PublicKeySpkiPem" TEXT NOT NULL,
+            "DeviceTokenHash" TEXT NOT NULL,
+            "IsActive" INTEGER NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL,
+            "LastSeenAtUtc" INTEGER NULL
+        );
+        CREATE TABLE "PushChallenges" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "MachineName" TEXT NOT NULL,
+            "ClientIp" TEXT NOT NULL,
+            "Scenario" INTEGER NOT NULL,
+            "MatchNumber" TEXT NOT NULL,
+            "ChallengeNonce" TEXT NOT NULL,
+            "Status" INTEGER NOT NULL,
+            "MatchFailures" INTEGER NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL,
+            "ExpiresAtUtc" INTEGER NOT NULL,
+            "ResolvedAtUtc" INTEGER NULL,
+            "ResolvedByDeviceId" TEXT NULL,
+            "DecisionTokenIssued" INTEGER NOT NULL,
+            "DecisionTokenIssuedAtUtc" INTEGER NULL,
+            "CorrelationId" TEXT NOT NULL
+        );
+        CREATE TABLE "RecoveryCodes" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "CodeHash" TEXT NOT NULL,
+            "IsUsed" INTEGER NOT NULL,
+            "UsedAtUtc" INTEGER NULL,
+            "CreatedAtUtc" INTEGER NOT NULL
+        );
+        CREATE TABLE "RegisteredMachines" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "MachineName" TEXT NOT NULL,
+            "Domain" TEXT NOT NULL,
+            "ClientCertThumbprint" TEXT NULL,
+            "ApiKeyPrefix" TEXT NOT NULL,
+            "ApiKeyHash" TEXT NOT NULL,
+            "EncryptedHmacKeyBase64" TEXT NOT NULL,
+            "HmacNonceBase64" TEXT NOT NULL,
+            "HmacTagBase64" TEXT NOT NULL,
+            "IsActive" INTEGER NOT NULL,
+            "ApprovalStatus" TEXT NOT NULL,
+            "EnrollmentRequestedFromIp" TEXT NULL,
+            "EnrollmentPickupTokenHash" TEXT NULL,
+            "EnrollmentPickupExpiresAtUtc" INTEGER NULL,
+            "PendingApiKeyCiphertext" TEXT NULL,
+            "PendingApiKeyNonce" TEXT NULL,
+            "PendingApiKeyTag" TEXT NULL,
+            "AgentVersion" TEXT NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL,
+            "LastSeenAtUtc" INTEGER NULL
+        );
+        CREATE TABLE "PolicyRules" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "Name" TEXT NOT NULL,
+            "Priority" INTEGER NOT NULL,
+            "TargetAdGroup" TEXT NOT NULL,
+            "TargetOuDn" TEXT NULL,
+            "RequireForLogon" INTEGER NOT NULL,
+            "RequireForUnlock" INTEGER NOT NULL,
+            "RequireForRdp" INTEGER NOT NULL,
+            "RequireForUac" INTEGER NOT NULL,
+            "AllowUnenrolledGrace" INTEGER NOT NULL,
+            "AllowLoginScreenEnrollment" INTEGER NOT NULL,
+            "TrustedMachineWindowMinutes" INTEGER NOT NULL,
+            "TrustedWindowIncludeLogon" INTEGER NOT NULL,
+            "BypassBreakGlass" INTEGER NOT NULL,
+            "FailBehavior" INTEGER NOT NULL,
+            "IsEnabled" INTEGER NOT NULL,
+            "UpdatedAtUtc" INTEGER NOT NULL
+        );
+        CREATE TABLE "AuditEvents" (
+            "Id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            "TimestampUtc" INTEGER NOT NULL,
+            "CorrelationId" TEXT NOT NULL,
+            "EventType" TEXT NOT NULL,
+            "Outcome" TEXT NOT NULL,
+            "Domain" TEXT NOT NULL,
+            "Username" TEXT NOT NULL,
+            "MachineName" TEXT NOT NULL,
+            "ClientIp" TEXT NOT NULL,
+            "Scenario" INTEGER NOT NULL,
+            "FactorUsed" TEXT NULL,
+            "Detail" TEXT NOT NULL
+        );
+        CREATE TABLE "ConsumedDecisionTokens" (
+            "Nonce" TEXT NOT NULL PRIMARY KEY,
+            "ExpiresAtUtc" INTEGER NOT NULL,
+            "ConsumedAtUtc" INTEGER NOT NULL
+        );
+        CREATE TABLE "TrustedMachineSessions" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "UserId" TEXT NOT NULL,
+            "MachineName" TEXT NOT NULL,
+            "TrustedUntilUtc" INTEGER NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL,
+            "LastUsedAtUtc" INTEGER NOT NULL
+        );
+        CREATE TABLE "AdminAccounts" (
+            "Id" TEXT NOT NULL PRIMARY KEY,
+            "Username" TEXT NOT NULL,
+            "PasswordHash" TEXT NOT NULL,
+            "Role" TEXT NOT NULL,
+            "AuthSource" TEXT NOT NULL,
+            "IsActive" INTEGER NOT NULL,
+            "FailedAttempts" INTEGER NOT NULL,
+            "LockoutUntilUtc" INTEGER NULL,
+            "EncryptedTotpSecretBase64" TEXT NULL,
+            "TotpNonceBase64" TEXT NULL,
+            "TotpTagBase64" TEXT NULL,
+            "IsMfaEnrolled" INTEGER NOT NULL,
+            "TotpLastUsedTimeStep" INTEGER NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL,
+            "LastLoginAtUtc" INTEGER NULL
+        );
+        """;
+
+    private const string V202SqlServerSchema = """
+        CREATE TABLE [dbo].[Users] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [Domain] nvarchar(64) NOT NULL,
+            [SamAccountName] nvarchar(128) NOT NULL,
+            [UserPrincipalName] nvarchar(256) NULL,
+            [DisplayName] nvarchar(256) NOT NULL,
+            [IsBreakGlass] bit NOT NULL,
+            [IsDisabled] bit NOT NULL,
+            [FailedAttempts] int NOT NULL,
+            [LockoutUntilUtc] datetimeoffset NULL,
+            [PreferredCompletionMode] int NOT NULL,
+            [CreatedAtUtc] datetimeoffset NOT NULL,
+            [LastAuthenticatedAtUtc] datetimeoffset NULL,
+            [LoginEnrollmentCodeHash] nvarchar(max) NULL,
+            [LoginEnrollmentCodeExpiresAtUtc] datetimeoffset NULL,
+            [LoginEnrollmentFailedAttempts] int NOT NULL,
+            [PushPairingCodeHash] nvarchar(max) NULL,
+            [PushPairingCodeExpiresAtUtc] datetimeoffset NULL,
+            [PushPairingCodeFailedAttempts] int NOT NULL,
+            [TemporaryBypassUntilUtc] datetimeoffset NULL,
+            [TemporaryBypassRemainingUses] int NULL,
+            [TemporaryBypassReason] nvarchar(max) NULL,
+            [TemporaryBypassGrantedBy] nvarchar(max) NULL
+        );
+        CREATE TABLE [dbo].[TotpEnrollments] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [UserId] uniqueidentifier NOT NULL,
+            [Label] nvarchar(128) NOT NULL,
+            [EncryptedSecretBase64] nvarchar(max) NOT NULL,
+            [NonceBase64] nvarchar(max) NOT NULL,
+            [TagBase64] nvarchar(max) NOT NULL,
+            [KeyVersion] int NOT NULL,
+            [Digits] int NOT NULL,
+            [PeriodSeconds] int NOT NULL,
+            [HashAlgorithm] nvarchar(16) NOT NULL,
+            [IsConfirmed] bit NOT NULL,
+            [IsActive] bit NOT NULL,
+            [LastUsedTimeStep] bigint NOT NULL,
+            [CreatedAtUtc] datetimeoffset NOT NULL
+        );
+        CREATE TABLE [dbo].[PushDevices] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [UserId] uniqueidentifier NOT NULL,
+            [DeviceName] nvarchar(128) NOT NULL,
+            [PublicKeySpkiPem] nvarchar(2048) NOT NULL,
+            [DeviceTokenHash] nvarchar(max) NOT NULL,
+            [IsActive] bit NOT NULL,
+            [CreatedAtUtc] datetimeoffset NOT NULL,
+            [LastSeenAtUtc] datetimeoffset NULL
+        );
+        CREATE TABLE [dbo].[PushChallenges] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [UserId] uniqueidentifier NOT NULL,
+            [MachineName] nvarchar(128) NOT NULL,
+            [ClientIp] nvarchar(64) NOT NULL,
+            [Scenario] int NOT NULL,
+            [MatchNumber] nvarchar(8) NOT NULL,
+            [ChallengeNonce] nvarchar(128) NOT NULL,
+            [Status] int NOT NULL,
+            [MatchFailures] int NOT NULL,
+            [CreatedAtUtc] datetimeoffset NOT NULL,
+            [ExpiresAtUtc] datetimeoffset NOT NULL,
+            [ResolvedAtUtc] datetimeoffset NULL,
+            [ResolvedByDeviceId] uniqueidentifier NULL,
+            [DecisionTokenIssued] bit NOT NULL,
+            [DecisionTokenIssuedAtUtc] datetimeoffset NULL,
+            [CorrelationId] nvarchar(64) NOT NULL
+        );
+        CREATE TABLE [dbo].[RecoveryCodes] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [UserId] uniqueidentifier NOT NULL,
+            [CodeHash] nvarchar(512) NOT NULL,
+            [IsUsed] bit NOT NULL,
+            [UsedAtUtc] datetimeoffset NULL,
+            [CreatedAtUtc] datetimeoffset NOT NULL
+        );
+        CREATE TABLE [dbo].[RegisteredMachines] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [MachineName] nvarchar(128) NOT NULL,
+            [Domain] nvarchar(64) NOT NULL,
+            [ClientCertThumbprint] nvarchar(128) NULL,
+            [ApiKeyPrefix] nvarchar(24) NOT NULL,
+            [ApiKeyHash] nvarchar(max) NOT NULL,
+            [EncryptedHmacKeyBase64] nvarchar(max) NOT NULL,
+            [HmacNonceBase64] nvarchar(max) NOT NULL,
+            [HmacTagBase64] nvarchar(max) NOT NULL,
+            [IsActive] bit NOT NULL,
+            [ApprovalStatus] nvarchar(max) NOT NULL,
+            [EnrollmentRequestedFromIp] nvarchar(max) NULL,
+            [EnrollmentPickupTokenHash] nvarchar(max) NULL,
+            [EnrollmentPickupExpiresAtUtc] datetimeoffset NULL,
+            [PendingApiKeyCiphertext] nvarchar(max) NULL,
+            [PendingApiKeyNonce] nvarchar(max) NULL,
+            [PendingApiKeyTag] nvarchar(max) NULL,
+            [AgentVersion] nvarchar(max) NOT NULL,
+            [CreatedAtUtc] datetimeoffset NOT NULL,
+            [LastSeenAtUtc] datetimeoffset NULL
+        );
+        CREATE TABLE [dbo].[PolicyRules] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [Name] nvarchar(128) NOT NULL,
+            [Priority] int NOT NULL,
+            [TargetAdGroup] nvarchar(256) NOT NULL,
+            [TargetOuDn] nvarchar(512) NULL,
+            [RequireForLogon] bit NOT NULL,
+            [RequireForUnlock] bit NOT NULL,
+            [RequireForRdp] bit NOT NULL,
+            [RequireForUac] bit NOT NULL,
+            [AllowUnenrolledGrace] bit NOT NULL,
+            [AllowLoginScreenEnrollment] bit NOT NULL,
+            [TrustedMachineWindowMinutes] int NOT NULL,
+            [TrustedWindowIncludeLogon] bit NOT NULL,
+            [BypassBreakGlass] bit NOT NULL,
+            [FailBehavior] int NOT NULL,
+            [IsEnabled] bit NOT NULL,
+            [UpdatedAtUtc] datetimeoffset NOT NULL
+        );
+        CREATE TABLE [dbo].[AuditEvents] (
+            [Id] bigint IDENTITY(1,1) NOT NULL PRIMARY KEY,
+            [TimestampUtc] datetimeoffset NOT NULL,
+            [CorrelationId] nvarchar(64) NOT NULL,
+            [EventType] nvarchar(64) NOT NULL,
+            [Outcome] nvarchar(64) NOT NULL,
+            [Domain] nvarchar(64) NOT NULL,
+            [Username] nvarchar(128) NOT NULL,
+            [MachineName] nvarchar(128) NOT NULL,
+            [ClientIp] nvarchar(64) NOT NULL,
+            [Scenario] int NOT NULL,
+            [FactorUsed] nvarchar(32) NULL,
+            [Detail] nvarchar(512) NOT NULL
+        );
+        CREATE TABLE [dbo].[ConsumedDecisionTokens] (
+            [Nonce] nvarchar(64) NOT NULL PRIMARY KEY,
+            [ExpiresAtUtc] datetimeoffset NOT NULL,
+            [ConsumedAtUtc] datetimeoffset NOT NULL
+        );
+        CREATE TABLE [dbo].[TrustedMachineSessions] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [UserId] uniqueidentifier NOT NULL,
+            [MachineName] nvarchar(128) NOT NULL,
+            [TrustedUntilUtc] datetimeoffset NOT NULL,
+            [CreatedAtUtc] datetimeoffset NOT NULL,
+            [LastUsedAtUtc] datetimeoffset NOT NULL
+        );
+        CREATE TABLE [dbo].[AdminAccounts] (
+            [Id] uniqueidentifier NOT NULL PRIMARY KEY,
+            [Username] nvarchar(128) NOT NULL,
+            [PasswordHash] nvarchar(max) NOT NULL,
+            [Role] nvarchar(max) NOT NULL,
+            [AuthSource] nvarchar(max) NOT NULL,
+            [IsActive] bit NOT NULL,
+            [FailedAttempts] int NOT NULL,
+            [LockoutUntilUtc] datetimeoffset NULL,
+            [EncryptedTotpSecretBase64] nvarchar(max) NULL,
+            [TotpNonceBase64] nvarchar(max) NULL,
+            [TotpTagBase64] nvarchar(max) NULL,
+            [IsMfaEnrolled] bit NOT NULL,
+            [TotpLastUsedTimeStep] bigint NOT NULL,
+            [CreatedAtUtc] datetimeoffset NOT NULL,
+            [LastLoginAtUtc] datetimeoffset NULL
+        );
+        """;
+
+    private const string V202PostgreSqlSchema = """
+        CREATE TABLE "Users" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "Domain" character varying(64) NOT NULL,
+            "SamAccountName" character varying(128) NOT NULL,
+            "UserPrincipalName" character varying(256) NULL,
+            "DisplayName" character varying(256) NOT NULL,
+            "IsBreakGlass" boolean NOT NULL,
+            "IsDisabled" boolean NOT NULL,
+            "FailedAttempts" integer NOT NULL,
+            "LockoutUntilUtc" timestamp with time zone NULL,
+            "PreferredCompletionMode" integer NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL,
+            "LastAuthenticatedAtUtc" timestamp with time zone NULL,
+            "LoginEnrollmentCodeHash" text NULL,
+            "LoginEnrollmentCodeExpiresAtUtc" timestamp with time zone NULL,
+            "LoginEnrollmentFailedAttempts" integer NOT NULL,
+            "PushPairingCodeHash" text NULL,
+            "PushPairingCodeExpiresAtUtc" timestamp with time zone NULL,
+            "PushPairingCodeFailedAttempts" integer NOT NULL,
+            "TemporaryBypassUntilUtc" timestamp with time zone NULL,
+            "TemporaryBypassRemainingUses" integer NULL,
+            "TemporaryBypassReason" text NULL,
+            "TemporaryBypassGrantedBy" text NULL
+        );
+        CREATE TABLE "TotpEnrollments" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "UserId" uuid NOT NULL,
+            "Label" character varying(128) NOT NULL,
+            "EncryptedSecretBase64" text NOT NULL,
+            "NonceBase64" text NOT NULL,
+            "TagBase64" text NOT NULL,
+            "KeyVersion" integer NOT NULL,
+            "Digits" integer NOT NULL,
+            "PeriodSeconds" integer NOT NULL,
+            "HashAlgorithm" character varying(16) NOT NULL,
+            "IsConfirmed" boolean NOT NULL,
+            "IsActive" boolean NOT NULL,
+            "LastUsedTimeStep" bigint NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL
+        );
+        CREATE TABLE "PushDevices" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "UserId" uuid NOT NULL,
+            "DeviceName" character varying(128) NOT NULL,
+            "PublicKeySpkiPem" character varying(2048) NOT NULL,
+            "DeviceTokenHash" text NOT NULL,
+            "IsActive" boolean NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL,
+            "LastSeenAtUtc" timestamp with time zone NULL
+        );
+        CREATE TABLE "PushChallenges" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "UserId" uuid NOT NULL,
+            "MachineName" character varying(128) NOT NULL,
+            "ClientIp" character varying(64) NOT NULL,
+            "Scenario" integer NOT NULL,
+            "MatchNumber" character varying(8) NOT NULL,
+            "ChallengeNonce" character varying(128) NOT NULL,
+            "Status" integer NOT NULL,
+            "MatchFailures" integer NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL,
+            "ExpiresAtUtc" timestamp with time zone NOT NULL,
+            "ResolvedAtUtc" timestamp with time zone NULL,
+            "ResolvedByDeviceId" uuid NULL,
+            "DecisionTokenIssued" boolean NOT NULL,
+            "DecisionTokenIssuedAtUtc" timestamp with time zone NULL,
+            "CorrelationId" character varying(64) NOT NULL
+        );
+        CREATE TABLE "RecoveryCodes" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "UserId" uuid NOT NULL,
+            "CodeHash" character varying(512) NOT NULL,
+            "IsUsed" boolean NOT NULL,
+            "UsedAtUtc" timestamp with time zone NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL
+        );
+        CREATE TABLE "RegisteredMachines" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "MachineName" character varying(128) NOT NULL,
+            "Domain" character varying(64) NOT NULL,
+            "ClientCertThumbprint" character varying(128) NULL,
+            "ApiKeyPrefix" character varying(24) NOT NULL,
+            "ApiKeyHash" text NOT NULL,
+            "EncryptedHmacKeyBase64" text NOT NULL,
+            "HmacNonceBase64" text NOT NULL,
+            "HmacTagBase64" text NOT NULL,
+            "IsActive" boolean NOT NULL,
+            "ApprovalStatus" text NOT NULL,
+            "EnrollmentRequestedFromIp" text NULL,
+            "EnrollmentPickupTokenHash" text NULL,
+            "EnrollmentPickupExpiresAtUtc" timestamp with time zone NULL,
+            "PendingApiKeyCiphertext" text NULL,
+            "PendingApiKeyNonce" text NULL,
+            "PendingApiKeyTag" text NULL,
+            "AgentVersion" text NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL,
+            "LastSeenAtUtc" timestamp with time zone NULL
+        );
+        CREATE TABLE "PolicyRules" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "Name" character varying(128) NOT NULL,
+            "Priority" integer NOT NULL,
+            "TargetAdGroup" character varying(256) NOT NULL,
+            "TargetOuDn" character varying(512) NULL,
+            "RequireForLogon" boolean NOT NULL,
+            "RequireForUnlock" boolean NOT NULL,
+            "RequireForRdp" boolean NOT NULL,
+            "RequireForUac" boolean NOT NULL,
+            "AllowUnenrolledGrace" boolean NOT NULL,
+            "AllowLoginScreenEnrollment" boolean NOT NULL,
+            "TrustedMachineWindowMinutes" integer NOT NULL,
+            "TrustedWindowIncludeLogon" boolean NOT NULL,
+            "BypassBreakGlass" boolean NOT NULL,
+            "FailBehavior" integer NOT NULL,
+            "IsEnabled" boolean NOT NULL,
+            "UpdatedAtUtc" timestamp with time zone NOT NULL
+        );
+        CREATE TABLE "AuditEvents" (
+            "Id" bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL PRIMARY KEY,
+            "TimestampUtc" timestamp with time zone NOT NULL,
+            "CorrelationId" character varying(64) NOT NULL,
+            "EventType" character varying(64) NOT NULL,
+            "Outcome" character varying(64) NOT NULL,
+            "Domain" character varying(64) NOT NULL,
+            "Username" character varying(128) NOT NULL,
+            "MachineName" character varying(128) NOT NULL,
+            "ClientIp" character varying(64) NOT NULL,
+            "Scenario" integer NOT NULL,
+            "FactorUsed" character varying(32) NULL,
+            "Detail" character varying(512) NOT NULL
+        );
+        CREATE TABLE "ConsumedDecisionTokens" (
+            "Nonce" character varying(64) NOT NULL PRIMARY KEY,
+            "ExpiresAtUtc" timestamp with time zone NOT NULL,
+            "ConsumedAtUtc" timestamp with time zone NOT NULL
+        );
+        CREATE TABLE "TrustedMachineSessions" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "UserId" uuid NOT NULL,
+            "MachineName" character varying(128) NOT NULL,
+            "TrustedUntilUtc" timestamp with time zone NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL,
+            "LastUsedAtUtc" timestamp with time zone NOT NULL
+        );
+        CREATE TABLE "AdminAccounts" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "Username" character varying(128) NOT NULL,
+            "PasswordHash" text NOT NULL,
+            "Role" text NOT NULL,
+            "AuthSource" text NOT NULL,
+            "IsActive" boolean NOT NULL,
+            "FailedAttempts" integer NOT NULL,
+            "LockoutUntilUtc" timestamp with time zone NULL,
+            "EncryptedTotpSecretBase64" text NULL,
+            "TotpNonceBase64" text NULL,
+            "TotpTagBase64" text NULL,
+            "IsMfaEnrolled" boolean NOT NULL,
+            "TotpLastUsedTimeStep" bigint NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL,
+            "LastLoginAtUtc" timestamp with time zone NULL
+        );
+        """;
 }

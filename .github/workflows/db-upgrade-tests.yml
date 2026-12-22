@@ -1,0 +1,56 @@
+name: Database Upgrade Tests (SQL Server & PostgreSQL)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  real-db-upgrades:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: StrongPgPassword!2026
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: "StrongSqlPassword!2026"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P StrongSqlPassword!2026 -C -Q 'SELECT 1' || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P StrongSqlPassword!2026 -Q 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Restore & Test Core + Server against real SQLite, SQL Server 2022, and PostgreSQL 16
+        env:
+          DOMAINGATE_TEST_SQLSERVER_CONNSTR: "Server=127.0.0.1,1433;Database=master;User Id=sa;Password=StrongSqlPassword!2026;TrustServerCertificate=True;"
+          DOMAINGATE_TEST_POSTGRES_CONNSTR: "Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres;Password=StrongPgPassword!2026;"
+        run: |
+          dotnet test tests/DomainGate.Core.Tests/DomainGate.Core.Tests.csproj -c Release --verbosity normal
+          dotnet test tests/DomainGate.Server.Tests/DomainGate.Server.Tests.csproj -c Release --verbosity normal

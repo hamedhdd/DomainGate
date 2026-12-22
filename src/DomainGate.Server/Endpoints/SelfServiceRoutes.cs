@@ -78,7 +78,7 @@ public static class SelfServiceRoutes
             if (!adOptions.IsManagedDomain(rawDomain))
             {
                 await audit.WriteAsync(new AuditEventEntry(
-                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, "SELF-SERVICE", ip,
+                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, ReservedMachineNames.SelfService, ip,
                     LogonScenario.InteractiveLogon, "Totp", "Rejected: unmanaged domain."), ct);
                 return Results.Json(new { error = GenericAuthError }, statusCode: StatusCodes.Status401Unauthorized);
             }
@@ -87,19 +87,19 @@ public static class SelfServiceRoutes
             if (!adOk)
             {
                 await audit.WriteAsync(new AuditEventEntry(
-                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, "SELF-SERVICE", ip,
+                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, ReservedMachineNames.SelfService, ip,
                     LogonScenario.InteractiveLogon, "Totp", "Rejected: invalid AD password."), ct);
                 return Results.Json(new { error = GenericAuthError }, statusCode: StatusCodes.Status401Unauthorized);
             }
 
             var mfaRes = await orchestrator.VerifyFactorAsync(new MfaVerificationRequest(
-                canonicalDomain, username, MfaFactorType.Totp, body.Code.Trim(), "SELF-SERVICE", ip,
+                canonicalDomain, username, MfaFactorType.Totp, body.Code.Trim(), ReservedMachineNames.SelfService, ip,
                 LogonScenario.InteractiveLogon, corr, MachineId: null, SkipMachineLimitsAndSpray: true), ct);
             if (!mfaRes.Succeeded)
             {
                 // Keep detailed failure reason in audit log only; return identical generic 401 to browser.
                 await audit.WriteAsync(new AuditEventEntry(
-                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, "SELF-SERVICE", ip,
+                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, ReservedMachineNames.SelfService, ip,
                     LogonScenario.InteractiveLogon, "Totp", $"Rejected MFA: {mfaRes.Message}"), ct);
                 return Results.Json(new { error = GenericAuthError }, statusCode: StatusCodes.Status401Unauthorized);
             }
@@ -108,7 +108,7 @@ public static class SelfServiceRoutes
             if (user is null || user.IsDisabled)
             {
                 await audit.WriteAsync(new AuditEventEntry(
-                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, "SELF-SERVICE", ip,
+                    corr, "SelfServiceLogin", "Failed", canonicalDomain, username, ReservedMachineNames.SelfService, ip,
                     LogonScenario.InteractiveLogon, "Totp", "Rejected: user not found or disabled."), ct);
                 return Results.Json(new { error = GenericAuthError }, statusCode: StatusCodes.Status401Unauthorized);
             }
@@ -137,7 +137,7 @@ public static class SelfServiceRoutes
             });
 
             await audit.WriteAsync(new AuditEventEntry(
-                corr, "SelfServiceLogin", "Succeeded", user.Domain, user.SamAccountName, "SELF-SERVICE", ip,
+                corr, "SelfServiceLogin", "Succeeded", user.Domain, user.SamAccountName, ReservedMachineNames.SelfService, ip,
                 LogonScenario.InteractiveLogon, "Totp", "User authenticated to Self-Service Portal with AD password + TOTP."), ct);
 
             return Results.Ok(new
@@ -211,7 +211,7 @@ public static class SelfServiceRoutes
             var corr = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
             var ip = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
             var init = await orchestrator.InitiatePushAsync(new PushInitiationRequest(
-                user.Domain, user.SamAccountName, "SELF-SERVICE", ip, LogonScenario.InteractiveLogon, corr, SkipMachineRateLimit: true), ct);
+                user.Domain, user.SamAccountName, ReservedMachineNames.SelfService, ip, LogonScenario.InteractiveLogon, corr, SkipMachineRateLimit: true, IsSelfService: true), ct);
             if (!init.Succeeded)
                 return Results.BadRequest(new { error = init.Message });
 
@@ -239,7 +239,7 @@ public static class SelfServiceRoutes
                 return Results.BadRequest(new { error = "Push challenge does not belong to this self-service session." });
 
             var ch = await challenges.FindByIdAsync(body.ChallengeId, ct);
-            if (ch is null || ch.UserId != user.Id || ch.MachineName != "SELF-SERVICE" || ch.ExpiresAtUtc < now)
+            if (ch is null || ch.UserId != user.Id || !ch.IsSelfService || ch.ExpiresAtUtc < now)
                 return Results.BadRequest(new { error = "Push challenge not found or expired." });
 
             if (ch.Status != PushChallengeStatus.Approved)
@@ -255,7 +255,7 @@ public static class SelfServiceRoutes
 
             await audit.WriteAsync(new AuditEventEntry(
                 http.Items["CorrelationId"]?.ToString() ?? "-", "SelfServicePushStepUp", "Approved",
-                user.Domain, user.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                user.Domain, user.SamAccountName, ReservedMachineNames.SelfService, http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 LogonScenario.InteractiveLogon, "Push", "User completed push step-up on enrolled device for self-service factor changes."), ct);
 
             return Results.Ok(new { approved = true, status = "Approved" });
@@ -339,7 +339,7 @@ public static class SelfServiceRoutes
             await trustedSessions.RevokeForUserAsync(user.Id, ct);
             await audit.WriteAsync(new AuditEventEntry(
                 http.Items["CorrelationId"]?.ToString() ?? "-", "SelfServiceTrustedMachinesRevoked", "Revoked",
-                user.Domain, user.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                user.Domain, user.SamAccountName, ReservedMachineNames.SelfService, http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 LogonScenario.Unknown, null, "User revoked all active trusted-machine sessions."), ct);
 
             return Results.Ok(new { revoked = true });
@@ -395,7 +395,7 @@ public static class SelfServiceRoutes
 
         await audit.WriteAsync(new AuditEventEntry(
             http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_SelfServiceFactorChanged", "Succeeded",
-            user.Domain, user.SamAccountName, "SELF-SERVICE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            user.Domain, user.SamAccountName, ReservedMachineNames.SelfService, http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
             LogonScenario.Unknown, "SelfService", $"Self-service factor change: {actionSummary} (oobNotified={oobNotified})."), ct);
     }
 

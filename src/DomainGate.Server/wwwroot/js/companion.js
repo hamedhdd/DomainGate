@@ -166,7 +166,7 @@
     }
 
     for (const ch of list) {
-      const isSelfService = (ch.machineName || '').toUpperCase() === 'SELF-SERVICE';
+      const isSelfService = Boolean(ch.isSelfService);
       const card = el('div', 'challenge-card');
       card.appendChild(el('div', 'panel-title', isSelfService
         ? `Self-service: add a factor, requested from IP ${ch.clientIp || 'unknown'}`

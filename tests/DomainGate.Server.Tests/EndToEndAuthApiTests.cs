@@ -1834,4 +1834,93 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             Assert.Equal(HttpStatusCode.OK, (await client1.SendAsync(goodClaim)).StatusCode);
         }
     }
+
+    [Fact]
+    public async Task ReservedMachineName_RefusesSelfServiceRegistrationAndAutoEnroll_AndStepUpRejectsNonSelfServicePush()
+    {
+        // 1. Registering "self-service" (lowercase) via Admin Console returns 400 Bad Request
+        using var adminClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        await CompleteAdminLoginAndMfaEnrollAsync(adminClient, "secadmin", "StrongTestAdmin!2026");
+
+        using (var regReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/machines")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", machineName = "self-service" })
+        })
+        {
+            regReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.BadRequest, (await adminClient.SendAsync(regReq)).StatusCode);
+        }
+
+        // 2. Auto-enrolling "self-service" (lowercase) throws ArgumentException and writes ReservedName audit event
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                machSvc.RequestAutoEnrollmentAsync("CORP", "self-service$", null, "10.0.0.50"));
+
+            Assert.True(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(
+                db.AuditEvents, e => e.EventType == "MachineAutoEnroll" && e.Outcome == "ReservedName"));
+        }
+
+        // 3. Push from a normal workstation has IsSelfService=false and /step-up/confirm rejects it even if PendingStepUpChallengeId matches
+        await using var ssFactory = _factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("DomainGate:EnableSelfServicePortal", "true");
+        });
+        using var ssClient = ssFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        string totpSecret;
+        Guid normalChallengeId;
+        using (var scope = ssFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            var u = await enroll.EnsureUserAsync("CORP", "normalpushuser", "Normal Push User");
+            var prov = await enroll.BeginTotpEnrollmentAsync(u.Id, "Phone", "DomainGate", autoConfirm: true);
+            totpSecret = prov.Base32Secret;
+            using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            await enroll.RegisterPushDeviceAsync(u.Id, "Phone", ecdsa.ExportSubjectPublicKeyInfoPem());
+
+            var pushInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "normalpushuser", "WS-NORMAL-01", "10.0.0.20", LogonScenario.InteractiveLogon, "c-norm"));
+            Assert.True(pushInit.Succeeded);
+            normalChallengeId = pushInit.ChallengeId;
+
+            var ch = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.PushChallenges, c => c.Id == normalChallengeId);
+            Assert.False(ch.IsSelfService);
+            ch.Status = PushChallengeStatus.Approved;
+            await db.SaveChangesAsync();
+        }
+
+        var totp = new TotpAlgorithm();
+        string code = totp.ComputeCode(totp.DecodeBase32(totpSecret), DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        using (var authReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/authenticate")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", username = "normalpushuser", password = "AdAdminPass!2026", code })
+        })
+        {
+            authReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await ssClient.SendAsync(authReq)).StatusCode);
+        }
+
+        // Force-bind session's PendingStepUpChallengeId to the normal workstation push -> /step-up/confirm must still reject because IsSelfService == false
+        using (var scope = ssFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var sess = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.SelfServiceSessions, s => s.SamAccountName == "normalpushuser");
+            sess.PendingStepUpChallengeId = normalChallengeId;
+            await db.SaveChangesAsync();
+        }
+
+        using (var confirmReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/step-up/confirm")
+        {
+            Content = JsonContent.Create(new { challengeId = normalChallengeId })
+        })
+        {
+            confirmReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.BadRequest, (await ssClient.SendAsync(confirmReq)).StatusCode);
+        }
+    }
 }

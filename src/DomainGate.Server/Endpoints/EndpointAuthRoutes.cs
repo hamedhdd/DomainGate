@@ -29,7 +29,7 @@ public static class EndpointAuthRoutes
         {
             status = "healthy",
             product = "DomainGate",
-            version = "2.1.2",
+            version = "2.1.3",
             pkinitEnabled = pkinit.IsConfigured,
             utcTime = DateTimeOffset.UtcNow
         }));
@@ -512,6 +512,10 @@ public static class EndpointAuthRoutes
                     expiresAtUtc = res.ExpiresAtUtc,
                     message = "Workstation registration submitted and awaiting administrator approval."
                 });
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
             }
             catch (InvalidOperationException ex)
             {

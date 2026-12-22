@@ -647,6 +647,8 @@ public sealed class MachineRegistrationService
     {
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normMachine = LogSanitizer.Sanitize(machineName, 128).ToUpperInvariant();
+        if (ReservedMachineNames.IsReserved(normMachine))
+            throw new ArgumentException($"Machine name '{normMachine}' is reserved and cannot be registered.");
         var normThumb = string.IsNullOrWhiteSpace(clientCertThumbprint)
             ? null
             : clientCertThumbprint.Trim().Replace(" ", "").ToUpperInvariant();
@@ -811,6 +813,14 @@ public sealed class MachineRegistrationService
     {
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normMachine = LogSanitizer.Sanitize(machineName, 128).TrimEnd('$').ToUpperInvariant();
+        if (ReservedMachineNames.IsReserved(normMachine))
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                Guid.NewGuid().ToString("N")[..12], "MachineAutoEnroll", "ReservedName",
+                normDomain, "SYSTEM", normMachine, LogSanitizer.Sanitize(clientIp, 64), LogonScenario.Unknown, null,
+                $"Rejected auto-enrollment request for reserved machine name '{normMachine}'."), ct);
+            throw new ArgumentException($"Machine name '{normMachine}' is reserved and cannot be enrolled.");
+        }
         var normThumb = string.IsNullOrWhiteSpace(clientCertThumbprint)
             ? null
             : clientCertThumbprint.Trim().Replace(" ", "").ToUpperInvariant();

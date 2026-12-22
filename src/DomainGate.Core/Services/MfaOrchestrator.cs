@@ -298,6 +298,7 @@ public sealed class MfaOrchestrator
             MachineName = LogSanitizer.Sanitize(request.MachineName, 128),
             ClientIp = LogSanitizer.Sanitize(request.ClientIp, 64),
             Scenario = request.Scenario,
+            IsSelfService = request.IsSelfService,
             MatchNumber = matchNumber,
             ChallengeNonce = nonce,
             Status = PushChallengeStatus.Pending,

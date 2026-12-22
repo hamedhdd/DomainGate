@@ -30,6 +30,17 @@ public static class DatabaseInitializer
             await NormalizeManagedDomainAliasesAsync(db, adOptions, logger);
         }
 
+        // Warn if any existing active workstation uses a reserved synthetic name (e.g. SELF-SERVICE); do not auto-rename.
+        var reservedMachines = await db.RegisteredMachines.AsNoTracking()
+            .Where(m => m.IsActive && m.MachineName == ReservedMachineNames.SelfService)
+            .ToListAsync();
+        foreach (var rm in reservedMachines)
+        {
+            logger.LogWarning(
+                "SECURITY WARNING: Active workstation '{Domain}\\{MachineName}' ({Id}) uses the reserved name '{Reserved}'. Rename and re-register this workstation.",
+                rm.Domain, rm.MachineName, rm.Id, ReservedMachineNames.SelfService);
+        }
+
         if (!await db.PolicyRules.AnyAsync())
         {
             db.PolicyRules.Add(new DomainPolicyRule
@@ -179,6 +190,7 @@ public static class DatabaseInitializer
             await EnsureColumnAsync("Users", "TemporaryBypassReason", "TEXT NULL");
             await EnsureColumnAsync("Users", "TemporaryBypassGrantedBy", "TEXT NULL");
             await EnsureColumnAsync("Users", "LockoutCount", "INTEGER NOT NULL DEFAULT 0");
+            await EnsureColumnAsync("PushChallenges", "IsSelfService", "INTEGER NOT NULL DEFAULT 0");
             await EnsureColumnAsync("RegisteredMachines", "ApprovalStatus", "TEXT NOT NULL DEFAULT 'Approved'");
             await EnsureColumnAsync("RegisteredMachines", "HmacKeyVersion", "INTEGER NOT NULL DEFAULT 1");
             await EnsureColumnAsync("RegisteredMachines", "QuarantinedAtUtc", "INTEGER NULL");

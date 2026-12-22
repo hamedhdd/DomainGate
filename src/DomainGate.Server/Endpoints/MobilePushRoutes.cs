@@ -103,6 +103,7 @@ public static class MobilePushRoutes
                 {
                     challengeId = c.Id,
                     machineName = c.MachineName,
+                    isSelfService = c.IsSelfService,
                     clientIp = c.ClientIp,
                     scenario = c.Scenario.ToString(),
                     challengeNonce = c.ChallengeNonce,

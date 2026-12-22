@@ -1012,7 +1012,15 @@ public static class AdminRoutes
                 return Results.BadRequest(new { error = $"Domain must match the configured Active Directory domain '{canonicalDomain}'." });
 
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
-            var reg = await svc.RegisterOrRotateMachineAsync(canonicalDomain, body.MachineName, body.ClientCertThumbprint, ct);
+            MachineRegistrationResult reg;
+            try
+            {
+                reg = await svc.RegisterOrRotateMachineAsync(canonicalDomain, body.MachineName, body.ClientCertThumbprint, ct);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
             await audit.WriteAsync(new AuditEventEntry(
                 http.Items["CorrelationId"]?.ToString() ?? "-", "MachineRegistered", "Succeeded",
                 canonicalDomain, session.Username, LogSanitizer.Sanitize(body.MachineName, 128),

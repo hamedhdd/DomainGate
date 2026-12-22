@@ -71,7 +71,8 @@ public sealed record PushInitiationRequest(
     string ClientIp,
     LogonScenario Scenario,
     string CorrelationId,
-    bool SkipMachineRateLimit = false);
+    bool SkipMachineRateLimit = false,
+    bool IsSelfService = false);
 
 public sealed record PushInitiationResult(
     bool Succeeded,

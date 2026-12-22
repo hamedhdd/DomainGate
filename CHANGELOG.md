@@ -2,6 +2,14 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.1.3] - 2026-12-22
+
+### Security & Fixed
+- **Reserved `SELF-SERVICE` Machine Name & Explicit `PushChallenge.IsSelfService` Flag (`ReservedMachineNames.cs`, `EnrollmentAndMachineServices.cs`, `DatabaseInitializer.cs`, `SelfServiceRoutes.cs`, `MobilePushRoutes.cs`, `companion.js`):**
+  - Centralized `ReservedMachineNames.SelfService` across `SelfServiceRoutes.cs` and refused registration and auto-enrollment of `SELF-SERVICE` (case-insensitive, returning `400 Bad Request` and writing a `ReservedName` audit event on auto-enroll).
+  - Added startup `SECURITY WARNING` in `DatabaseInitializer` if any active workstation is already registered under `SELF-SERVICE`.
+  - Added explicit `PushChallenge.IsSelfService` boolean column (with SQLite upgrade migration), exposed `isSelfService` on `/api/v1/mobile/challenges/pending`, updated `companion.js` to check `ch.isSelfService`, and updated `/api/v1/self-service/step-up/confirm` to require `ch.IsSelfService` so normal workstation pushes can never satisfy self-service step-up.
+
 ## [2.1.2] - 2026-12-22
 
 ### Fixed

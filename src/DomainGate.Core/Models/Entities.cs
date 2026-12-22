@@ -97,6 +97,7 @@ public sealed class PushChallenge
     public string MachineName { get; set; } = string.Empty;
     public string ClientIp { get; set; } = string.Empty;
     public LogonScenario Scenario { get; set; }
+    public bool IsSelfService { get; set; }
     public string MatchNumber { get; set; } = string.Empty;
     public string ChallengeNonce { get; set; } = string.Empty;
     public PushChallengeStatus Status { get; set; } = PushChallengeStatus.Pending;

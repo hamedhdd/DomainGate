@@ -764,6 +764,16 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
                     return S_OK;
                 }
 
+#ifndef DOMAINGATE_ENABLE_TEST_HOOKS
+                // SECURITY: Never expose first-time TOTP QR/secret on a non-secure interactive user desktop
+                // (e.g. non-secure UAC or third-party CredUI where user-session processes could capture the screen).
+                if (!IsRunningOnSecureWinlogonDesktop() && GetSystemMetrics(SM_REMOTESESSION) == 0) {
+                    if (ppszOptionalStatusText) AllocCoTaskString(L"Set up 2FA from the self-service portal.", ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+                    return S_OK;
+                }
+#endif
+
                 // SECURITY: Never initiate login-screen enrollment while the password is still unverified locally.
                 if (!skipPwd && deferPwdToLsa) {
                     ICredentialProviderCredentialEvents* ev = nullptr;
@@ -801,11 +811,9 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
 
                 HBITMAP qrBmp = CreateQrDibBitmap(eb.qrSize, eb.qrModules);
                 std::wstring groupedKey = FormatBase32Groups(eb.base32Secret.str());
-                std::wstring prompt = L"Enter the 6-digit code from your Authenticator app and press Enter. (Leave blank + Enter to re-open QR";
-                if (!groupedKey.empty()) {
-                    prompt += L" | Key: " + groupedKey;
-                }
-                prompt += L")";
+                // Never place the raw TOTP secret key into tile status text (_statusText / FID_SMALL_TEXT),
+                // since LogonUI retains its own copy of field text. The QR window displays the key securely.
+                const std::wstring prompt = L"Scan the QR code and enter the 6-digit code from your Authenticator app. (Leave blank + Enter to re-open QR)";
 
                 ICredentialProviderCredentialEvents* ev = nullptr;
                 HBITMAP bmpForEvent = nullptr;
@@ -861,17 +869,20 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
                     }
                 }
 
+                // Only show LogonUI's intermediate OK screen when the QR window could not be displayed
+                // (e.g., headless COM harness). Include the manual setup key ONLY in this one-off fallback message.
+                if (!qrWin) {
+                    std::wstring fallbackMsg = L"Enter the setup key into your authenticator app and type the 6-digit code to finish 2FA setup.";
+                    if (!groupedKey.empty()) {
+                        fallbackMsg += L" Key: " + groupedKey;
+                    }
+                    if (ppszOptionalStatusText) AllocCoTaskString(fallbackMsg, ppszOptionalStatusText);
+                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
+                    SecureZeroMemory(fallbackMsg.data(), fallbackMsg.size() * sizeof(wchar_t));
+                }
+
                 if (!groupedKey.empty()) SecureZeroMemory(groupedKey.data(), groupedKey.size() * sizeof(wchar_t));
                 if (!eb.qrModules.empty()) SecureZeroMemory(eb.qrModules.data(), eb.qrModules.size());
-
-                // Only show LogonUI's intermediate OK screen when the QR window could not be displayed
-                // (e.g., headless COM harness). When the modeless QR window is open, return straight
-                // to the focused 6-digit code input box so the user can scan and type immediately.
-                if (!qrWin) {
-                    if (ppszOptionalStatusText) AllocCoTaskString(L"Enter the setup key into your authenticator app and type the 6-digit code to finish 2FA setup.", ppszOptionalStatusText);
-                    if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
-                }
-                if (!prompt.empty()) SecureZeroMemory(prompt.data(), prompt.size() * sizeof(wchar_t));
                 return S_OK;
             } else if (policy.decision == L"Deny") {
                 if (ppszOptionalStatusText) AllocCoTaskString(policy.message.empty() ? L"Sign-in denied by DomainGate policy." : policy.message, ppszOptionalStatusText);
@@ -954,6 +965,7 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             _mfaCode.scrub();
             _approvedPush.Clear();
             _pendingEnrollment.Clear();
+            _statusText = L"Enter your domain credentials and 6-digit MFA code.";
         }
 
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;

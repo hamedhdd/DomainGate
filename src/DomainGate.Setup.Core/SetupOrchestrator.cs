@@ -54,7 +54,7 @@ public sealed class SetupOrchestrator
             new PreflightUpgradeValidationStep(rks),
             new ProvisionGmsaStep(pr),
             new StopExistingServiceStep(sl, rollback),
-            new CopyServerBinariesAndHardenAclStep(rks, rollback),
+            new CopyServerBinariesAndHardenAclStep(rks, rollback, sl),
             new WriteServerConfigStep(ci, rollback),
             new InstallWindowsServiceStep(pr, rks, sl, rollback),
             new ConfigureFirewallStep(pr),
@@ -202,7 +202,30 @@ public sealed class SetupOrchestrator
                         }
                     }
 
-                    // 4. If service account changed during upgrade, restore NTFS ACLs + TLS private-key Read ACL + SCM obj=/binPath=/sidtype
+                    // 4. Revoke newly granted TLS private-key Read ACL on rollback, and restore previous NTFS/TLS/SCM state
+                    if (!string.IsNullOrWhiteSpace(_rollbackContext.GrantedTlsPrivateKeyPath)
+                        && !string.IsNullOrWhiteSpace(_rollbackContext.GrantedTlsPrivateKeyAccount)
+                        && _rollbackCertInspector is not null)
+                    {
+                        bool sameThumbprintAndAccount = string.Equals(_rollbackContext.PreviousTlsThumbprint, options.TlsCertThumbprint.Trim().Replace(" ", "").Replace(":", ""), StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(_rollbackContext.PreviousServiceSnapshot?.ServiceAccount, _rollbackContext.GrantedTlsPrivateKeyAccount, StringComparison.OrdinalIgnoreCase);
+                        if (!sameThumbprintAndAccount)
+                        {
+                            try
+                            {
+                                var revRes = _rollbackCertInspector.RevokePrivateKeyReadAccess(
+                                    _rollbackContext.GrantedTlsPrivateKeyPath, _rollbackContext.GrantedTlsPrivateKeyAccount);
+                                if (!revRes.Succeeded)
+                                    rollbackWarnings.Add($"Rollback TLS key ACL revoke warning: {revRes.Message}");
+                            }
+                            catch (Exception ex)
+                            {
+                                rollbackWarnings.Add($"Rollback TLS key ACL revoke warning: {ex.Message}");
+                            }
+                        }
+                    }
+
+                    // If service account changed during upgrade, restore NTFS ACLs + TLS private-key Read ACL + SCM obj=/binPath=/sidtype
                     var prevSnap = _rollbackContext.PreviousServiceSnapshot;
                     string? prevAccount = prevSnap?.ServiceAccount;
                     if (_rollbackContext.AclsModified && !string.IsNullOrWhiteSpace(prevAccount) && !string.IsNullOrWhiteSpace(_rollbackContext.InstallDirectory))

@@ -61,7 +61,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<IAuditSink, SyslogAuditSink>();
 
         var dbProvider = (configuration["Database:Provider"] ?? "Sqlite").Trim();
-        var connStr = configuration["Database:ConnectionString"];
+        var connStr = DbConnectionStringProtector.ResolveConnectionString(configuration["Database:ConnectionString"], dataDir);
         if (string.IsNullOrWhiteSpace(connStr))
         {
             Directory.CreateDirectory(dataDir);

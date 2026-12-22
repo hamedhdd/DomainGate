@@ -94,12 +94,12 @@ public static class NtfsAclHardener
 {
     public static void HardenInstallDirectory(string installDir, string serviceAccount, List<string> warnings)
     {
-        ApplyProtectedAcl(installDir, serviceAccount, FileSystemRights.ReadAndExecute, "ReadAndExecute", warnings);
+        ApplyProtectedAcl(installDir, serviceAccount, FileSystemRights.ReadAndExecute, "ReadAndExecute", warnings, skipSubdirectoryName: "data");
     }
 
     public static void HardenDataDirectory(string dataDir, string serviceAccount, List<string> warnings)
     {
-        ApplyProtectedAcl(dataDir, serviceAccount, FileSystemRights.Modify, "Modify", warnings);
+        ApplyProtectedAcl(dataDir, serviceAccount, FileSystemRights.Modify, "Modify", warnings, skipSubdirectoryName: null);
     }
 
     private static void ApplyProtectedAcl(
@@ -107,12 +107,20 @@ public static class NtfsAclHardener
         string serviceAccount,
         FileSystemRights serviceRights,
         string serviceRightsLabel,
-        List<string> warnings)
+        List<string> warnings,
+        string? skipSubdirectoryName)
     {
         if (!Directory.Exists(directoryPath))
             Directory.CreateDirectory(directoryPath);
+        var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        bool isElevated = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+
         var dirInfo = new DirectoryInfo(directoryPath);
         var sec = dirInfo.GetAccessControl();
+        if (isElevated)
+        {
+            sec.SetOwner(adminsSid);
+        }
         sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
 
         foreach (FileSystemAccessRule rule in sec.GetAccessRules(true, true, typeof(SecurityIdentifier)))
@@ -123,7 +131,7 @@ public static class NtfsAclHardener
             new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
             FileSystemRights.FullControl, flags, PropagationFlags.None, AccessControlType.Allow));
         sec.AddAccessRule(new FileSystemAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            adminsSid,
             FileSystemRights.FullControl, flags, PropagationFlags.None, AccessControlType.Allow));
 
         if (!ServiceAccountSidResolver.IsSystemAccount(serviceAccount))
@@ -141,6 +149,69 @@ public static class NtfsAclHardener
         }
 
         dirInfo.SetAccessControl(sec);
+
+        // Reset ownership and strip explicit ACLs on all child files/subdirectories so pre-created items
+        // cannot retain non-admin ownership or custom ACEs and instead inherit cleanly from the hardened root.
+        ResetChildrenToInherit(dirInfo, adminsSid, isElevated, skipSubdirectoryName, warnings);
+    }
+
+    private static void ResetChildrenToInherit(
+        DirectoryInfo parent,
+        SecurityIdentifier adminsSid,
+        bool isElevated,
+        string? skipSubdirectoryName,
+        List<string> warnings)
+    {
+        try
+        {
+            foreach (var file in parent.EnumerateFiles())
+            {
+                try
+                {
+                    var fSec = file.GetAccessControl();
+                    if (isElevated)
+                        fSec.SetOwner(adminsSid);
+                    fSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                    foreach (FileSystemAccessRule rule in fSec.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)))
+                        fSec.RemoveAccessRule(rule);
+                    file.SetAccessControl(fSec);
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add($"Could not reset owner/ACL inheritance on '{file.FullName}': {ex.Message}");
+                }
+            }
+
+            foreach (var sub in parent.EnumerateDirectories())
+            {
+                if (!string.IsNullOrWhiteSpace(skipSubdirectoryName)
+                    && sub.Name.Equals(skipSubdirectoryName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var dSec = sub.GetAccessControl();
+                    if (isElevated)
+                        dSec.SetOwner(adminsSid);
+                    dSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                    foreach (FileSystemAccessRule rule in dSec.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)))
+                        dSec.RemoveAccessRule(rule);
+                    sub.SetAccessControl(dSec);
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add($"Could not reset owner/ACL inheritance on '{sub.FullName}': {ex.Message}");
+                }
+
+                ResetChildrenToInherit(sub, adminsSid, isElevated, skipSubdirectoryName: null, warnings);
+            }
+        }
+        catch (Exception ex)
+        {
+            warnings.Add($"Could not enumerate children under '{parent.FullName}' for ACL inheritance reset: {ex.Message}");
+        }
     }
 }
 
@@ -658,20 +729,92 @@ public static class DpapiMasterKeySealer
 
         byte[] protectedBytes = ProtectedData.Protect(rawKey, DpapiEntropy, DataProtectionScope.LocalMachine);
         string tempFile = keyFile + ".tmp";
-        File.WriteAllBytes(tempFile, protectedBytes);
-
-        // Verify the sealed file decrypts cleanly back to the exact 32-byte key before atomic replace
-        byte[] verifyBytes = ProtectedData.Unprotect(File.ReadAllBytes(tempFile), DpapiEntropy, DataProtectionScope.LocalMachine);
         try
         {
-            if (!CryptographicOperations.FixedTimeEquals(verifyBytes, rawKey))
-                throw new CryptographicException("DPAPI verification check failed after sealing master key.");
+            File.WriteAllBytes(tempFile, protectedBytes);
+
+            // Verify the sealed file decrypts cleanly back to the exact 32-byte key before atomic replace
+            byte[] verifyBytes = ProtectedData.Unprotect(File.ReadAllBytes(tempFile), DpapiEntropy, DataProtectionScope.LocalMachine);
+            try
+            {
+                if (!CryptographicOperations.FixedTimeEquals(verifyBytes, rawKey))
+                    throw new CryptographicException("DPAPI verification check failed after sealing master key.");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(verifyBytes);
+            }
+
+            File.Move(tempFile, keyFile, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            throw;
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(verifyBytes);
+            CryptographicOperations.ZeroMemory(protectedBytes);
         }
+    }
+}
 
-        File.Move(tempFile, keyFile, overwrite: true);
+/// <summary>
+/// Seals SQL-auth database connection strings containing Password=/Pwd= using Windows DPAPI (LocalMachine)
+/// with dedicated purpose-separated entropy into data\db.connstr.dpapi so appsettings.Production.json never
+/// carries plaintext database passwords in backups or support bundles.
+/// </summary>
+public static class DpapiDbConnectionStringSealer
+{
+    public const string SealedPlaceholder = "__SEALED_DPAPI__";
+    public const string SealedFileName = "db.connstr.dpapi";
+    private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("DomainGate.DbConnectionString.v1");
+
+    public static bool ContainsPlaintextPassword(string? connectionString)
+    {
+        if (string.IsNullOrWhiteSpace(connectionString))
+            return false;
+        return System.Text.RegularExpressions.Regex.IsMatch(
+            connectionString,
+            @"(?:^|;)\s*(?:Password|Pwd)\s*=",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    }
+
+    public static string SealAndVerify(string dataDirectory, string connectionString)
+    {
+        if (!Directory.Exists(dataDirectory))
+            Directory.CreateDirectory(dataDirectory);
+
+        string targetFile = Path.Combine(dataDirectory, SealedFileName);
+        string tempFile = targetFile + ".tmp";
+        byte[] plainBytes = Encoding.UTF8.GetBytes(connectionString);
+        byte[] protectedBytes = ProtectedData.Protect(plainBytes, DpapiEntropy, DataProtectionScope.LocalMachine);
+        try
+        {
+            File.WriteAllBytes(tempFile, protectedBytes);
+            byte[] verifyBytes = ProtectedData.Unprotect(File.ReadAllBytes(tempFile), DpapiEntropy, DataProtectionScope.LocalMachine);
+            try
+            {
+                if (!CryptographicOperations.FixedTimeEquals(verifyBytes, plainBytes))
+                    throw new CryptographicException("DPAPI verification check failed after sealing database connection string.");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(verifyBytes);
+            }
+
+            File.Move(tempFile, targetFile, overwrite: true);
+            return targetFile;
+        }
+        catch
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plainBytes);
+            CryptographicOperations.ZeroMemory(protectedBytes);
+        }
     }
 }

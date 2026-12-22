@@ -51,7 +51,9 @@ BOOL CALLBACK EnumProcessWindowsProc(HWND hwnd, LPARAM lParam) {
 }
 
 bool ValidateQrMatrix(int qrSize, const std::string& qrModules) noexcept {
-    if (qrSize < 21 || qrSize > 177) return false;
+    // TOTP otpauth:// URIs are QR versions 3-7 (~29-45 modules + 8-module quiet zone).
+    // Cap at 101 so cellPx >= 2 never overflows the 268px white QR card at 96 DPI ((101+2)*2 = 206 <= 268).
+    if (qrSize < 21 || qrSize > 101) return false;
     const size_t expected = static_cast<size_t>(qrSize) * static_cast<size_t>(qrSize);
     if (qrModules.size() != expected) return false;
     for (char c : qrModules) {
@@ -242,7 +244,7 @@ LRESULT CALLBACK QrModelessWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (cs && cs->lpCreateParams) {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
             }
-            return TRUE;
+            break;
         }
         case WM_PAINT:
             if (st) {
@@ -407,6 +409,15 @@ DWORD WINAPI QrWindowThreadProc(LPVOID param) noexcept {
                 if (hwnd) {
                     ctx->handle->hwnd.store(hwnd, std::memory_order_release);
 
+                    // Prevent screen-capture tools from reading the TOTP QR / setup key on local sessions.
+                    // Skipped over RDP (SM_REMOTESESSION != 0) where WDA_EXCLUDEFROMCAPTURE renders a black window.
+                    if (GetSystemMetrics(SM_REMOTESESSION) == 0) {
+                        constexpr DWORD kWdaExcludeFromCapture = 0x00000011; // Win10 2004+
+                        if (!SetWindowDisplayAffinity(hwnd, kWdaExcludeFromCapture)) {
+                            (void)SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+                        }
+                    }
+
                     const int pad = st.Scale(24);
                     const int btnH = st.Scale(34);
                     const int btnY = winH - pad - btnH;
@@ -439,6 +450,9 @@ DWORD WINAPI QrWindowThreadProc(LPVOID param) noexcept {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
+                        if (IsWindow(hwnd)) {
+                            DestroyWindow(hwnd);
+                        }
                     }
 
                     ctx->handle->hwnd.store(nullptr, std::memory_order_release);
@@ -449,12 +463,24 @@ DWORD WINAPI QrWindowThreadProc(LPVOID param) noexcept {
 
     delete ctx;
     if (hSelfMod) {
+        (void)UnregisterClassW(kQrWindowClassName, hSelfMod);
         FreeLibraryAndExitThread(hSelfMod, 0);
     }
     return 0;
 }
 
 } // namespace
+
+bool IsRunningOnSecureWinlogonDesktop() noexcept {
+    HDESK callerDesk = GetThreadDesktop(GetCurrentThreadId());
+    if (!callerDesk) return false;
+    wchar_t deskName[128]{};
+    DWORD needed = 0;
+    if (!GetUserObjectInformationW(callerDesk, UOI_NAME, deskName, sizeof(deskName), &needed) || deskName[0] == L'\0') {
+        return false;
+    }
+    return _wcsicmp(deskName, L"Winlogon") == 0;
+}
 
 HWND ResolveLogonOwnerWindow(HWND hwndFromEvents) noexcept {
     if (hwndFromEvents && IsWindow(hwndFromEvents)) {
@@ -474,7 +500,11 @@ HWND ResolveLogonOwnerWindow(HWND hwndFromEvents) noexcept {
     }
     HWND fg = GetForegroundWindow();
     if (fg && IsWindow(fg)) {
-        return fg;
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid == GetCurrentProcessId()) {
+            return fg;
+        }
     }
     return nullptr;
 }
@@ -508,12 +538,17 @@ std::shared_ptr<QrWindowHandle> ShowQrEnrollmentModeless(
         ctx->qrSize = qrSize;
         ctx->qrModules = qrModules;
 
-        // Capture calling thread's desktop name (e.g., Winlogon) so the detached QR thread attaches to it
+        // Capture calling thread's desktop name (e.g., Winlogon) so the detached QR thread attaches to it.
+        // Never open the QR window on a non-secure local user desktop (e.g. non-secure UAC / CredUI).
         HDESK callerDesk = GetThreadDesktop(GetCurrentThreadId());
         if (callerDesk) {
             wchar_t deskName[128]{};
             DWORD needed = 0;
             if (GetUserObjectInformationW(callerDesk, UOI_NAME, deskName, sizeof(deskName), &needed) && deskName[0] != L'\0') {
+                if (_wcsicmp(deskName, L"Winlogon") != 0 && GetSystemMetrics(SM_REMOTESESSION) == 0) {
+                    delete ctx;
+                    return nullptr;
+                }
                 ctx->hDesktop = OpenDesktopW(deskName, 0, FALSE, DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS);
             }
         }

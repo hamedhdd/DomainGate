@@ -18,7 +18,11 @@ public sealed class SetupEngineTests : IDisposable
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), "DomainGateSetupTests_" + Guid.NewGuid().ToString("N")[..8]);
 
-    public SetupEngineTests() => Directory.CreateDirectory(_tempDir);
+    public SetupEngineTests()
+    {
+        Directory.CreateDirectory(_tempDir);
+        CopyServerBinariesAndHardenAclStep.AllowNonElevatedTestFallback = true;
+    }
 
     public void Dispose()
     {
@@ -1026,6 +1030,107 @@ public sealed class SetupEngineTests : IDisposable
         {
             strayLock?.Dispose();
         }
+    }
+
+    [Fact]
+    public async Task FreshInstall_UnexpectedPreExistingFile_RefusesToInstall()
+    {
+        string srcDir = Path.Combine(_tempDir, "pkg-src");
+        string targetDir = Path.Combine(_tempDir, "precreated-target");
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(targetDir);
+        await File.WriteAllTextAsync(Path.Combine(srcDir, "DomainGate.Server.exe"), "EXE");
+        await File.WriteAllTextAsync(Path.Combine(targetDir, "version.dll"), "HIJACK");
+
+        var step = new CopyServerBinariesAndHardenAclStep(new FakeRegistryKeyStore(), rollbackContext: null, serviceLifecycle: new FakeServiceLifecycle(exists: false));
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ServerSourceDirectory = srcDir,
+            ServiceAccount = @"NT AUTHORITY\SYSTEM"
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.False(res.Succeeded);
+        Assert.Contains("version.dll", res.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task WriteServerConfigStep_SqlPasswordConnectionString_SealsToDpapiAndRoundTrips()
+    {
+        string targetDir = Path.Combine(_tempDir, "dpapi-db-target");
+        Directory.CreateDirectory(targetDir);
+        string rawConnStr = "Server=sql01.corp.local;Database=DomainGate;User Id=dg_svc;Password=SuperSecret#2026!;Encrypt=True;";
+
+        var step = new WriteServerConfigStep(new CertificateInspector());
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            TlsCertThumbprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            ServiceAccount = @"NT AUTHORITY\SYSTEM",
+            DatabaseProvider = "SqlServer",
+            DatabaseConnectionString = rawConnStr,
+            AdMode = "Ldaps",
+            DomainControllerFqdn = "dc01.corp.local",
+            BaseDn = "DC=corp,DC=local"
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.True(res.Succeeded, res.Message);
+
+        string json = await File.ReadAllTextAsync(Path.Combine(targetDir, "appsettings.Production.json"));
+        Assert.DoesNotContain("SuperSecret#2026!", json);
+        Assert.Contains(DpapiDbConnectionStringSealer.SealedPlaceholder, json);
+
+        string dataDir = Path.Combine(targetDir, "data");
+        Assert.True(File.Exists(Path.Combine(dataDir, DpapiDbConnectionStringSealer.SealedFileName)));
+        string? unsealed = DbConnectionStringProtector.ResolveConnectionString(DpapiDbConnectionStringSealer.SealedPlaceholder, dataDir);
+        Assert.Equal(rawConnStr, unsealed);
+    }
+
+    [Fact]
+    public async Task CreateAdSecurityGroupsStep_UsesTargetOuWhenSet_AndWarnsWhenDefaultCnUsers()
+    {
+        var runner = new FakeProcessRunner();
+        var step = new CreateAdSecurityGroupsStep(runner);
+
+        var optsNoOu = new WizardInstallOptions { DryRun = true, CreateAdSecurityGroups = true, AdGroupsTargetOu = "" };
+        var resNoOu = await step.ExecuteAsync(optsNoOu);
+        Assert.True(resNoOu.Succeeded);
+        Assert.Contains(resNoOu.Warnings, w => w.Contains("Tier-0 OU", StringComparison.OrdinalIgnoreCase) && w.Contains("4728/4732"));
+
+        var optsWithOu = new WizardInstallOptions { DryRun = false, CreateAdSecurityGroups = true, AdGroupsTargetOu = "OU=Tier0-Groups,DC=corp,DC=local" };
+        var resWithOu = await step.ExecuteAsync(optsWithOu);
+        Assert.True(resWithOu.Succeeded);
+        Assert.Empty(resWithOu.Warnings);
+        Assert.Single(runner.Invocations);
+        string decodedScript = Encoding.Unicode.GetString(Convert.FromBase64String(runner.Invocations[0].Args[^1]));
+        Assert.Contains("OU=Tier0-Groups,DC=corp,DC=local", decodedScript);
+        Assert.Contains("-Path $targetOu", decodedScript);
+    }
+
+    [Fact]
+    public async Task ProvisionGmsaStep_AuditsExistingGmsaPrincipalsAndSupportsHaGroup()
+    {
+        var runner = new FakeProcessRunner();
+        var step = new ProvisionGmsaStep(runner);
+        var opts = new WizardInstallOptions
+        {
+            ProvisionGmsa = true,
+            ServiceAccount = @"CORP\gmsa-dg$",
+            ListenFqdn = "mfa.corp.local",
+            GmsaAllowedPrincipalsGroup = "DomainGate-Servers"
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.True(res.Succeeded, res.Message);
+        Assert.Single(runner.Invocations);
+        string decodedScript = Encoding.Unicode.GetString(Convert.FromBase64String(runner.Invocations[0].Args[^1]));
+        Assert.Contains("PrincipalsAllowedToRetrieveManagedPassword,DNSHostName", decodedScript);
+        Assert.Contains("DomainGate-Servers", decodedScript);
+        Assert.Contains("klist -li 0x3e7 purge", decodedScript);
     }
 
     private sealed class CancelOnAclCertInspector(Action onGrant) : ICertificateInspector

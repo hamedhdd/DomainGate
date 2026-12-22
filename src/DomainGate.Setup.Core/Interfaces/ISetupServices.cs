@@ -16,6 +16,8 @@ public interface ICertificateInspector
     IReadOnlyList<TlsCertificateCandidate> ListLocalMachineCertificates(string? expectedFqdn = null);
     TlsCertificateCandidate CreateLabSelfSignedCertificate(string dnsFqdn, StoreLocation storeLocation = StoreLocation.LocalMachine, bool installToTrustedRoot = true);
     PrivateKeyAclResult GrantPrivateKeyReadAccess(string thumbprint, string serviceAccount, StoreLocation storeLocation = StoreLocation.LocalMachine);
+    PrivateKeyAclResult RevokePrivateKeyReadAccess(string keyFilePath, string serviceAccount) =>
+        new(true, "No-op private key ACL revocation.");
 }
 
 public interface ILdapsPreflightTester

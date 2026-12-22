@@ -105,6 +105,8 @@ public sealed class UpgradeRollbackContext : IDisposable
     public string? BinaryBackupDirectory { get; set; }
     public string? ConfigBackupPath { get; set; }
     public string? PreviousTlsThumbprint { get; set; }
+    public string? GrantedTlsPrivateKeyPath { get; set; }
+    public string? GrantedTlsPrivateKeyAccount { get; set; }
     public ServiceConfigSnapshot? PreviousServiceSnapshot { get; set; }
     public bool DeferredNonElevatedAclHardening { get; set; }
     public string? InstallDirectory { get; set; }
@@ -357,10 +359,15 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
             return new InstallStepResult(StepId, StepName, false, false, "Invalid Listen FQDN for gMSA DNSHostName.", []);
 
         string hostComputer = Environment.MachineName + "$";
+        string haGroup = options.GmsaAllowedPrincipalsGroup?.Trim() ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(haGroup) && !SetupInputValidation.IsSafeAdName(haGroup))
+            return new InstallStepResult(StepId, StepName, false, false, $"Invalid gMSA allowed principals group name '{haGroup}'.", []);
+
         if (options.DryRun)
         {
+            string principalDesc = string.IsNullOrWhiteSpace(haGroup) ? $"'{hostComputer}'" : $"dedicated HA group '{haGroup}' (containing '{hostComputer}')";
             return new InstallStepResult(StepId, StepName, true, false,
-                $"[Dry-Run] Would ensure AD gMSA '{gmsaName}' exists, authorize '{hostComputer}' to retrieve its managed password, and run Install-ADServiceAccount.", []);
+                $"[Dry-Run] Would ensure AD gMSA '{gmsaName}' exists, audit PrincipalsAllowedToRetrieveManagedPassword and DNSHostName, authorize {principalDesc}, and run Install-ADServiceAccount.", []);
         }
 
         string allowLabKdsLiteral = options.AllowLabKdsRootKeyInit ? "$true" : "$false";
@@ -372,8 +379,18 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
             $"$name = {SetupInputValidation.EscapePsSingleQuoted(gmsaName)}",
             $"$fqdn = {SetupInputValidation.EscapePsSingleQuoted(options.ListenFqdn.Trim())}",
             $"$hostComp = {SetupInputValidation.EscapePsSingleQuoted(hostComputer)}",
+            $"$haGroup = {SetupInputValidation.EscapePsSingleQuoted(haGroup)}",
             $"$allowLabKdsInit = {allowLabKdsLiteral}",
-            "$acct = Get-ADServiceAccount -Filter \"Name -eq '$name'\" -ErrorAction SilentlyContinue",
+            "$hostObj = Get-ADComputer -Identity $env:COMPUTERNAME -ErrorAction Stop",
+            "$targetPrincipal = $hostComp",
+            "if ($haGroup) { " +
+                "$grp = Get-ADGroup -Filter \"Name -eq '$haGroup'\" -ErrorAction SilentlyContinue; " +
+                "if (-not $grp) { $grp = New-ADGroup -Name $haGroup -GroupCategory Security -GroupScope Global -Description 'DomainGate Auth Server HA nodes authorized to retrieve gMSA password' -PassThru }; " +
+                "$isMember = @(Get-ADGroupMember -Identity $grp -ErrorAction SilentlyContinue | Where-Object { $_.DistinguishedName -eq $hostObj.DistinguishedName }).Count -gt 0; " +
+                "if (-not $isMember) { Add-ADGroupMember -Identity $grp -Members $hostObj -ErrorAction Stop; Write-Output 'DG_NOTE:Added computer account to HA gMSA group; run klist -li 0x3e7 purge or reboot this node before starting the service if Install-ADServiceAccount fails.' }; " +
+                "$targetPrincipal = $grp.SamAccountName " +
+            "}",
+            "$acct = Get-ADServiceAccount -Filter \"Name -eq '$name'\" -Properties PrincipalsAllowedToRetrieveManagedPassword,DNSHostName -ErrorAction SilentlyContinue",
             "if (-not $acct) { " +
                 "$forest = Get-ADForest; " +
                 "$forestDcCount = 0; " +
@@ -387,7 +404,7 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
                     "else { throw \"No mature AD KDS Root Key exists in this forest. Because KDS Root Key creation is a permanent forest-wide change, either run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))' manually (or re-run with AllowLabKdsRootKeyInit enabled in a single-DC lab), or switch Service Account to NT SERVICE\\DomainGateAuthServer.\" } " +
                 "}; " +
                 "for ($attempt = 1; $attempt -le 3; $attempt++) { " +
-                    "try { New-ADServiceAccount -Name $name -DNSHostName $fqdn -PrincipalsAllowedToRetrieveManagedPassword $hostComp -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null; break } " +
+                    "try { New-ADServiceAccount -Name $name -DNSHostName $fqdn -PrincipalsAllowedToRetrieveManagedPassword $targetPrincipal -Description 'Dedicated least-privilege gMSA for DomainGate Auth Server' | Out-Null; break } " +
                     "catch { " +
                         "$isNoKey = ($_.Exception.Message -match 'Key does not exist') -or ($_.FullyQualifiedErrorId -match '-2146893811'); " +
                         "if ($isNoKey -and $allowLabKdsInit -and $forestDcCount -le 1 -and $attempt -lt 3) { " +
@@ -397,9 +414,25 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
                         "throw " +
                     "} " +
                 "} " +
+            "} else { " +
+                "if ($acct.DNSHostName -and ($acct.DNSHostName -ine $fqdn)) { Write-Output \"DG_WARN:Existing gMSA '$name' has DNSHostName '$($acct.DNSHostName)' (expected '$fqdn'). Verify this is intentional (e.g. shared HA FQDN).\" }; " +
+                "$allowed = @($acct.PrincipalsAllowedToRetrieveManagedPassword); " +
+                "$broadSids = @('S-1-1-0','S-1-5-11','S-1-5-7'); " +
+                "$broadRids = @('-513','-515','-516'); " +
+                "$unexpected = @(); " +
+                "foreach ($pDn in $allowed) { " +
+                    "try { $obj = Get-ADObject -Identity $pDn -Properties objectSid,sAMAccountName,objectClass -ErrorAction Stop; $sidStr = $obj.objectSid.Value; " +
+                        "$isBroad = ($broadSids -contains $sidStr) -or (@($broadRids | Where-Object { $sidStr.EndsWith($_) }).Count -gt 0); " +
+                        "if ($isBroad) { throw \"Existing gMSA '$name' allows overly broad principal '$($obj.sAMAccountName)' ($sidStr) to retrieve its managed password. Restrict PrincipalsAllowedToRetrieveManagedPassword to this host or a dedicated server group before continuing.\" }; " +
+                        "$isThisHost = ($obj.DistinguishedName -eq $hostObj.DistinguishedName); " +
+                        "$isConfiguredGroup = ($haGroup -and ($obj.sAMAccountName -ieq $haGroup)); " +
+                        "if (-not $isThisHost -and -not $isConfiguredGroup) { $unexpected += \"$($obj.sAMAccountName) ($($obj.objectClass))\" } " +
+                    "} catch { if ($_.Exception.Message -like 'Existing gMSA*') { throw }; $unexpected += $pDn } " +
+                "}; " +
+                "if ($unexpected.Count -gt 0) { Write-Output \"DG_WARN:Existing gMSA '$name' also allows other principal(s) to retrieve its password: $($unexpected -join ', '). Ensure only authorized DomainGate server nodes/groups are listed.\" } " +
             "}",
             "Install-ADServiceAccount -Identity $name",
-            "if (-not (Test-ADServiceAccount -Identity $name)) { throw \"gMSA '$name' failed Test-ADServiceAccount on $hostComp.\" }",
+            "if (-not (Test-ADServiceAccount -Identity $name)) { throw \"gMSA '$name' failed Test-ADServiceAccount on $hostComp. If you just added this computer to an HA server group, run 'klist -li 0x3e7 purge' or reboot and retry.\" }",
             "try { $gmsaObj = Get-ADServiceAccount -Identity $name; $waag = Get-ADGroup -Identity 'S-1-5-32-560' -ErrorAction Stop; $isWaagMember = @(Get-ADGroupMember -Identity $waag -ErrorAction SilentlyContinue | Where-Object { $_.DistinguishedName -eq $gmsaObj.DistinguishedName }).Count -gt 0; if (-not $isWaagMember) { Add-ADGroupMember -Identity $waag -Members $gmsaObj -ErrorAction Stop } } catch { Write-Warning \"Could not add gMSA '$name' to Windows Authorization Access Group (S-1-5-32-560): $($_.Exception.Message)\" }"
         ]);
 
@@ -411,13 +444,22 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
             if (string.IsNullOrWhiteSpace(cleanErr)) cleanErr = res.StandardOutput.Trim();
             string tip = cleanErr.Contains("0x80070032", StringComparison.OrdinalIgnoreCase) || cleanErr.Contains("not supported", StringComparison.OrdinalIgnoreCase)
                 ? "Tip: Sign out/in or reboot if this DC was just promoted (to refresh the Enterprise Admins token), verify Forest Functional Level >= 2012, or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'."
-                : "Tip: On a fresh DC run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))', wait 5s, and retry; or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'.";
+                : "Tip: On a fresh DC run 'Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-24))', wait 5s, and retry; for HA nodes added to a server group, run 'klist -li 0x3e7 purge' or reboot; or switch Service Account to 'NT SERVICE\\DomainGateAuthServer'.";
             return new InstallStepResult(StepId, StepName, false, false,
                 $"gMSA provisioning failed: {cleanErr} ({tip})", []);
         }
 
+        var gmsaWarnings = new List<string>();
+        foreach (string line in (res.StandardOutput ?? string.Empty).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.StartsWith("DG_WARN:", StringComparison.Ordinal))
+                gmsaWarnings.Add(line["DG_WARN:".Length..].Trim());
+            else if (line.StartsWith("DG_NOTE:", StringComparison.Ordinal))
+                gmsaWarnings.Add(line["DG_NOTE:".Length..].Trim());
+        }
+
         return new InstallStepResult(StepId, StepName, true, false,
-            $"Verified and installed AD gMSA '{rawAcct}' on '{hostComputer}'.", []);
+            $"Verified and installed AD gMSA '{rawAcct}' on '{hostComputer}'.", gmsaWarnings);
     }
 }
 
@@ -482,9 +524,16 @@ public sealed class StopExistingServiceStep(
 /// </summary>
 public sealed class CopyServerBinariesAndHardenAclStep(
     IServiceRegistryKeyStore? registryKeyStore = null,
-    UpgradeRollbackContext? rollbackContext = null) : ISetupStep
+    UpgradeRollbackContext? rollbackContext = null,
+    IWindowsServiceLifecycle? serviceLifecycle = null) : ISetupStep
 {
     private readonly IServiceRegistryKeyStore _registryKeyStore = registryKeyStore ?? new WindowsServiceRegistryKeyStore();
+    private readonly IWindowsServiceLifecycle? _serviceLifecycle = serviceLifecycle;
+    /// <summary>
+    /// Test-only opt-in allowing non-elevated unit tests to exercise copy/ACL logic.
+    /// Production wizard and CLI always require Administrator elevation and leave this false.
+    /// </summary>
+    internal static bool AllowNonElevatedTestFallback { get; set; }
 
     public string StepId => "copy-server";
     public string StepName => "Install server binaries and harden NTFS ACLs";
@@ -507,7 +556,7 @@ public sealed class CopyServerBinariesAndHardenAclStep(
                     ? " and seal/force-overwrite the 32-byte HA cluster master key in DPAPI-encrypted data\\master.key.dpapi"
                     : " and seal/verify the 32-byte HA cluster master key in DPAPI-encrypted data\\master.key.dpapi (refusing if a different key already exists)");
             return Task.FromResult(new InstallStepResult(StepId, StepName, true, false,
-                $"[Dry-Run] Would harden '{options.InstallDirectory}' (SYSTEM/Admins Full, '{options.ServiceAccount}' ReadAndExecute), copy server files from '{options.ServerSourceDirectory}', lock down '{dataDir}' (Modify for '{options.ServiceAccount}'){haNote}.",
+                $"[Dry-Run] Would harden '{options.InstallDirectory}' (Administrators owner, SYSTEM/Admins Full, '{options.ServiceAccount}' ReadAndExecute), copy server files from '{options.ServerSourceDirectory}', lock down '{dataDir}' (Modify for '{options.ServiceAccount}'){haNote}.",
                 warnings));
         }
 
@@ -527,6 +576,25 @@ public sealed class CopyServerBinariesAndHardenAclStep(
 
         string? legacyRegKey = _registryKeyStore.TryReadLegacyMasterKey(options.ServiceName);
         bool isElevated = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+        if (!isElevated && !AllowNonElevatedTestFallback)
+        {
+            return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
+                "Administrator elevation is required to set folder ownership and harden NTFS permissions on the install directory.", warnings));
+        }
+
+        // Fresh-install DLL-planting guard: if no existing service is installed and the target folder already exists
+        // with unexpected files not belonging to the server package (e.g. a pre-planted version.dll), refuse to install.
+        bool isExistingService = (rollbackContext?.ServiceWasStoppedForUpgrade == true)
+            || (_serviceLifecycle is not null && _serviceLifecycle.ServiceExists(options.ServiceName));
+        if (!isExistingService && Directory.Exists(options.InstallDirectory))
+        {
+            string? unexpected = FindUnexpectedPreExistingFile(options.InstallDirectory, options.ServerSourceDirectory);
+            if (unexpected is not null)
+            {
+                return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
+                    $"Refusing fresh install into existing folder '{options.InstallDirectory}' because it contains unexpected pre-existing file '{unexpected}' not in the server package. Remove or empty the folder (or use the default under %ProgramFiles%\\DomainGate\\Server) to prevent DLL hijacking.", warnings));
+            }
+        }
 
         Directory.CreateDirectory(options.InstallDirectory);
         if (rollbackContext is not null)
@@ -580,6 +648,28 @@ public sealed class CopyServerBinariesAndHardenAclStep(
 
         return Task.FromResult(new InstallStepResult(StepId, StepName, true, false,
             $"Installed server binaries to '{options.InstallDirectory}' with protected NTFS ACLs on both install root (ReadAndExecute) and data\\ (Modify).", warnings));
+    }
+
+    internal static string? FindUnexpectedPreExistingFile(string installDir, string sourceDir)
+    {
+        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string srcFile in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
+        {
+            allowed.Add(Path.GetRelativePath(sourceDir, srcFile));
+        }
+
+        foreach (string existing in Directory.EnumerateFiles(installDir, "*", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(installDir, existing);
+            if (rel.Equals("appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (rel.StartsWith("data" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || rel.StartsWith("data/", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!allowed.Contains(rel))
+                return rel;
+        }
+        return null;
     }
 
     internal static void CopyDirectoryRecursive(string sourceDir, string targetDir, bool excludeBackupMarker = false)
@@ -653,7 +743,14 @@ public sealed class WriteServerConfigStep(
         {
             var aclRes = certInspector.GrantPrivateKeyReadAccess(thumbprint, options.ServiceAccount);
             if (!aclRes.Succeeded)
+            {
                 warnings.Add(aclRes.Message);
+            }
+            else if (rollbackContext is not null && !string.IsNullOrWhiteSpace(aclRes.KeyFilePath))
+            {
+                rollbackContext.GrantedTlsPrivateKeyPath = aclRes.KeyFilePath;
+                rollbackContext.GrantedTlsPrivateKeyAccount = options.ServiceAccount;
+            }
         }
 
         var domainGateSection = new Dictionary<string, object?>
@@ -708,6 +805,14 @@ public sealed class WriteServerConfigStep(
             }
         }
 
+        string effectiveConnStrForJson = options.DatabaseConnectionString;
+        bool sealDbConnStr = DpapiDbConnectionStringSealer.ContainsPlaintextPassword(options.DatabaseConnectionString);
+        if (sealDbConnStr)
+        {
+            effectiveConnStrForJson = DpapiDbConnectionStringSealer.SealedPlaceholder;
+            warnings.Add("Database connection string contains a SQL password; it will be sealed via Windows DPAPI into data\\db.connstr.dpapi instead of plaintext appsettings.Production.json. For SQL Server, Integrated Security with the gMSA is recommended.");
+        }
+
         var configObj = new Dictionary<string, object?>
         {
             ["Logging"] = new Dictionary<string, object?>
@@ -724,7 +829,7 @@ public sealed class WriteServerConfigStep(
             ["Database"] = new Dictionary<string, object?>
             {
                 ["Provider"] = options.DatabaseProvider,
-                ["ConnectionString"] = options.DatabaseConnectionString
+                ["ConnectionString"] = effectiveConnStrForJson
             },
             ["ActiveDirectory"] = adSection,
             ["DomainGate"] = domainGateSection
@@ -738,6 +843,11 @@ public sealed class WriteServerConfigStep(
         }
 
         Directory.CreateDirectory(options.InstallDirectory);
+        if (sealDbConnStr)
+        {
+            string dataDir = Path.Combine(options.InstallDirectory, "data");
+            DpapiDbConnectionStringSealer.SealAndVerify(dataDir, options.DatabaseConnectionString);
+        }
         if (rollbackContext is not null)
         {
             rollbackContext.SnapshotExistingConfig(configPath);
@@ -1026,27 +1136,36 @@ public sealed class CreateAdSecurityGroupsStep(IProcessRunner runner) : ISetupSt
         if (!SetupInputValidation.IsSafeAdName(options.MfaUsersGroupName) || !SetupInputValidation.IsSafeAdName(options.BreakGlassGroupName))
             return new InstallStepResult(StepId, StepName, false, false, "Invalid AD group name(s).", []);
 
+        var warnings = new List<string>();
+        string targetOu = options.AdGroupsTargetOu?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(targetOu))
+        {
+            warnings.Add("No target OU specified for AD security groups; groups will be created in CN=Users. Move the Break-Glass group into a Tier-0 OU (restricted from Account Operators / delegated helpdesk) and alert on Security Event IDs 4728/4732.");
+        }
+
         if (options.DryRun)
         {
+            string ouNote = string.IsNullOrWhiteSpace(targetOu) ? "default CN=Users container" : $"OU '{targetOu}'";
             return new InstallStepResult(StepId, StepName, true, false,
-                $"[Dry-Run] Would ensure Active Directory Global Security groups '{options.MfaUsersGroupName}' and '{options.BreakGlassGroupName}' exist.", []);
+                $"[Dry-Run] Would ensure Active Directory Global Security groups '{options.MfaUsersGroupName}' and '{options.BreakGlassGroupName}' exist in {ouNote}.", warnings);
         }
 
         string script = string.Join("; ", [
             "$ErrorActionPreference='Stop'",
             "$ProgressPreference='SilentlyContinue'",
             "Import-Module ActiveDirectory",
+            $"$targetOu = {SetupInputValidation.EscapePsSingleQuoted(targetOu)}",
             $"$groups = @({SetupInputValidation.EscapePsSingleQuoted(options.MfaUsersGroupName.Trim())}, {SetupInputValidation.EscapePsSingleQuoted(options.BreakGlassGroupName.Trim())})",
-            "foreach ($g in $groups) { if (-not (Get-ADGroup -Filter \"Name -eq '$g'\" -ErrorAction SilentlyContinue)) { New-ADGroup -Name $g -GroupCategory Security -GroupScope Global -Description 'Managed by DomainGate MFA Setup Wizard' | Out-Null } }"
+            "foreach ($g in $groups) { if (-not (Get-ADGroup -Filter \"Name -eq '$g'\" -ErrorAction SilentlyContinue)) { if ($targetOu) { New-ADGroup -Name $g -Path $targetOu -GroupCategory Security -GroupScope Global -Description 'Managed by DomainGate MFA Setup Wizard' | Out-Null } else { New-ADGroup -Name $g -GroupCategory Security -GroupScope Global -Description 'Managed by DomainGate MFA Setup Wizard' | Out-Null } } }"
         ]);
 
         string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
         var res = await runner.RunAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], ct);
         if (res.ExitCode != 0)
-            return new InstallStepResult(StepId, StepName, false, false, $"AD group provisioning failed (ensure RSAT ActiveDirectory module & permissions): {PowerShellErrorFormatter.CleanStderr(res.StandardError)}", []);
+            return new InstallStepResult(StepId, StepName, false, false, $"AD group provisioning failed (ensure RSAT ActiveDirectory module & permissions): {PowerShellErrorFormatter.CleanStderr(res.StandardError)}", warnings);
 
         return new InstallStepResult(StepId, StepName, true, false,
-            $"Verified AD security groups '{options.MfaUsersGroupName}' and '{options.BreakGlassGroupName}'.", []);
+            $"Verified AD security groups '{options.MfaUsersGroupName}' and '{options.BreakGlassGroupName}'.", warnings);
     }
 }
 

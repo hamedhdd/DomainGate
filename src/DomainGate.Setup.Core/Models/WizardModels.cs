@@ -56,7 +56,9 @@ public sealed record LdapsPreflightResult(
 public sealed class WizardInstallOptions
 {
     // Target Server & Files
-    public string InstallDirectory { get; set; } = @"C:\Services\DomainGateServer";
+    // Default under %ProgramFiles% where standard users cannot pre-create folders (C:\Services\DomainGateServer remains supported for upgrades).
+    public string InstallDirectory { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "DomainGate", "Server");
     public string ServerSourceDirectory { get; set; } = string.Empty;
     public string AdmxSourceDirectory { get; set; } = string.Empty;
     public string MsiSourcePath { get; set; } = string.Empty;
@@ -99,6 +101,11 @@ public sealed class WizardInstallOptions
     public string ServiceAccount { get; set; } = @"NT SERVICE\DomainGateAuthServer";
     public bool ProvisionGmsa { get; set; }
     /// <summary>
+    /// Optional dedicated AD security group (e.g. "DomainGate-Servers") authorized to retrieve the gMSA password
+    /// across HA server nodes. When empty, only this host's computer account is authorized.
+    /// </summary>
+    public string GmsaAllowedPrincipalsGroup { get; set; } = string.Empty;
+    /// <summary>
     /// Explicit opt-in required before setup will ever create a permanent forest-wide backdated AD KDS Root Key
     /// (and even then strictly guarded to forests whose total DC count across ALL domains is &lt;= 1).
     /// </summary>
@@ -111,6 +118,11 @@ public sealed class WizardInstallOptions
     public bool CreateAdSecurityGroups { get; set; } = true;
     public string MfaUsersGroupName { get; set; } = "DomainGate-MFA-Users";
     public string BreakGlassGroupName { get; set; } = "DomainGate-BreakGlass";
+    /// <summary>
+    /// Optional target OU Distinguished Name for AD security groups (e.g. "OU=Tier0-Groups,DC=corp,DC=local").
+    /// Recommended so Account Operators / delegated helpdesk cannot modify Break-Glass group membership.
+    /// </summary>
+    public string AdGroupsTargetOu { get; set; } = string.Empty;
     public bool StageEndpointMsi { get; set; } = true;
     public string MsiStagingDirectory { get; set; } = string.Empty;
     public bool RunPostInstallHealthCheck { get; set; } = true;

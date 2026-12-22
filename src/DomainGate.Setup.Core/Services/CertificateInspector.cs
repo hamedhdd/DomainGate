@@ -232,6 +232,26 @@ public sealed class CertificateInspector : ICertificateInspector
             keyFilePath);
     }
 
+    public PrivateKeyAclResult RevokePrivateKeyReadAccess(string keyFilePath, string serviceAccount)
+    {
+        if (string.IsNullOrWhiteSpace(keyFilePath) || !File.Exists(keyFilePath))
+            return new PrivateKeyAclResult(true, "Private key file not found; nothing to revoke.");
+        if (ServiceAccountSidResolver.IsSystemAccount(serviceAccount))
+            return new PrivateKeyAclResult(true, "Service account is SYSTEM; skipping private key ACL revocation.");
+
+        var sid = ServiceAccountSidResolver.TryResolve(serviceAccount);
+        if (sid is null)
+            return new PrivateKeyAclResult(false, $"Could not resolve service account '{serviceAccount}' to revoke TLS private-key Read access.");
+
+        var fileInfo = new FileInfo(keyFilePath);
+        var acl = fileInfo.GetAccessControl();
+        acl.RemoveAccessRule(new FileSystemAccessRule(sid, FileSystemRights.Read, AccessControlType.Allow));
+        fileInfo.SetAccessControl(acl);
+        return new PrivateKeyAclResult(true,
+            $"Revoked Read access on TLS private key '{Path.GetFileName(keyFilePath)}' for '{serviceAccount}'.",
+            keyFilePath);
+    }
+
     public static string? TryResolvePrivateKeyFilePath(X509Certificate2 cert, StoreLocation storeLocation = StoreLocation.LocalMachine)
     {
         string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);

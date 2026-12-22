@@ -26,6 +26,9 @@ struct QrWindowHandle {
     }
 };
 
+/// Returns true when the calling thread is attached to Windows' secure Winlogon desktop.
+bool IsRunningOnSecureWinlogonDesktop() noexcept;
+
 /// Resolves the best owner HWND for displaying a QR enrollment window above LogonUI / CredUI.
 /// Prefers the HWND from ICredentialProviderCredentialEvents::OnCreatingWindow when non-null;
 /// on Windows 10/11/Server 2025 XAML LogonUI (where OnCreatingWindow often returns E_NOTIMPL or NULL),

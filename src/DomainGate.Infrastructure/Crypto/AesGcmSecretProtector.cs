@@ -123,3 +123,45 @@ public static class MasterKeyProvider
     private static byte[] UnprotectWindows(byte[] ciphertext) =>
         ProtectedData.Unprotect(ciphertext, DpapiEntropy, DataProtectionScope.LocalMachine);
 }
+
+/// <summary>
+/// Resolves Database:ConnectionString when sealed by the Setup Wizard into data\db.connstr.dpapi
+/// (using purpose-separated DPAPI LocalMachine entropy) so plaintext SQL credentials are never stored in JSON.
+/// </summary>
+public static class DbConnectionStringProtector
+{
+    public const string SealedPlaceholder = "__SEALED_DPAPI__";
+    public const string SealedFileName = "db.connstr.dpapi";
+    private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("DomainGate.DbConnectionString.v1");
+
+    public static string? ResolveConnectionString(string? configuredConnectionString, string dataDirectory)
+    {
+        bool isPlaceholder = string.Equals(configuredConnectionString?.Trim(), SealedPlaceholder, StringComparison.Ordinal);
+        string sealedPath = Path.Combine(dataDirectory, SealedFileName);
+
+        if (isPlaceholder || (string.IsNullOrWhiteSpace(configuredConnectionString) && File.Exists(sealedPath)))
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new PlatformNotSupportedException("DPAPI-sealed database connection string (db.connstr.dpapi) requires Windows.");
+            if (!File.Exists(sealedPath))
+                throw new FileNotFoundException($"Database:ConnectionString is set to '{SealedPlaceholder}' but '{sealedPath}' was not found.", sealedPath);
+
+            byte[] cipherBytes = File.ReadAllBytes(sealedPath);
+            byte[] plainBytes = UnprotectWindows(cipherBytes);
+            try
+            {
+                return Encoding.UTF8.GetString(plainBytes);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBytes);
+            }
+        }
+
+        return configuredConnectionString;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static byte[] UnprotectWindows(byte[] ciphertext) =>
+        ProtectedData.Unprotect(ciphertext, DpapiEntropy, DataProtectionScope.LocalMachine);
+}

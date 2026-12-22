@@ -2,6 +2,28 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.10] - 2026-12-22
+
+### Security & Fixed (Setup Wizard DC Hardening & QR Window / Credential Provider)
+- **Install Folder Ownership, Inheritance Reset & DLL-Planting Guard (`WindowsSecurityHelpers.cs`, `WizardModels.cs`, `SetupSteps.cs`):**
+  - `NtfsAclHardener.ApplyProtectedAcl` now sets folder owner to `BUILTIN\Administrators` and recursively resets child ownership and inheritance (stripping explicit ACEs) across all files/subdirectories.
+  - Refuses fresh installs when an existing target folder already contains unexpected files not in the server package (blocking pre-planted DLL hijacking such as `version.dll`).
+  - Changed default `InstallDirectory` to `%ProgramFiles%\DomainGate\Server` (keeping `C:\Services\DomainGateServer` working for existing upgrades).
+  - Gated the non-elevated ACL fallback in `CopyServerBinariesAndHardenAclStep` behind a test-only internal flag (`AllowNonElevatedTestFallback = false` in production).
+- **Existing gMSA Audit & HA Server Group (`SetupSteps.cs`, `WizardModels.cs`):**
+  - `ProvisionGmsaStep` now inspects existing gMSA `PrincipalsAllowedToRetrieveManagedPassword` (refusing overly broad principals like `Domain Computers`, `Domain Users`, `Authenticated Users`, `Everyone`, `Domain Controllers`) and warns on `DNSHostName` mismatches.
+  - Added optional `GmsaAllowedPrincipalsGroup` for multi-node HA with `klist -li 0x3e7 purge` / reboot guidance.
+- **DPAPI-Sealed SQL-Auth Connection String (`WindowsSecurityHelpers.cs`, `SetupSteps.cs`, `AesGcmSecretProtector.cs`, `InfrastructureServiceCollectionExtensions.cs`):**
+  - Automatically seals `Database:ConnectionString` containing `Password=` / `Pwd=` via Windows DPAPI (`DomainGate.DbConnectionString.v1` entropy) into `data\db.connstr.dpapi`, writing `"__SEALED_DPAPI__"` to `appsettings.Production.json` with a warning recommending Integrated Security + gMSA.
+- **Key Temp Cleanup, Break-Glass OU & TLS Key ACL Rollback (`WindowsSecurityHelpers.cs`, `CertificateInspector.cs`, `SetupSteps.cs`, `SetupOrchestrator.cs`, `docs/DEPLOYMENT_GUIDE.md`):**
+  - `WriteProtectedKeyAndVerify` now deletes `master.key.dpapi.tmp` on verification/write failure and zeroes `protectedBytes` in `finally`.
+  - Added optional `AdGroupsTargetOu` to `CreateAdSecurityGroupsStep` (warning to place `DomainGate-BreakGlass` in a Tier-0 OU and alert on Event IDs `4728`/`4732`).
+  - Added `ICertificateInspector.RevokePrivateKeyReadAccess` and wired `SetupOrchestrator` rollback to revoke newly granted TLS private-key Read ACLs when an upgrade fails.
+- **QR Enrollment Window & Credential Provider Security (`QrModalWindow.h`, `QrModalWindow.cpp`, `DomainGateCredential.cpp`):**
+  - Removed the TOTP secret key from tile status text (`_statusText` / `FID_SMALL_TEXT`), emitting it only in the one-off `ppszOptionalStatusText` fallback when no QR window can be displayed, and resetting `_statusText` on successful logon.
+  - Added `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` with `WDA_MONITOR` fallback) on local sessions (skipped over RDP where it renders black) and restricted login-screen enrollment to the secure `Winlogon` desktop (refusing non-secure local user desktops with `"Set up 2FA from the self-service portal."`).
+  - Capped `ValidateQrMatrix` at `qrSize <= 101` to prevent card overflow, made `WM_NCCREATE` fall through to `DefWindowProcW`, constrained `ResolveLogonOwnerWindow`'s `GetForegroundWindow()` fallback to `GetCurrentProcessId()`, explicitly called `DestroyWindow(hwnd)` after the message loop, and called `UnregisterClassW` before `FreeLibraryAndExitThread`.
+
 ## [2.2.9] - 2026-12-22
 
 ### Fixed (C++ Credential Provider Negative UPN Cache)

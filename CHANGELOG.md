@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.14] - 2026-12-22
+
+### Fixed
+- **Verify `sc.exe delete` Result Before Clearing `ServiceCreatedByThisRun` (`SetupSteps.cs`):** `TryDeleteCreatedServiceAsync` now returns `bool` (`ExitCode == 0`) and only clears `UpgradeRollbackContext.ServiceCreatedByThisRun` when deletion actually succeeded, ensuring `SetupOrchestrator` retries deletion on rollback if the immediate delete failed. Added an explicit hint on SCM error `1057` noting that Domain Controllers require a gMSA rather than custom `NT SERVICE\` virtual accounts.
+
 ## [2.2.13] - 2026-12-22
 
 ### Security & Fixed (Prevent Orphaned `LocalSystem` Service on Virtual-Account Fresh Install Failure)

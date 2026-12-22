@@ -1033,10 +1033,10 @@ public sealed class InstallWindowsServiceStep(
                 var sidRes = await runner.RunAsync("sc.exe", ["sidtype", options.ServiceName, "unrestricted"], ct);
                 if (sidRes.ExitCode != 0)
                 {
-                    await TryDeleteCreatedServiceAsync(runner, options.ServiceName);
-                    if (rollbackContext is not null) rollbackContext.ServiceCreatedByThisRun = false;
+                    bool deleted = await TryDeleteCreatedServiceAsync(runner, options.ServiceName);
+                    if (deleted && rollbackContext is not null) rollbackContext.ServiceCreatedByThisRun = false;
                     return new InstallStepResult(StepId, StepName, false, false,
-                        $"sc.exe sidtype unrestricted failed (deleted partially created service '{options.ServiceName}'): {sidRes.StandardOutput} {sidRes.StandardError}".Trim(), warnings);
+                        $"sc.exe sidtype unrestricted failed ({(deleted ? $"deleted partially created service '{options.ServiceName}'" : $"failed to delete '{options.ServiceName}'; orchestrator rollback will retry")}): {sidRes.StandardOutput} {sidRes.StandardError}".Trim(), warnings);
                 }
 
                 var vCfgArgs = new List<string> { "config", options.ServiceName, "start=", "auto" };
@@ -1044,10 +1044,13 @@ public sealed class InstallWindowsServiceStep(
                 var vCfgRes = await runner.RunAsync("sc.exe", vCfgArgs, ct);
                 if (vCfgRes.ExitCode != 0)
                 {
-                    await TryDeleteCreatedServiceAsync(runner, options.ServiceName);
-                    if (rollbackContext is not null) rollbackContext.ServiceCreatedByThisRun = false;
+                    bool deleted = await TryDeleteCreatedServiceAsync(runner, options.ServiceName);
+                    if (deleted && rollbackContext is not null) rollbackContext.ServiceCreatedByThisRun = false;
+                    string dcHint = vCfgRes.StandardOutput.Contains("1057", StringComparison.Ordinal) || vCfgRes.StandardError.Contains("1057", StringComparison.Ordinal)
+                        ? " (Note: Windows Domain Controllers do not support custom NT SERVICE\\ virtual accounts; use a dedicated AD gMSA on Domain Controllers.)"
+                        : string.Empty;
                     return new InstallStepResult(StepId, StepName, false, false,
-                        $"sc.exe config (virtual service account) failed (deleted partially created service '{options.ServiceName}'): {vCfgRes.StandardOutput} {vCfgRes.StandardError}".Trim(), warnings);
+                        $"sc.exe config (virtual service account) failed ({(deleted ? $"deleted partially created service '{options.ServiceName}'" : $"failed to delete '{options.ServiceName}'; orchestrator rollback will retry")}): {vCfgRes.StandardOutput} {vCfgRes.StandardError}{dcHint}".Trim(), warnings);
                 }
             }
         }
@@ -1080,14 +1083,18 @@ public sealed class InstallWindowsServiceStep(
             $"Windows Service '{options.ServiceName}' configured under '{options.ServiceAccount}' with auto-recovery and started.", warnings);
     }
 
-    private static async Task TryDeleteCreatedServiceAsync(IProcessRunner runner, string serviceName)
+    private static async Task<bool> TryDeleteCreatedServiceAsync(IProcessRunner runner, string serviceName)
     {
         try
         {
             using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            await runner.RunAsync("sc.exe", ["delete", serviceName], cleanupCts.Token);
+            var delRes = await runner.RunAsync("sc.exe", ["delete", serviceName], cleanupCts.Token);
+            return delRes.ExitCode == 0;
         }
-        catch { }
+        catch
+        {
+            return false;
+        }
     }
 
     public static List<string> BuildServiceAccountArguments(string? serviceAccount, List<string> warnings)

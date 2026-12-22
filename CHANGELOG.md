@@ -2,6 +2,12 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.5] - 2026-12-22
+
+### Fixed
+- **Missing Database Creation Before Schema Lock (`DatabaseSchemaUpgrader.cs`):** In `EnsureCreatedAndUpgradeAsync`, check `IRelationalDatabaseCreator.ExistsAsync` and create the empty database via `CreateAsync` (race-safe when two HA nodes start concurrently) BEFORE opening the database connection and taking the database-wide schema lock (`sp_getapplock` / timed `pg_try_advisory_lock`).
+- **Real-DB Missing-Database Fresh-Install Tests (`DatabaseUpgradeAndSchemaGuardTests.cs`):** Added `FreshInstall_RealSqlServer_MissingDatabase_CreatesDatabaseAndBootsCleanly` and `FreshInstall_RealPostgreSql_MissingDatabase_CreatesDatabaseAndBootsCleanly` (`[EnvVarFact]`), verified in GitHub Actions against real SQL Server 2022 and PostgreSQL 16.
+
 ## [2.2.4] - 2026-12-22
 
 ### Fixed & Polish

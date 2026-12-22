@@ -265,6 +265,104 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
         }
     }
 
+    [EnvVarFact("DOMAINGATE_TEST_SQLSERVER_CONNSTR", "SQL Server")]
+    public async Task FreshInstall_RealSqlServer_MissingDatabase_CreatesDatabaseAndBootsCleanly()
+    {
+        string adminConnStr = Environment.GetEnvironmentVariable("DOMAINGATE_TEST_SQLSERVER_CONNSTR")!;
+        string dbName = "DomainGateFresh_" + Guid.NewGuid().ToString("N")[..10];
+        string tempDir = Path.Combine(Path.GetTempPath(), dbName);
+        Directory.CreateDirectory(tempDir);
+        string masterKeyB64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+
+        var csb = new SqlConnectionStringBuilder(adminConnStr) { InitialCatalog = dbName };
+        string testConnStr = csb.ConnectionString;
+
+        try
+        {
+            // Point the server at a database name that does NOT exist yet — EnsureCreatedAndUpgradeAsync must create it.
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.UseContentRoot(tempDir);
+                builder.UseSetting("Database:Provider", "SqlServer");
+                builder.UseSetting("Database:ConnectionString", testConnStr);
+                builder.UseSetting("ActiveDirectory:Mode", "Local");
+                builder.UseSetting("ActiveDirectory:DefaultDomain", "CORP");
+                builder.UseSetting("ActiveDirectory:DnsDomainName", "corp.local");
+                builder.UseSetting("DomainGate:MasterKeyBase64", masterKeyB64);
+                builder.UseSetting("DomainGate:BootstrapAdminUser", "secadmin");
+                builder.UseSetting("DomainGate:BootstrapAdminPassword", "StrongTestAdmin!2026");
+            });
+
+            using var client = factory.CreateClient();
+            var health = await client.GetAsync("/api/v1/health");
+            Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+        }
+        finally
+        {
+            SqlConnection.ClearAllPools();
+            try
+            {
+                var dropCsb = new SqlConnectionStringBuilder(adminConnStr);
+                await using var masterConn = new SqlConnection(dropCsb.ConnectionString);
+                await masterConn.OpenAsync();
+                await using var drop = masterConn.CreateCommand();
+                drop.CommandText = $"IF DB_ID(N'{dbName}') IS NOT NULL BEGIN ALTER DATABASE [{dbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{dbName}]; END;";
+                await drop.ExecuteNonQueryAsync();
+            }
+            catch { }
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [EnvVarFact("DOMAINGATE_TEST_POSTGRES_CONNSTR", "PostgreSQL")]
+    public async Task FreshInstall_RealPostgreSql_MissingDatabase_CreatesDatabaseAndBootsCleanly()
+    {
+        string adminConnStr = Environment.GetEnvironmentVariable("DOMAINGATE_TEST_POSTGRES_CONNSTR")!;
+        string dbName = "domaingate_fresh_" + Guid.NewGuid().ToString("N")[..10];
+        string tempDir = Path.Combine(Path.GetTempPath(), dbName);
+        Directory.CreateDirectory(tempDir);
+        string masterKeyB64 = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+
+        var csb = new NpgsqlConnectionStringBuilder(adminConnStr) { Database = dbName };
+        string testConnStr = csb.ConnectionString;
+
+        try
+        {
+            // Point the server at a database name that does NOT exist yet — EnsureCreatedAndUpgradeAsync must create it.
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.UseContentRoot(tempDir);
+                builder.UseSetting("Database:Provider", "PostgreSQL");
+                builder.UseSetting("Database:ConnectionString", testConnStr);
+                builder.UseSetting("ActiveDirectory:Mode", "Local");
+                builder.UseSetting("ActiveDirectory:DefaultDomain", "CORP");
+                builder.UseSetting("ActiveDirectory:DnsDomainName", "corp.local");
+                builder.UseSetting("DomainGate:MasterKeyBase64", masterKeyB64);
+                builder.UseSetting("DomainGate:BootstrapAdminUser", "secadmin");
+                builder.UseSetting("DomainGate:BootstrapAdminPassword", "StrongTestAdmin!2026");
+            });
+
+            using var client = factory.CreateClient();
+            var health = await client.GetAsync("/api/v1/health");
+            Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+        }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            try
+            {
+                var dropCsb = new NpgsqlConnectionStringBuilder(adminConnStr);
+                await using var adminConn = new NpgsqlConnection(dropCsb.ConnectionString);
+                await adminConn.OpenAsync();
+                await using var drop = adminConn.CreateCommand();
+                drop.CommandText = $"DROP DATABASE IF EXISTS \"{dbName}\" WITH (FORCE);";
+                await drop.ExecuteNonQueryAsync();
+            }
+            catch { }
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     [Fact]
     public async Task VerifyAllDbSetsAsync_ThrowsActionableError_WhenRequiredColumnIsMissing()
     {

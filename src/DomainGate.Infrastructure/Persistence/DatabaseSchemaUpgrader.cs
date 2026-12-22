@@ -3,6 +3,8 @@ using System.Data.Common;
 using System.Text;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 
@@ -122,8 +124,33 @@ public static class DatabaseSchemaUpgrader
             return;
         }
 
-        // For SQL Server and PostgreSQL, ensure the database itself can be connected to, then hold
-        // the database-wide lock across BOTH EnsureCreatedAsync and UpgradeSchemaAsync.
+        // Create the database itself first if it does not exist yet (CREATE DATABASE is atomic and
+        // needs no schema lock; once it exists we open the connection and hold the DB-wide lock across
+        // both table creation via EnsureCreatedAsync and column/table upgrades).
+        var creator = db.GetService<IRelationalDatabaseCreator>();
+        try
+        {
+            if (!await creator.ExistsAsync(ct))
+            {
+                try
+                {
+                    await creator.CreateAsync(ct);
+                    logger.LogInformation("Created empty {Provider} database before schema initialization.", provider);
+                }
+                catch
+                {
+                    // Another HA node may have created the database concurrently; rethrow if it still does not exist.
+                    if (!await creator.ExistsAsync(ct))
+                        throw;
+                }
+            }
+        }
+        catch (Exception ex) when (IsDdlPermissionException(ex, out string detail))
+        {
+            ThrowDdlPermissionException(provider, detail, ex, logger);
+        }
+
+        // Now open the database connection and hold the database-wide lock across BOTH EnsureCreatedAsync and UpgradeSchemaCoreAsync.
         var conn = db.Database.GetDbConnection();
         bool wasClosed = conn.State != ConnectionState.Open;
         if (wasClosed) await conn.OpenAsync(ct);

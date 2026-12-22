@@ -2028,4 +2028,82 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             Assert.Contains("INC-7712", revAudit!.Detail);
         }
     }
+
+    [Fact]
+    public async Task ConsoleBatch2_PolicySoftDeleteAndTest_AuditPagingAndCsv_UsersMachinesFilters_AndSystemHealth()
+    {
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        // U6: Dashboard includes systemHealth metadata
+        var dash = await _client.GetFromJsonAsync<JsonElement>("/api/v1/admin/dashboard");
+        var health = dash.GetProperty("systemHealth");
+        Assert.Equal(DomainGate.Core.DomainGateVersion.Current, health.GetProperty("serverVersion").GetString());
+        Assert.Equal("Sqlite", health.GetProperty("databaseProvider").GetString());
+        Assert.Equal("Verified", health.GetProperty("schemaStatus").GetString());
+
+        // F2: Create a policy, test evaluation via /policies/test, then soft-delete via DELETE /policies/{id}
+        Guid polId;
+        using (var createPol = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/policies")
+        {
+            Content = JsonContent.Create(new
+            {
+                name = "Batch2 Test Rule",
+                priority = 10,
+                targetAdGroup = "*",
+                requireForLogon = true,
+                requireForUnlock = true,
+                requireForRdp = true,
+                requireForUac = true,
+                allowUnenrolledGrace = false,
+                bypassBreakGlass = true,
+                failBehavior = "FailClosed",
+                isEnabled = true
+            })
+        })
+        {
+            createPol.Headers.Add("X-DomainGate-Csrf", "1");
+            var res = await _client.SendAsync(createPol);
+            Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            polId = doc.RootElement.GetProperty("id").GetGuid();
+        }
+
+        using (var testPol = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/policies/test")
+        {
+            Content = JsonContent.Create(new { username = "jdoe", scenario = "InteractiveLogon" })
+        })
+        {
+            testPol.Headers.Add("X-DomainGate-Csrf", "1");
+            var res = await _client.SendAsync(testPol);
+            Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            Assert.Equal("Batch2 Test Rule", doc.RootElement.GetProperty("matchedRuleName").GetString());
+        }
+
+        using (var delPol = new HttpRequestMessage(HttpMethod.Delete, $"/api/v1/admin/policies/{polId}"))
+        {
+            delPol.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(delPol)).StatusCode);
+        }
+
+        // F3: Audit paging with X-Total-Count + CSV export with formula neutralization
+        var auditResp = await _client.GetAsync("/api/v1/admin/audit?page=1&pageSize=5");
+        Assert.Equal(HttpStatusCode.OK, auditResp.StatusCode);
+        Assert.True(auditResp.Headers.Contains("X-Total-Count"));
+
+        var csvResp = await _client.GetAsync("/api/v1/admin/audit/export");
+        Assert.Equal(HttpStatusCode.OK, csvResp.StatusCode);
+        Assert.Equal("text/csv", csvResp.Content.Headers.ContentType?.MediaType);
+        string csvText = await csvResp.Content.ReadAsStringAsync();
+        Assert.StartsWith("TimestampUtc,CorrelationId,EventType,", csvText);
+
+        // U2: Users & Machines search/filter/paging return X-Total-Count
+        var usersResp = await _client.GetAsync("/api/v1/admin/users?page=1&pageSize=10&filter=not-enrolled");
+        Assert.Equal(HttpStatusCode.OK, usersResp.StatusCode);
+        Assert.True(usersResp.Headers.Contains("X-Total-Count"));
+
+        var machResp = await _client.GetAsync("/api/v1/admin/machines?page=1&pageSize=10&filter=silent");
+        Assert.Equal(HttpStatusCode.OK, machResp.StatusCode);
+        Assert.True(machResp.Headers.Contains("X-Total-Count"));
+    }
 }

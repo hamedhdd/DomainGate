@@ -71,6 +71,13 @@
   let currentAdmin = { username: '', role: 'Auditor', authSource: 'Local', mustChangePassword: false };
   let activeDrawerUserId = null;
   let pendingMfaEnroll = false;
+  let activeTab = 'overview';
+  let lastActivityMs = Date.now();
+  let usersPage = 1;
+  let machinesPage = 1;
+  let auditPage = 1;
+  const pageSize = 25;
+  const auditPageSize = 50;
 
   function isSuperAdmin() {
     return currentAdmin && String(currentAdmin.role).toLowerCase() === 'superadmin';
@@ -118,7 +125,10 @@
     }, 5000);
   }
 
-  async function apiFetch(url, options = {}) {
+  async function apiFetchWithMeta(url, options = {}) {
+    lastActivityMs = Date.now();
+    const expBanner = document.getElementById('sessionExpiryBanner');
+    if (expBanner) expBanner.classList.add('hidden');
     const headers = Object.assign({ 'Accept': 'application/json' }, options.headers || {});
     const method = (options.method || 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
@@ -139,6 +149,12 @@
     if (!res.ok) {
       throw new Error((data && (data.error || data.message || data.detail)) || `Request failed (${res.status})`);
     }
+    const totalHeader = res.headers.get('X-Total-Count');
+    return { data, totalCount: totalHeader ? parseInt(totalHeader, 10) : null };
+  }
+
+  async function apiFetch(url, options = {}) {
+    const { data } = await apiFetchWithMeta(url, options);
     return data;
   }
 
@@ -433,6 +449,7 @@
   }
 
   function switchTab(tabName) {
+    activeTab = tabName;
     clearSecretModal();
     if (els.enrollmentResult) {
       clearChildren(els.enrollmentResult);
@@ -463,6 +480,21 @@
       const data = await apiFetch('/api/v1/admin/dashboard');
       if (data.directory && data.directory.defaultDomain) {
         applyDefaultDomain(data.directory.defaultDomain, data.directory.dnsDomainName);
+      }
+      if (data.systemHealth) {
+        const sh = data.systemHealth;
+        const sv = document.getElementById('healthServerVer');
+        const db = document.getElementById('healthDbSchema');
+        const ad = document.getElementById('healthAdMode');
+        const ag = document.getElementById('healthAgents');
+        if (sv) sv.textContent = `v${sh.serverVersion} · ${formatUtc(sh.serverUtc)} UTC`;
+        if (db) db.textContent = `${sh.databaseProvider} (${sh.schemaStatus})`;
+        if (ad) ad.textContent = `${sh.adMode} · ${sh.adDomain}`;
+        if (ag) {
+          ag.textContent = sh.outdatedMachinesCount > 0
+            ? `${sh.outdatedMachinesCount} outdated (expect v${sh.expectedAgentVersion})`
+            : `All current (v${sh.expectedAgentVersion})`;
+        }
       }
       const m = data.metrics;
       document.getElementById('metricEnrolled').textContent = String(m.enrolledUsers);
@@ -650,15 +682,32 @@
     }
   }
 
-  // ---------- Users Table (clean 4-column table -> click opens User Detail Drawer) ----------
+  // ---------- Users Table (U1 + U2 search, quick filters & server-side paging) ----------
   async function loadUsers() {
     try {
-      const users = await apiFetch('/api/v1/admin/users');
+      const q = (document.getElementById('usersSearchInput')?.value || '').trim();
+      const filter = document.getElementById('usersQuickFilter')?.value || '';
+      const params = new URLSearchParams({ page: String(usersPage), pageSize: String(pageSize) });
+      if (q) params.set('q', q);
+      if (filter) params.set('filter', filter);
+      const { data: users, totalCount } = await apiFetchWithMeta('/api/v1/admin/users?' + params.toString());
+      const total = totalCount ?? users.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      if (usersPage > maxPage) { usersPage = maxPage; return loadUsers(); }
+      const cntEl = document.getElementById('usersCountMeta');
+      const pgEl = document.getElementById('usersPageInfo');
+      const prevBtn = document.getElementById('usersPrevBtn');
+      const nextBtn = document.getElementById('usersNextBtn');
+      if (cntEl) cntEl.textContent = `${total} user(s)`;
+      if (pgEl) pgEl.textContent = `Page ${usersPage} of ${maxPage}`;
+      if (prevBtn) prevBtn.disabled = usersPage <= 1;
+      if (nextBtn) nextBtn.disabled = usersPage >= maxPage;
+
       const body = document.getElementById('usersTableBody');
       clearChildren(body);
       if (!users.length) {
         const tr = el('tr');
-        const td = el('td', 'empty-state', 'No users enrolled yet. Select an Active Directory user above to begin.');
+        const td = el('td', 'empty-state', 'No matching users.');
         td.colSpan = 4;
         tr.appendChild(td);
         return;
@@ -1156,13 +1205,79 @@
     els.drawerBody.appendChild(secAct);
   }
 
-  // ---------- Policies ----------
+  // ---------- Policies (F2: full edit, priority reorder, soft-delete, test policy) ----------
+  function populatePolicyForm(p) {
+    document.getElementById('polEditId').value = p.id;
+    document.getElementById('policyFormTitle').textContent = `Edit policy rule: ${p.name}`;
+    document.getElementById('polSubmitBtn').textContent = 'Update policy';
+    document.getElementById('cancelPolicyEditBtn').classList.remove('hidden');
+    document.getElementById('polName').value = p.name;
+    document.getElementById('polPriority').value = String(p.priority);
+    document.getElementById('polGroup').value = p.targetAdGroup;
+    document.getElementById('polOu').value = p.targetOuDn || '';
+    document.getElementById('polFailBehavior').value = p.failBehavior || 'FailClosed';
+    document.getElementById('polTrustedWindow').value = String(p.trustedMachineWindowMinutes || 0);
+    document.getElementById('polLogon').checked = !!p.requireForLogon;
+    document.getElementById('polUnlock').checked = !!p.requireForUnlock;
+    document.getElementById('polRdp').checked = !!p.requireForRdp;
+    document.getElementById('polUac').checked = !!p.requireForUac;
+    document.getElementById('polGrace').checked = !!p.allowUnenrolledGrace;
+    document.getElementById('polBypassBreakGlass').checked = !!p.bypassBreakGlass;
+    document.getElementById('polTrustedLogon').checked = !!p.trustedWindowIncludeLogon;
+    document.getElementById('polLoginEnroll').checked = !!p.allowLoginScreenEnrollment;
+    document.getElementById('polEnabled').checked = !!p.isEnabled;
+    document.getElementById('polName').focus();
+  }
+
+  function resetPolicyForm() {
+    document.getElementById('polEditId').value = '';
+    document.getElementById('policyFormTitle').textContent = 'Create policy rule';
+    document.getElementById('polSubmitBtn').textContent = 'Save policy';
+    document.getElementById('cancelPolicyEditBtn').classList.add('hidden');
+    document.getElementById('polName').value = '';
+    document.getElementById('polPriority').value = '50';
+    document.getElementById('polGroup').value = '*';
+    document.getElementById('polOu').value = '';
+    document.getElementById('polFailBehavior').value = 'FailClosed';
+    document.getElementById('polTrustedWindow').value = '0';
+    document.getElementById('polLogon').checked = true;
+    document.getElementById('polUnlock').checked = true;
+    document.getElementById('polRdp').checked = true;
+    document.getElementById('polUac').checked = true;
+    document.getElementById('polGrace').checked = false;
+    document.getElementById('polBypassBreakGlass').checked = true;
+    document.getElementById('polTrustedLogon').checked = false;
+    document.getElementById('polLoginEnroll').checked = false;
+    document.getElementById('polEnabled').checked = true;
+  }
+
+  function policyToUpsertPayload(p, overrides = {}) {
+    return Object.assign({
+      name: p.name,
+      priority: p.priority,
+      targetAdGroup: p.targetAdGroup,
+      targetOuDn: p.targetOuDn || null,
+      requireForLogon: p.requireForLogon,
+      requireForUnlock: p.requireForUnlock,
+      requireForRdp: p.requireForRdp,
+      requireForUac: p.requireForUac,
+      allowUnenrolledGrace: p.allowUnenrolledGrace,
+      allowLoginScreenEnrollment: p.allowLoginScreenEnrollment,
+      trustedMachineWindowMinutes: p.trustedMachineWindowMinutes || 0,
+      trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
+      bypassBreakGlass: p.bypassBreakGlass,
+      failBehavior: p.failBehavior,
+      isEnabled: p.isEnabled
+    }, overrides);
+  }
+
   async function loadPolicies() {
     try {
       const policies = await apiFetch('/api/v1/admin/policies');
       const body = document.getElementById('policiesTableBody');
       clearChildren(body);
-      for (const p of policies) {
+      for (let i = 0; i < policies.length; i++) {
+        const p = policies[i];
         const tr = el('tr');
         tr.appendChild(el('td', 'num-col mono', String(p.priority)));
         tr.appendChild(el('td', '', p.name));
@@ -1187,74 +1302,62 @@
 
         const tdAct = el('td');
         const actWrap = el('div', 'row-actions');
-        const btnQr = applyRoleGate(el('button', 'btn btn-sm', p.allowLoginScreenEnrollment ? 'Disable login QR' : 'Enable login QR'), 'SuperAdmin');
-        btnQr.type = 'button';
-        btnQr.addEventListener('click', async () => {
-          try {
-            await apiFetch(`/api/v1/admin/policies/${p.id}`, {
-              method: 'PUT',
-              body: JSON.stringify({
-                name: p.name,
-                priority: p.priority,
-                targetAdGroup: p.targetAdGroup,
-                targetOuDn: p.targetOuDn || null,
-                requireForLogon: p.requireForLogon,
-                requireForUnlock: p.requireForUnlock,
-                requireForRdp: p.requireForRdp,
-                requireForUac: p.requireForUac,
-                allowUnenrolledGrace: p.allowUnenrolledGrace,
-                allowLoginScreenEnrollment: !p.allowLoginScreenEnrollment,
-                trustedMachineWindowMinutes: p.trustedMachineWindowMinutes || 0,
-                trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
-                bypassBreakGlass: p.bypassBreakGlass,
-                failBehavior: p.failBehavior,
-                isEnabled: p.isEnabled
-              })
-            });
-            showBanner(`${!p.allowLoginScreenEnrollment ? 'Enabled' : 'Disabled'} login-screen QR enrollment on "${p.name}"`, false);
-            loadPolicies();
-          } catch (err) { showBanner(err.message, true); }
-        });
-        actWrap.appendChild(btnQr);
 
-        const btnToggle = applyRoleGate(el('button', 'btn btn-sm', p.isEnabled ? 'Disable' : 'Enable'), 'SuperAdmin');
-        btnToggle.type = 'button';
-        btnToggle.addEventListener('click', async () => {
-          const c = await openConfirmModal({
-            title: `${p.isEnabled ? 'Disable' : 'Enable'} policy "${p.name}"`,
-            description: p.isEnabled
-              ? 'Disabling this rule removes it from evaluation. Ensure another enabled rule still covers affected users.'
-              : 'Re-enable this policy rule?',
-            confirmLabel: p.isEnabled ? 'Disable rule' : 'Enable rule',
-            danger: p.isEnabled
+        const btnEdit = applyRoleGate(el('button', 'btn btn-sm', 'Edit'), 'SuperAdmin');
+        btnEdit.type = 'button';
+        btnEdit.addEventListener('click', () => populatePolicyForm(p));
+        actWrap.appendChild(btnEdit);
+
+        if (i > 0) {
+          const btnUp = applyRoleGate(el('button', 'btn btn-sm', 'Up'), 'SuperAdmin');
+          btnUp.type = 'button';
+          btnUp.addEventListener('click', async () => {
+            const prev = policies[i - 1];
+            const newPrio = prev.priority === p.priority ? Math.max(1, p.priority - 1) : prev.priority;
+            try {
+              await apiFetch(`/api/v1/admin/policies/${p.id}`, { method: 'PUT', body: JSON.stringify(policyToUpsertPayload(p, { priority: newPrio })) });
+              await apiFetch(`/api/v1/admin/policies/${prev.id}`, { method: 'PUT', body: JSON.stringify(policyToUpsertPayload(prev, { priority: p.priority })) });
+              loadPolicies();
+            } catch (err) { showBanner(err.message, true); }
           });
-          if (!c) return;
-          try {
-            await apiFetch(`/api/v1/admin/policies/${p.id}`, {
-              method: 'PUT',
-              body: JSON.stringify({
-                name: p.name,
-                priority: p.priority,
-                targetAdGroup: p.targetAdGroup,
-                targetOuDn: p.targetOuDn || null,
-                requireForLogon: p.requireForLogon,
-                requireForUnlock: p.requireForUnlock,
-                requireForRdp: p.requireForRdp,
-                requireForUac: p.requireForUac,
-                allowUnenrolledGrace: p.allowUnenrolledGrace,
-                allowLoginScreenEnrollment: p.allowLoginScreenEnrollment,
-                trustedMachineWindowMinutes: p.trustedMachineWindowMinutes || 0,
-                trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
-                bypassBreakGlass: p.bypassBreakGlass,
-                failBehavior: p.failBehavior,
-                isEnabled: !p.isEnabled
-              })
+          actWrap.appendChild(btnUp);
+        }
+
+        if (i < policies.length - 1) {
+          const btnDn = applyRoleGate(el('button', 'btn btn-sm', 'Down'), 'SuperAdmin');
+          btnDn.type = 'button';
+          btnDn.addEventListener('click', async () => {
+            const next = policies[i + 1];
+            const newPrio = next.priority === p.priority ? p.priority + 1 : next.priority;
+            try {
+              await apiFetch(`/api/v1/admin/policies/${p.id}`, { method: 'PUT', body: JSON.stringify(policyToUpsertPayload(p, { priority: newPrio })) });
+              await apiFetch(`/api/v1/admin/policies/${next.id}`, { method: 'PUT', body: JSON.stringify(policyToUpsertPayload(next, { priority: p.priority })) });
+              loadPolicies();
+            } catch (err) { showBanner(err.message, true); }
+          });
+          actWrap.appendChild(btnDn);
+        }
+
+        if (p.isEnabled) {
+          const btnDel = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Delete'), 'SuperAdmin');
+          btnDel.type = 'button';
+          btnDel.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `Disable (soft-delete) policy "${p.name}"`,
+              description: 'Soft-deleting sets this rule to disabled and records an audit event. Ensure another enabled rule still covers affected users.',
+              confirmLabel: 'Disable rule',
+              danger: true
             });
-            showBanner(`Updated "${p.name}"`, false);
-            loadPolicies();
-          } catch (err) { showBanner(err.message, true); }
-        });
-        actWrap.appendChild(btnToggle);
+            if (!c) return;
+            try {
+              await apiFetch(`/api/v1/admin/policies/${p.id}`, { method: 'DELETE' });
+              showBanner(`Soft-deleted policy "${p.name}"`, false);
+              loadPolicies();
+            } catch (err) { showBanner(err.message, true); }
+          });
+          actWrap.appendChild(btnDel);
+        }
+
         tdAct.appendChild(actWrap);
         tr.appendChild(tdAct);
         body.appendChild(tr);
@@ -1264,15 +1367,32 @@
     }
   }
 
-  // ---------- Machines (C1 typed confirmation on Revoke; C3 secret modal; U3 role gates) ----------
+  // ---------- Machines (C1 typed confirmation; C3 secret modal; U2 search/filter/paging; U6 outdated agent flag) ----------
   async function loadMachines() {
     try {
-      const machines = await apiFetch('/api/v1/admin/machines');
+      const q = (document.getElementById('machinesSearchInput')?.value || '').trim();
+      const filter = document.getElementById('machinesQuickFilter')?.value || '';
+      const params = new URLSearchParams({ page: String(machinesPage), pageSize: String(pageSize) });
+      if (q) params.set('q', q);
+      if (filter) params.set('filter', filter);
+      const { data: machines, totalCount } = await apiFetchWithMeta('/api/v1/admin/machines?' + params.toString());
+      const total = totalCount ?? machines.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      if (machinesPage > maxPage) { machinesPage = maxPage; return loadMachines(); }
+      const cntEl = document.getElementById('machinesCountMeta');
+      const pgEl = document.getElementById('machinesPageInfo');
+      const prevBtn = document.getElementById('machinesPrevBtn');
+      const nextBtn = document.getElementById('machinesNextBtn');
+      if (cntEl) cntEl.textContent = `${total} endpoint(s)`;
+      if (pgEl) pgEl.textContent = `Page ${machinesPage} of ${maxPage}`;
+      if (prevBtn) prevBtn.disabled = machinesPage <= 1;
+      if (nextBtn) nextBtn.disabled = machinesPage >= maxPage;
+
       const body = document.getElementById('machinesTableBody');
       clearChildren(body);
       if (!machines.length) {
         const tr = el('tr');
-        const td = el('td', 'empty-state', 'No workstations registered yet.');
+        const td = el('td', 'empty-state', 'No matching endpoints.');
         td.colSpan = 6;
         tr.appendChild(td);
         return;
@@ -1287,7 +1407,15 @@
         }
         tr.appendChild(tdName);
         tr.appendChild(el('td', 'mono', m.apiKeyPrefix || '-'));
-        tr.appendChild(el('td', 'mono', m.clientCertThumbprint || '-'));
+
+        const tdAgent = el('td');
+        tdAgent.appendChild(el('span', 'mono', m.agentVersion || '-'));
+        if (m.isAgentOutdated) {
+          tdAgent.appendChild(document.createTextNode(' '));
+          tdAgent.appendChild(el('span', 'tag tag-warn', 'Outdated'));
+        }
+        tr.appendChild(tdAgent);
+
         tr.appendChild(el('td', 'mono', formatUtc(m.lastSeenAtUtc)));
 
         const tdSt = el('td');
@@ -1532,19 +1660,43 @@
     }
   }
 
-  // ---------- Audit Log ----------
+  // ---------- Audit Log (F3: date range, event type, security alerts, paging, CSV export) ----------
+  function buildAuditParams(includePaging) {
+    const params = new URLSearchParams();
+    const u = document.getElementById('filterUser').value.trim();
+    const m = document.getElementById('filterMachine').value.trim();
+    const et = (document.getElementById('filterEventType')?.value || '').trim();
+    const o = document.getElementById('filterOutcome').value;
+    const f = document.getElementById('filterFrom')?.value || '';
+    const t = document.getElementById('filterTo')?.value || '';
+    const secOnly = document.getElementById('filterSecurityAlerts')?.checked;
+    if (u) params.set('username', u);
+    if (m) params.set('machineName', m);
+    if (et) params.set('eventType', et);
+    if (o) params.set('outcome', o);
+    if (f) params.set('from', new Date(f + 'Z').toISOString());
+    if (t) params.set('to', new Date(t + 'Z').toISOString());
+    if (secOnly) params.set('securityAlertsOnly', 'true');
+    if (includePaging) {
+      params.set('page', String(auditPage));
+      params.set('pageSize', String(auditPageSize));
+    }
+    return params;
+  }
+
   async function loadAudit() {
     try {
-      const params = new URLSearchParams();
-      const u = document.getElementById('filterUser').value.trim();
-      const m = document.getElementById('filterMachine').value.trim();
-      const o = document.getElementById('filterOutcome').value;
-      if (u) params.set('username', u);
-      if (m) params.set('machineName', m);
-      if (o) params.set('outcome', o);
-      params.set('limit', '150');
+      const params = buildAuditParams(true);
+      const { data: events, totalCount } = await apiFetchWithMeta('/api/v1/admin/audit?' + params.toString());
+      const total = totalCount ?? events.length;
+      const maxPage = Math.max(1, Math.ceil(total / auditPageSize));
+      const pgEl = document.getElementById('auditPageInfo');
+      const prevBtn = document.getElementById('auditPrevBtn');
+      const nextBtn = document.getElementById('auditNextBtn');
+      if (pgEl) pgEl.textContent = `Page ${auditPage} of ${maxPage} (${total} events)`;
+      if (prevBtn) prevBtn.disabled = auditPage <= 1;
+      if (nextBtn) nextBtn.disabled = auditPage >= maxPage;
 
-      const events = await apiFetch('/api/v1/admin/audit?' + params.toString());
       const body = document.getElementById('auditTableBody');
       clearChildren(body);
       if (!events.length) {
@@ -1556,10 +1708,13 @@
       }
 
       for (const ev of events) {
-        const tr = el('tr');
+        const isAlert = String(ev.eventType || '').startsWith('SecurityAlert_');
+        const tr = el('tr', isAlert ? 'row-security-alert' : '');
         tr.appendChild(el('td', 'mono', formatUtc(ev.timestampUtc)));
         tr.appendChild(el('td', 'mono', ev.correlationId));
-        tr.appendChild(el('td', '', ev.eventType));
+        const tdEv = el('td');
+        tdEv.appendChild(el('span', isAlert ? 'tag tag-err' : '', ev.eventType));
+        tr.appendChild(tdEv);
         tr.appendChild(el('td', 'mono', `${ev.domain}\\${ev.username}`));
         tr.appendChild(el('td', 'mono', ev.machineName));
         tr.appendChild(el('td', '', ev.scenario));
@@ -1696,32 +1851,60 @@
     });
   }
 
+  document.getElementById('cancelPolicyEditBtn')?.addEventListener('click', resetPolicyForm);
+
   document.getElementById('createPolicyForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
-      await apiFetch('/api/v1/admin/policies', {
+      const editId = (document.getElementById('polEditId')?.value || '').trim();
+      const payload = {
+        name: document.getElementById('polName').value.trim(),
+        priority: parseInt(document.getElementById('polPriority').value, 10) || 100,
+        targetAdGroup: document.getElementById('polGroup').value.trim() || '*',
+        targetOuDn: document.getElementById('polOu').value.trim() || null,
+        requireForLogon: document.getElementById('polLogon').checked,
+        requireForUnlock: document.getElementById('polUnlock').checked,
+        requireForRdp: document.getElementById('polRdp').checked,
+        requireForUac: document.getElementById('polUac').checked,
+        allowUnenrolledGrace: document.getElementById('polGrace').checked,
+        allowLoginScreenEnrollment: document.getElementById('polLoginEnroll').checked,
+        trustedMachineWindowMinutes: parseInt(document.getElementById('polTrustedWindow').value, 10) || 0,
+        trustedWindowIncludeLogon: document.getElementById('polTrustedLogon').checked,
+        bypassBreakGlass: document.getElementById('polBypassBreakGlass').checked,
+        failBehavior: document.getElementById('polFailBehavior').value || 'FailClosed',
+        isEnabled: document.getElementById('polEnabled').checked
+      };
+      if (editId) {
+        await apiFetch(`/api/v1/admin/policies/${editId}`, { method: 'PUT', body: JSON.stringify(payload) });
+        showBanner('Policy rule updated.', false);
+      } else {
+        await apiFetch('/api/v1/admin/policies', { method: 'POST', body: JSON.stringify(payload) });
+        showBanner('Policy rule created.', false);
+      }
+      resetPolicyForm();
+      loadPolicies();
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById('testPolicyForm')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const box = document.getElementById('testPolicyResult');
+    if (!box) return;
+    try {
+      const res = await apiFetch('/api/v1/admin/policies/test', {
         method: 'POST',
         body: JSON.stringify({
-          name: document.getElementById('polName').value.trim(),
-          priority: parseInt(document.getElementById('polPriority').value, 10) || 100,
-          targetAdGroup: document.getElementById('polGroup').value.trim() || '*',
-          targetOuDn: document.getElementById('polOu').value.trim() || null,
-          requireForLogon: document.getElementById('polLogon').checked,
-          requireForUnlock: document.getElementById('polUnlock').checked,
-          requireForRdp: document.getElementById('polRdp').checked,
-          requireForUac: document.getElementById('polUac').checked,
-          allowUnenrolledGrace: document.getElementById('polGrace').checked,
-          allowLoginScreenEnrollment: document.getElementById('polLoginEnroll').checked,
-          trustedMachineWindowMinutes: parseInt(document.getElementById('polTrustedWindow').value, 10) || 0,
-          trustedWindowIncludeLogon: document.getElementById('polTrustedLogon').checked,
-          bypassBreakGlass: true,
-          failBehavior: 'FailClosed',
-          isEnabled: true
+          username: document.getElementById('testPolUser').value.trim(),
+          scenario: document.getElementById('testPolScenario').value
         })
       });
-      document.getElementById('polName').value = '';
-      showBanner('Policy rule created.', false);
-      loadPolicies();
+      clearChildren(box);
+      box.classList.remove('hidden');
+      box.appendChild(el('div', 'panel-title', `Decision: ${res.decision} (Matched rule: ${res.matchedRuleName})`));
+      box.appendChild(el('div', 'stat-meta', `${res.domain}\\${res.username} · ${res.scenario} · FailBehavior: ${res.failBehavior} · Login QR: ${res.allowLoginScreenEnrollment ? 'Allowed' : 'Off'} · Trusted window: ${res.trustedMachineWindowMinutes}m`));
+      if (res.reason) box.appendChild(el('div', 'mono', res.reason));
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -1776,8 +1959,50 @@
 
   document.getElementById('auditFilterForm').addEventListener('submit', (ev) => {
     ev.preventDefault();
+    auditPage = 1;
     loadAudit();
   });
+
+  document.getElementById('exportAuditCsvBtn')?.addEventListener('click', () => {
+    const params = buildAuditParams(false);
+    window.location.href = '/api/v1/admin/audit/export?' + params.toString();
+  });
+
+  document.getElementById('auditPrevBtn')?.addEventListener('click', () => { if (auditPage > 1) { auditPage--; loadAudit(); } });
+  document.getElementById('auditNextBtn')?.addEventListener('click', () => { auditPage++; loadAudit(); });
+
+  document.getElementById('usersSearchInput')?.addEventListener('input', () => { usersPage = 1; loadUsers(); });
+  document.getElementById('usersQuickFilter')?.addEventListener('change', () => { usersPage = 1; loadUsers(); });
+  document.getElementById('usersPrevBtn')?.addEventListener('click', () => { if (usersPage > 1) { usersPage--; loadUsers(); } });
+  document.getElementById('usersNextBtn')?.addEventListener('click', () => { usersPage++; loadUsers(); });
+
+  document.getElementById('machinesSearchInput')?.addEventListener('input', () => { machinesPage = 1; loadMachines(); });
+  document.getElementById('machinesQuickFilter')?.addEventListener('change', () => { machinesPage = 1; loadMachines(); });
+  document.getElementById('machinesPrevBtn')?.addEventListener('click', () => { if (machinesPage > 1) { machinesPage--; loadMachines(); } });
+  document.getElementById('machinesNextBtn')?.addEventListener('click', () => { machinesPage++; loadMachines(); });
+
+  // U5: Stay signed in button + 28-minute idle expiry warning + 60s Overview auto-refresh
+  document.getElementById('staySignedInBtn')?.addEventListener('click', async () => {
+    try {
+      await apiFetch('/api/v1/admin/me');
+      showBanner('Session extended.', false);
+    } catch {}
+  });
+
+  window.setInterval(() => {
+    if (els.appShell.classList.contains('hidden')) return;
+    const idleSec = (Date.now() - lastActivityMs) / 1000;
+    const expBanner = document.getElementById('sessionExpiryBanner');
+    if (expBanner && idleSec >= 28 * 60 && idleSec < 30 * 60) {
+      expBanner.classList.remove('hidden');
+    }
+  }, 15000);
+
+  window.setInterval(() => {
+    if (!els.appShell.classList.contains('hidden') && activeTab === 'overview') {
+      loadDashboard();
+    }
+  }, 60000);
 
   // Escape key closes non-mandatory modals / drawer
   document.addEventListener('keydown', (ev) => {

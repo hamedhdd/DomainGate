@@ -114,6 +114,10 @@
     </aside>
 
     <main class="main-content">
+      <div id="sessionExpiryBanner" class="banner banner-err hidden" role="alert" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+        <span id="sessionExpiryText">Your console session will expire due to inactivity in less than 2 minutes.</span>
+        <button id="staySignedInBtn" class="btn btn-sm btn-primary" type="button">Stay signed in</button>
+      </div>
       <div id="globalBanner" class="banner hidden" role="status"></div>
 
       <!-- Tab: Overview -->
@@ -125,6 +129,25 @@
           </div>
           <div class="header-actions">
             <button id="refreshDashboardBtn" class="btn" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div class="health-strip" id="systemHealthStrip">
+          <div class="health-item">
+            <div class="health-item-label">Auth server</div>
+            <div class="health-item-val mono" id="healthServerVer">-</div>
+          </div>
+          <div class="health-item">
+            <div class="health-item-label">Database &amp; schema</div>
+            <div class="health-item-val" id="healthDbSchema">-</div>
+          </div>
+          <div class="health-item">
+            <div class="health-item-label">Active Directory</div>
+            <div class="health-item-val mono" id="healthAdMode">-</div>
+          </div>
+          <div class="health-item">
+            <div class="health-item-label">Endpoint agents</div>
+            <div class="health-item-val" id="healthAgents">-</div>
           </div>
         </div>
 
@@ -330,6 +353,19 @@
             <h2 class="panel-title">Directory accounts</h2>
             <span class="stat-meta">Select any user to manage factors, invites, bypasses, and activity</span>
           </div>
+          <div class="toolbar-row">
+            <div class="toolbar-group">
+              <input id="usersSearchInput" class="input" type="text" placeholder="Search users..." style="width:220px;">
+              <select id="usersQuickFilter" class="select">
+                <option value="">All users</option>
+                <option value="not-enrolled">Not enrolled</option>
+                <option value="locked-out">Locked out</option>
+                <option value="break-glass">Break-glass</option>
+                <option value="bypass-active">Bypass active</option>
+              </select>
+            </div>
+            <span id="usersCountMeta" class="stat-meta tabular">0 users</span>
+          </div>
           <div class="table-wrap">
             <table>
               <thead>
@@ -342,6 +378,13 @@
               </thead>
               <tbody id="usersTableBody"></tbody>
             </table>
+          </div>
+          <div class="pager-row">
+            <span id="usersPageInfo" class="tabular">Page 1</span>
+            <div class="toolbar-group">
+              <button id="usersPrevBtn" class="btn btn-sm" type="button">Previous</button>
+              <button id="usersNextBtn" class="btn btn-sm" type="button">Next</button>
+            </div>
           </div>
         </div>
       </section>
@@ -357,10 +400,12 @@
 
         <div class="panel">
           <div class="panel-header">
-            <h2 class="panel-title">Create policy rule</h2>
+            <h2 class="panel-title" id="policyFormTitle">Create policy rule</h2>
+            <button id="cancelPolicyEditBtn" class="btn btn-sm hidden" type="button">Cancel edit</button>
           </div>
           <div class="panel-body">
             <form id="createPolicyForm" class="form-grid">
+              <input id="polEditId" type="hidden" value="">
               <div class="field">
                 <label for="polName">Rule name</label>
                 <input id="polName" class="input" type="text" placeholder="Domain Admins Strict" required>
@@ -378,6 +423,17 @@
                 <input id="polOu" class="input" type="text" placeholder="OU=IT,DC=corp,DC=local">
               </div>
               <div class="field">
+                <label for="polFailBehavior">Fail behavior</label>
+                <select id="polFailBehavior" class="select">
+                  <option value="FailClosed">FailClosed (recommended)</option>
+                  <option value="FailOpen">FailOpen (pilot only)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="polTrustedWindow">Trusted machine window (minutes; 0 = off)</label>
+                <input id="polTrustedWindow" class="input tabular" type="number" value="0" min="0" max="1440">
+              </div>
+              <div class="field">
                 <label class="checkbox-row"><input id="polLogon" type="checkbox" checked><span>Interactive logon</span></label>
               </div>
               <div class="field">
@@ -393,19 +449,49 @@
                 <label class="checkbox-row"><input id="polGrace" type="checkbox"><span>Allow unenrolled grace</span></label>
               </div>
               <div class="field">
-                <label for="polTrustedWindow">Trusted machine window (minutes; 0 = off, e.g. 15)</label>
-                <input id="polTrustedWindow" class="input tabular" type="number" value="0" min="0" max="1440">
+                <label class="checkbox-row"><input id="polBypassBreakGlass" type="checkbox" checked><span>Bypass break-glass accounts</span></label>
               </div>
               <div class="field">
-                <label class="checkbox-row"><input id="polTrustedLogon" type="checkbox"><span>Apply trusted window to fresh interactive logon (default: RDP/Unlock only)</span></label>
+                <label class="checkbox-row"><input id="polTrustedLogon" type="checkbox"><span>Apply trusted window to fresh interactive logon</span></label>
               </div>
               <div class="field">
                 <label class="checkbox-row"><input id="polLoginEnroll" type="checkbox"><span>Allow login-screen QR enrollment (requires admin invite)</span></label>
               </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polEnabled" type="checkbox" checked><span>Rule enabled</span></label>
+              </div>
               <div>
-                <button class="btn btn-primary" type="submit">Save policy</button>
+                <button id="polSubmitBtn" class="btn btn-primary" type="submit">Save policy</button>
               </div>
             </form>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Test policy evaluation</h2>
+            <span class="stat-meta">Simulates IPolicyEngine.EvaluateAsync without modifying state</span>
+          </div>
+          <div class="panel-body">
+            <form id="testPolicyForm" class="form-grid">
+              <div class="field">
+                <label for="testPolUser">AD username</label>
+                <input id="testPolUser" class="input mono" type="text" placeholder="jdoe" required>
+              </div>
+              <div class="field">
+                <label for="testPolScenario">Scenario</label>
+                <select id="testPolScenario" class="select">
+                  <option value="InteractiveLogon">InteractiveLogon</option>
+                  <option value="Unlock">Unlock</option>
+                  <option value="RemoteDesktop">RemoteDesktop</option>
+                  <option value="UacElevation">UacElevation</option>
+                </select>
+              </div>
+              <div>
+                <button class="btn" type="submit">Evaluate policy</button>
+              </div>
+            </form>
+            <div id="testPolicyResult" class="result-box hidden" style="margin-top:12px;"></div>
           </div>
         </div>
 
@@ -479,6 +565,18 @@
         <div class="panel">
           <div class="panel-header">
             <h2 class="panel-title">Enrolled machines</h2>
+            <span id="machinesCountMeta" class="stat-meta tabular">0 endpoints</span>
+          </div>
+          <div class="toolbar-row">
+            <div class="toolbar-group">
+              <input id="machinesSearchInput" class="input" type="text" placeholder="Search endpoints..." style="width:220px;">
+              <select id="machinesQuickFilter" class="select">
+                <option value="">All endpoints</option>
+                <option value="quarantined">Quarantined</option>
+                <option value="pending">Pending approval</option>
+                <option value="silent">Silent &gt; 24h</option>
+              </select>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -486,7 +584,7 @@
                 <tr>
                   <th>Endpoint</th>
                   <th>Key prefix</th>
-                  <th>mTLS thumbprint</th>
+                  <th>Agent</th>
                   <th>Last seen (UTC)</th>
                   <th>Status</th>
                   <th>Action</th>
@@ -494,6 +592,13 @@
               </thead>
               <tbody id="machinesTableBody"></tbody>
             </table>
+          </div>
+          <div class="pager-row">
+            <span id="machinesPageInfo" class="tabular">Page 1</span>
+            <div class="toolbar-group">
+              <button id="machinesPrevBtn" class="btn btn-sm" type="button">Previous</button>
+              <button id="machinesNextBtn" class="btn btn-sm" type="button">Next</button>
+            </div>
           </div>
         </div>
       </section>
@@ -519,6 +624,10 @@
                 <input id="filterMachine" class="input" type="text" placeholder="Filter by machine">
               </div>
               <div class="field">
+                <label for="filterEventType">Event type</label>
+                <input id="filterEventType" class="input mono" type="text" placeholder="e.g. MfaVerify">
+              </div>
+              <div class="field">
                 <label for="filterOutcome">Outcome</label>
                 <select id="filterOutcome" class="select">
                   <option value="">All outcomes</option>
@@ -531,8 +640,20 @@
                   <option value="RateLimited">Rate limited</option>
                 </select>
               </div>
-              <div>
+              <div class="field">
+                <label for="filterFrom">From (UTC)</label>
+                <input id="filterFrom" class="input" type="datetime-local">
+              </div>
+              <div class="field">
+                <label for="filterTo">To (UTC)</label>
+                <input id="filterTo" class="input" type="datetime-local">
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="filterSecurityAlerts" type="checkbox"><span>Security alerts only</span></label>
+              </div>
+              <div class="toolbar-group">
                 <button class="btn btn-primary" type="submit">Apply filter</button>
+                <button id="exportAuditCsvBtn" class="btn" type="button">Export CSV</button>
               </div>
             </form>
           </div>
@@ -555,6 +676,13 @@
               </thead>
               <tbody id="auditTableBody"></tbody>
             </table>
+          </div>
+          <div class="pager-row">
+            <span id="auditPageInfo" class="tabular">Page 1</span>
+            <div class="toolbar-group">
+              <button id="auditPrevBtn" class="btn btn-sm" type="button">Previous</button>
+              <button id="auditNextBtn" class="btn btn-sm" type="button">Next</button>
+            </div>
           </div>
         </div>
       </section>

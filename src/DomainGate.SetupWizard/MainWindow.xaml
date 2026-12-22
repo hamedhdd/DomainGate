@@ -279,8 +279,9 @@
                     </ComboBox>
                   </StackPanel>
                   <StackPanel Grid.Column="2">
-                    <TextBlock Text="Connection string (blank uses local data\domaingate.db for SQLite)" Style="{StaticResource FieldLabel}"/>
-                    <TextBox x:Name="DbConnStrBox" FontFamily="Cascadia Mono, Consolas"/>
+                    <TextBlock Text="Connection string (SQL Server defaults to Integrated Security=True for gMSA)" Style="{StaticResource FieldLabel}"/>
+                    <TextBox x:Name="DbConnStrBox" FontFamily="Cascadia Mono, Consolas" TextChanged="DbConnStrBox_TextChanged"/>
+                    <TextBlock x:Name="DbPasswordWarnText" Text="Warning: Plaintext database password detected. Prefer Integrated Security=True (gMSA) so no DB password is stored on disk." FontSize="11.5" Foreground="{StaticResource WarnText}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed"/>
                   </StackPanel>
                 </Grid>
 
@@ -368,7 +369,10 @@
             <Border Style="{StaticResource CardPanel}">
               <StackPanel>
                 <TextBlock x:Name="ReviewSummaryText" FontFamily="Cascadia Mono, Consolas" FontSize="12" TextWrapping="Wrap"/>
-                <CheckBox x:Name="DryRunCheck" Content="Dry-Run preview mode (simulate all steps without modifying files, services, or AD)" Margin="0,12,0,0"/>
+                <DockPanel Margin="0,12,0,0">
+                  <CheckBox x:Name="DryRunCheck" Content="Dry-Run preview mode (simulate all steps without modifying files, services, or AD)" VerticalAlignment="Center"/>
+                  <Button x:Name="ExportAnswerFileBtn" DockPanel.Dock="Right" Content="Export answer file..." Style="{StaticResource BtnSecondary}" Click="ExportAnswerFileBtn_Click"/>
+                </DockPanel>
               </StackPanel>
             </Border>
 
@@ -376,7 +380,12 @@
               <StackPanel>
                 <DockPanel Margin="0,0,0,8">
                   <TextBlock Text="Execution log" FontWeight="Medium" VerticalAlignment="Center"/>
-                  <Button x:Name="RunInstallBtn" DockPanel.Dock="Right" Content="Run installation" Style="{StaticResource BtnPrimary}" Click="RunInstallBtn_Click"/>
+                  <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button x:Name="CopyLogBtn" Content="Copy log" Style="{StaticResource BtnSecondary}" Margin="0,0,6,0" Click="CopyLogBtn_Click"/>
+                    <Button x:Name="OpenLogFolderBtn" Content="Open log folder" Style="{StaticResource BtnSecondary}" Margin="0,0,6,0" Click="OpenLogFolderBtn_Click"/>
+                    <Button x:Name="CancelInstallBtn" Content="Cancel" Style="{StaticResource BtnSecondary}" Margin="0,0,6,0" IsEnabled="False" Click="CancelInstallBtn_Click"/>
+                    <Button x:Name="RunInstallBtn" Content="Run installation" Style="{StaticResource BtnPrimary}" Click="RunInstallBtn_Click"/>
+                  </StackPanel>
                 </DockPanel>
                 <ProgressBar x:Name="InstallProgress" Height="6" Minimum="0" Maximum="12" Value="0" Margin="0,0,0,10" Foreground="{StaticResource AccentBrush}" Background="#E5E7EB" BorderThickness="0"/>
                 <TextBox x:Name="ExecutionLogBox" Height="180" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" FontFamily="Cascadia Mono, Consolas" FontSize="12" Padding="10"/>
@@ -394,8 +403,11 @@
                 <TextBlock Text="Admin Console URL" Style="{StaticResource FieldLabel}"/>
                 <TextBlock x:Name="CompleteConsoleUrl" FontFamily="Cascadia Mono, Consolas" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,12"/>
 
-                <TextBlock Text="One-time bootstrap admin password location" Style="{StaticResource FieldLabel}"/>
-                <TextBlock x:Name="CompletePasswordPath" FontFamily="Cascadia Mono, Consolas" FontSize="12" Margin="0,0,0,12"/>
+                <TextBlock Text="One-time bootstrap admin password" Style="{StaticResource FieldLabel}"/>
+                <DockPanel Margin="0,0,0,12">
+                  <Button x:Name="CopyBootstrapPwBtn" DockPanel.Dock="Right" Content="Copy password" Style="{StaticResource BtnSecondary}" Visibility="Collapsed" Click="CopyBootstrapPwBtn_Click"/>
+                  <TextBlock x:Name="CompletePasswordPath" FontFamily="Cascadia Mono, Consolas" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                </DockPanel>
 
                 <Border Background="{StaticResource OkBg}" BorderBrush="{StaticResource OkBorder}" BorderThickness="1" CornerRadius="8" Padding="12,10">
                   <StackPanel>

@@ -2,6 +2,23 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.1] - 2026-12-22
+
+### Added & Fixed
+- **Setup Wizard Hardening & Unattended Mode (`SetupWizardHelpers.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs`, `App.xaml.cs`):**
+  - Wrapped `RunInstallBtn_Click` in `try/catch/finally` with `CancellationTokenSource` and a **Cancel** button that triggers orchestrator rollback (`D2`).
+  - Saved masked installation logs to `%ProgramData%\DomainGate\Setup\setup-<timestamp>.log` (redacting DB passwords and HA keys) with **Copy log** and **Open log folder** buttons (`D3`).
+  - Added per-page validation (FQDN, port range, Base DN, CIDR syntax, `<=15`-char gMSA name, TLS certificate selection, non-SQLite connection string) and automatic Base DN / NetBIOS derivation from AD discovery (`D4`).
+  - Defaulted SQL Server connection string to `Integrated Security=True` (gMSA) with an inline warning when plaintext `Password=`/`Pwd=` is entered (`D5`).
+  - Added **Export answer file** (secret-free JSON) and headless CLI mode `DomainGate.SetupWizard.exe --answers answers.json --silent [--ha-key-file <path>]` (`D6`).
+  - Displayed generated bootstrap admin password once on the completion page with a Copy button and removed `initial-admin-password.txt` immediately (`D1`).
+- **Admin Console Policy Editor, Audit Export, Paging, Health & Session Guard (`AdminRoutes.cs`, `index.html`, `admin.js`, `app.css`):**
+  - Full policy edit form (`FailBehavior`, `BypassBreakGlass`, enabled toggle), priority Up/Down controls, audited soft-delete (`DELETE /api/v1/admin/policies/{id}`), and **Test policy** simulator (`POST /api/v1/admin/policies/test`) (`F2`).
+  - Enhanced `GET /api/v1/admin/audit` with date range (`from`/`to`), `eventType`, `securityAlertsOnly`, server-side paging (`X-Total-Count`), `SecurityAlert_*` row highlighting, and formula-safe **Export CSV** (`GET /api/v1/admin/audit/export`) (`F3`).
+  - Added search boxes, quick filters (*Not enrolled*, *Locked out*, *Break-glass*, *Bypass active*, *Quarantined*, *Pending approval*, *Silent > 24h*), and pagination to Users & Endpoints (`U2`).
+  - Added 2-minute idle session expiry warning banner (**Stay signed in**) and 60-second Overview dashboard auto-refresh (`U5`).
+  - Added Overview **System Health** strip (`serverVersion`, `databaseProvider`, `schemaStatus`, `adMode`, outdated endpoint agent count) and flagged outdated `AgentVersion` rows on Endpoints (`U6`).
+
 ## [2.2.0] - 2026-12-22
 
 ### Security & Added

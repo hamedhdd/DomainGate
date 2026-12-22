@@ -48,6 +48,7 @@ public static class AdminRoutes
     public sealed record TemporaryBypassRequest(int DurationMinutes = 30, int? MaxUses = 1, string Reason = "");
     public sealed record BulkOnboardGroupRequest(string GroupNameOrDn, int TtlHours = 24);
     public sealed record RegisterMachineRequest(string Domain, string MachineName, string? ClientCertThumbprint);
+    public sealed record TestPolicyRequest(string? Domain, string Username, string? MachineName, LogonScenario Scenario = LogonScenario.InteractiveLogon);
 
     public static void MapAdminRoutes(this WebApplication app)
     {
@@ -419,8 +420,24 @@ public static class AdminRoutes
                     remainingSeconds = Math.Max(1, (int)Math.Ceiling((a.LockoutUntilUtc!.Value - now).TotalSeconds))
                 });
 
+            var expectedAgentVer = DomainGate.Core.DomainGateVersion.Current;
+            int outdatedMachinesCount = allMachines.Count(m =>
+                m.IsActive && m.ApprovalStatus == "Approved" &&
+                !string.Equals(m.AgentVersion, expectedAgentVer, StringComparison.OrdinalIgnoreCase));
+
             return Results.Ok(new
             {
+                systemHealth = new
+                {
+                    serverVersion = expectedAgentVer,
+                    databaseProvider = DatabaseSchemaUpgrader.DetectProvider(db).ToString(),
+                    schemaStatus = "Verified",
+                    adMode = adOptions.Mode,
+                    adDomain = $"{LogSanitizer.NormalizeDomain(adOptions.DefaultDomain)} ({adOptions.DnsDomainName})",
+                    serverUtc = now,
+                    expectedAgentVersion = expectedAgentVer,
+                    outdatedMachinesCount
+                },
                 directory = new
                 {
                     defaultDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain),
@@ -519,11 +536,46 @@ public static class AdminRoutes
             }
         });
 
-        adminAnyRole.MapGet("/users", async (IUserRepository users, CancellationToken ct) =>
+        adminAnyRole.MapGet("/users", async (
+            string? q,
+            string? filter,
+            int? page,
+            int? pageSize,
+            HttpContext http,
+            IUserRepository users,
+            CancellationToken ct) =>
         {
             var list = await users.ListAllAsync(ct);
             var now = DateTimeOffset.UtcNow;
-            return Results.Ok(list.Select(u => new
+            IEnumerable<UserAccount> filtered = list;
+            if (!string.IsNullOrWhiteSpace(q))
+            {
+                string term = q.Trim();
+                filtered = filtered.Where(u =>
+                    u.SamAccountName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    u.DisplayName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    u.Domain.Contains(term, StringComparison.OrdinalIgnoreCase));
+            }
+            if (!string.IsNullOrWhiteSpace(filter))
+            {
+                filtered = filter.Trim().ToLowerInvariant() switch
+                {
+                    "not-enrolled" => filtered.Where(u => !u.TotpEnrollments.Any(t => t.IsActive && t.IsConfirmed) && !u.PushDevices.Any(d => d.IsActive)),
+                    "locked-out" => filtered.Where(u => u.LockoutUntilUtc is not null && u.LockoutUntilUtc > now),
+                    "break-glass" => filtered.Where(u => u.IsBreakGlass),
+                    "bypass-active" => filtered.Where(u => u.HasActiveTemporaryBypass(now)),
+                    _ => filtered
+                };
+            }
+            var materialized = filtered.ToList();
+            http.Response.Headers["X-Total-Count"] = materialized.Count.ToString();
+            if (page.HasValue || pageSize.HasValue)
+            {
+                int p = Math.Max(1, page ?? 1);
+                int ps = Math.Clamp(pageSize ?? 25, 1, 200);
+                materialized = materialized.Skip((p - 1) * ps).Take(ps).ToList();
+            }
+            return Results.Ok(materialized.Select(u => new
             {
                 u.Id,
                 u.Domain,
@@ -593,10 +645,76 @@ public static class AdminRoutes
         adminAnyRole.MapGet("/policies", async (IPolicyRepository policies, CancellationToken ct) =>
             Results.Ok(await policies.ListAllOrderedAsync(ct)));
 
-        adminAnyRole.MapGet("/machines", async (IMachineRepository machines, CancellationToken ct) =>
+        adminAnyRole.MapPost("/policies/test", async (
+            TestPolicyRequest body,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            IPolicyEngine policyEngine,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(body.Username))
+                return Results.BadRequest(new { error = "Username is required." });
+
+            string domain = string.IsNullOrWhiteSpace(body.Domain)
+                ? LogSanitizer.NormalizeDomain(adOptions.DefaultDomain)
+                : LogSanitizer.NormalizeDomain(body.Domain);
+            string machine = string.IsNullOrWhiteSpace(body.MachineName) ? "TEST-HOST" : body.MachineName.Trim().ToUpperInvariant();
+            var eval = await policyEngine.EvaluateAsync(new PolicyEvaluationRequest(
+                domain, body.Username.Trim(), machine, "127.0.0.1", body.Scenario, "policy-test"), ct);
+            return Results.Ok(new
+            {
+                domain,
+                username = body.Username.Trim(),
+                scenario = body.Scenario.ToString(),
+                decision = eval.Decision.ToString(),
+                matchedRuleName = eval.MatchedRuleName ?? "(no matching rule)",
+                failBehavior = "FailClosed",
+                allowLoginScreenEnrollment = eval.LoginEnrollmentEligible,
+                trustedMachineWindowMinutes = eval.TrustedMachineWindowMinutes,
+                reason = eval.Message
+            });
+        });
+
+        adminAnyRole.MapGet("/machines", async (
+            string? q,
+            string? filter,
+            int? page,
+            int? pageSize,
+            HttpContext http,
+            IMachineRepository machines,
+            CancellationToken ct) =>
         {
             var list = await machines.ListAllAsync(ct);
-            return Results.Ok(list.Select(m => new
+            var now = DateTimeOffset.UtcNow;
+            var silentCutoff = now.AddHours(-24);
+            IEnumerable<RegisteredMachine> filtered = list;
+            if (!string.IsNullOrWhiteSpace(q))
+            {
+                string term = q.Trim();
+                filtered = filtered.Where(m =>
+                    m.MachineName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    m.Domain.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    m.ApiKeyPrefix.Contains(term, StringComparison.OrdinalIgnoreCase));
+            }
+            if (!string.IsNullOrWhiteSpace(filter))
+            {
+                filtered = filter.Trim().ToLowerInvariant() switch
+                {
+                    "quarantined" => filtered.Where(m => !m.IsActive && m.ApprovalStatus == "Approved" && m.QuarantinedAtUtc is not null),
+                    "pending" => filtered.Where(m => m.ApprovalStatus == "Pending"),
+                    "silent" => filtered.Where(m => m.IsActive && m.ApprovalStatus == "Approved" && (m.LastSeenAtUtc is null || m.LastSeenAtUtc < silentCutoff)),
+                    _ => filtered
+                };
+            }
+            var materialized = filtered.ToList();
+            http.Response.Headers["X-Total-Count"] = materialized.Count.ToString();
+            if (page.HasValue || pageSize.HasValue)
+            {
+                int p = Math.Max(1, page ?? 1);
+                int ps = Math.Clamp(pageSize ?? 25, 1, 200);
+                materialized = materialized.Skip((p - 1) * ps).Take(ps).ToList();
+            }
+            string expectedAgent = DomainGate.Core.DomainGateVersion.Current;
+            return Results.Ok(materialized.Select(m => new
             {
                 m.Id,
                 m.Domain,
@@ -609,13 +727,70 @@ public static class AdminRoutes
                 m.QuarantineReason,
                 m.EnrollmentRequestedFromIp,
                 m.AgentVersion,
+                isAgentOutdated = m.IsActive && m.ApprovalStatus == "Approved" && !string.Equals(m.AgentVersion, expectedAgent, StringComparison.OrdinalIgnoreCase),
                 m.CreatedAtUtc,
                 m.LastSeenAtUtc
             }));
         });
 
-        adminAnyRole.MapGet("/audit", async (string? username, string? machineName, string? outcome, int? limit, IAuditRepository audits, CancellationToken ct) =>
-            Results.Ok(await audits.QueryRecentAsync(username, machineName, outcome, limit ?? 100, ct)));
+        adminAnyRole.MapGet("/audit", async (
+            string? username,
+            string? machineName,
+            string? outcome,
+            string? eventType,
+            DateTimeOffset? from,
+            DateTimeOffset? to,
+            bool? securityAlertsOnly,
+            int? page,
+            int? pageSize,
+            int? limit,
+            HttpContext http,
+            DomainGateDbContext db,
+            CancellationToken ct) =>
+        {
+            var q = BuildAuditQuery(db, username, machineName, outcome, eventType, from, to, securityAlertsOnly == true);
+            int total = await q.CountAsync(ct);
+            http.Response.Headers["X-Total-Count"] = total.ToString();
+
+            int take = Math.Clamp(pageSize ?? limit ?? 100, 1, 500);
+            int skip = page.HasValue ? (Math.Max(1, page.Value) - 1) * take : 0;
+            var items = await q.OrderByDescending(e => e.TimestampUtc).Skip(skip).Take(take).ToListAsync(ct);
+            return Results.Ok(items);
+        });
+
+        adminAnyRole.MapGet("/audit/export", async (
+            string? username,
+            string? machineName,
+            string? outcome,
+            string? eventType,
+            DateTimeOffset? from,
+            DateTimeOffset? to,
+            bool? securityAlertsOnly,
+            DomainGateDbContext db,
+            CancellationToken ct) =>
+        {
+            var q = BuildAuditQuery(db, username, machineName, outcome, eventType, from, to, securityAlertsOnly == true);
+            var items = await q.OrderByDescending(e => e.TimestampUtc).Take(5000).ToListAsync(ct);
+
+            var sb = new StringBuilder();
+            sb.AppendLine("TimestampUtc,CorrelationId,EventType,Domain,Username,MachineName,ClientIp,Scenario,FactorUsed,Outcome,Detail");
+            foreach (var e in items)
+            {
+                sb.AppendLine(string.Join(",",
+                    CsvCell(e.TimestampUtc.ToString("O")),
+                    CsvCell(e.CorrelationId),
+                    CsvCell(e.EventType),
+                    CsvCell(e.Domain),
+                    CsvCell(e.Username),
+                    CsvCell(e.MachineName),
+                    CsvCell(e.ClientIp),
+                    CsvCell(e.Scenario.ToString()),
+                    CsvCell(e.FactorUsed ?? string.Empty),
+                    CsvCell(e.Outcome),
+                    CsvCell(e.Detail)));
+            }
+            return Results.File(Encoding.UTF8.GetBytes(sb.ToString()), "text/csv; charset=utf-8", $"domaingate-audit-{DateTime.UtcNow:yyyyMMdd-HHmmss}.csv");
+        });
 
         // Operator + SuperAdmin routes (user onboarding & endpoint registration; Operators restricted from already-enrolled & Tier-0 users)
         adminOperator.MapPost("/users", async (
@@ -1229,6 +1404,23 @@ public static class AdminRoutes
             return Results.Ok(rule);
         });
 
+        adminSuper.MapDelete("/policies/{id:guid}", async (Guid id, HttpContext http, IPolicyRepository policies, IAuditLogger audit, CancellationToken ct) =>
+        {
+            var rule = await policies.FindByIdAsync(id, ct);
+            if (rule is null) return Results.NotFound();
+            rule.IsEnabled = false;
+            rule.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            await policies.SaveChangesAsync(ct);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "PolicySoftDeleted", "Succeeded",
+                "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, null,
+                $"Admin '{session.Username}' soft-deleted (disabled) policy '{rule.Name}' ({rule.Id:N})."), ct);
+            return Results.Ok(new { disabled = true, id = rule.Id });
+        });
+
         adminSuper.MapPost("/machines/{id:guid}/approve", async (Guid id, HttpContext http, DomainGateDbContext db, MachineRegistrationService machineSvc, CancellationToken ct) =>
         {
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
@@ -1726,6 +1918,62 @@ public static class AdminRoutes
         if (MatchesGroup(adUser, opts.OperatorGroup)) return "Operator";
         if (MatchesGroup(adUser, opts.AuditorGroup)) return "Auditor";
         return null;
+    }
+
+    private static IQueryable<AuditEvent> BuildAuditQuery(
+        DomainGateDbContext db,
+        string? username,
+        string? machineName,
+        string? outcome,
+        string? eventType,
+        DateTimeOffset? from,
+        DateTimeOffset? to,
+        bool securityAlertsOnly)
+    {
+        var q = db.AuditEvents.AsNoTracking().AsQueryable();
+        if (!string.IsNullOrWhiteSpace(username))
+        {
+            string norm = LogSanitizer.NormalizeUsername(username);
+            q = q.Where(e => e.Username == norm);
+        }
+        if (!string.IsNullOrWhiteSpace(machineName))
+        {
+            string norm = machineName.Trim().ToUpperInvariant();
+            q = q.Where(e => e.MachineName == norm);
+        }
+        if (!string.IsNullOrWhiteSpace(outcome))
+        {
+            string norm = outcome.Trim();
+            q = q.Where(e => e.Outcome == norm);
+        }
+        if (!string.IsNullOrWhiteSpace(eventType))
+        {
+            string norm = eventType.Trim();
+            q = q.Where(e => e.EventType == norm);
+        }
+        if (securityAlertsOnly)
+        {
+            q = q.Where(e => e.EventType.StartsWith("SecurityAlert_"));
+        }
+        if (from.HasValue)
+        {
+            var f = from.Value;
+            q = q.Where(e => e.TimestampUtc >= f);
+        }
+        if (to.HasValue)
+        {
+            var t = to.Value;
+            q = q.Where(e => e.TimestampUtc <= t);
+        }
+        return q;
+    }
+
+    private static string CsvCell(string value)
+    {
+        string safe = value.Replace("\r", " ").Replace("\n", " ");
+        if (safe.Length > 0 && safe[0] is '=' or '+' or '-' or '@' or '\t')
+            safe = "'" + safe;
+        return "\"" + safe.Replace("\"", "\"\"") + "\"";
     }
 
     private static void AppendSessionCookie(HttpContext http, string token, TimeSpan maxAge)

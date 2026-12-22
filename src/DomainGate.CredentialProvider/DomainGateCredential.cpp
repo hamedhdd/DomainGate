@@ -19,8 +19,7 @@ struct PushPollContext {
     DomainGateCredential* credential;
     HMODULE selfModule;
     ProviderConfig cfg;
-    std::wstring domain;
-    std::wstring user;
+    std::wstring rawUsername;
     SecureWString password;
     bool skipPwd;
     std::wstring scenario;
@@ -415,11 +414,11 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
     try {
         const uint64_t myGen = _pushGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-        std::wstring domain, user;
+        std::wstring rawUsername;
         SecureWString pwdCopy;
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            ParseDomainAndUser(_username, domain, user);
+            rawUsername = _username;
             pwdCopy.assign(_password.str());
             _approvedPush.Clear();
         }
@@ -431,7 +430,7 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
 #endif
 
         const bool deferPwdToLsa = CanDeferPasswordVerifyToLsa();
-        if (user.empty() || (!skipPwd && pwdCopy.empty())) {
+        if (rawUsername.empty() || (!skipPwd && pwdCopy.empty())) {
             UpdateStatusText(L"Enter your username and password first, then click Send Push Approval.", myGen);
             return S_OK;
         }
@@ -468,8 +467,7 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
         ctx->credential = this;
         ctx->selfModule = nullptr;
         ctx->cfg = _cfg.Clone();
-        ctx->domain = std::move(domain);
-        ctx->user = std::move(user);
+        ctx->rawUsername = std::move(rawUsername);
         ctx->password.assign(pwdCopy.str());
         ctx->skipPwd = skipPwd;
         ctx->scenario = std::move(scenario);
@@ -505,14 +503,23 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
 
 void DomainGateCredential::RunPushInitiateAndPoll(
     const ProviderConfig& cfgCopy,
-    const std::wstring& domain,
-    const std::wstring& user,
+    const std::wstring& rawUsername,
     const SecureWString& password,
     bool skipPwd,
     const std::wstring& scenario,
     uint64_t myGen) noexcept
 {
     if (_pushGeneration.load(std::memory_order_acquire) != myGen) return;
+
+    // Resolve UPN / domain\user off the UI thread and without holding _mutex
+    // so a slow or unreachable DC during TranslateNameW never freezes LogonUI.
+    std::wstring domain, user;
+    ParseDomainAndUser(rawUsername, domain, user);
+    if (_pushGeneration.load(std::memory_order_acquire) != myGen) return;
+    if (user.empty()) {
+        UpdateStatusText(L"Enter your username and password first, then click Send Push Approval.", myGen);
+        return;
+    }
 
     if (!skipPwd && VerifyWindowsPassword(domain, user, password) == PwdCheck::Bad) {
         UpdateStatusText(L"Invalid username or password.", myGen);
@@ -554,17 +561,13 @@ void DomainGateCredential::RunPushInitiateAndPoll(
             bool accepted = false;
             {
                 std::lock_guard<std::mutex> lock(_mutex);
-                if (_pushGeneration.load(std::memory_order_acquire) == myGen) {
-                    std::wstring curDomain, curUser;
-                    ParseDomainAndUser(_username, curDomain, curUser);
-                    if (_wcsicmp(curDomain.c_str(), domain.c_str()) == 0 &&
-                        _wcsicmp(curUser.c_str(), user.c_str()) == 0) {
-                        _approvedPush.token.assign(st.decisionToken);
-                        _approvedPush.domain = domain;
-                        _approvedPush.username = user;
-                        _approvedPush.scenario = scenario;
-                        accepted = true;
-                    }
+                if (_pushGeneration.load(std::memory_order_acquire) == myGen &&
+                    _wcsicmp(_username.c_str(), rawUsername.c_str()) == 0) {
+                    _approvedPush.token.assign(st.decisionToken);
+                    _approvedPush.domain = domain;
+                    _approvedPush.username = user;
+                    _approvedPush.scenario = scenario;
+                    accepted = true;
                 }
             }
             if (accepted) {
@@ -595,7 +598,7 @@ DWORD WINAPI DomainGateCredential::PushPollThreadProc(LPVOID param) noexcept {
     // Run inside dedicated scope so all C++ objects destruct cleanly before FreeLibraryAndExitThread.
     {
         self->RunPushInitiateAndPoll(
-            ctx->cfg, ctx->domain, ctx->user, ctx->password, ctx->skipPwd, ctx->scenario, ctx->generation);
+            ctx->cfg, ctx->rawUsername, ctx->password, ctx->skipPwd, ctx->scenario, ctx->generation);
     }
 
     delete ctx;
@@ -616,7 +619,7 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
     if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
     try {
-        std::wstring domain, user;
+        std::wstring rawUsername, domain, user;
         std::wstring scenario = ScenarioToApiString();
         SecureWString password, mfaCode, pushDecisionToken;
         std::wstring pendingEnrollId;
@@ -627,9 +630,16 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
         bool hasMatchingPendingEnroll = false;
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            ParseDomainAndUser(_username, domain, user);
+            rawUsername = _username;
             password.assign(_password.str());
             mfaCode.assign(_mfaCode.str());
+        }
+
+        // Parse outside _mutex so TranslateNameW never blocks LogonUI tile callbacks.
+        ParseDomainAndUser(rawUsername, domain, user);
+
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
             if (_approvedPush.Matches(domain, user, scenario)) {
                 pushDecisionToken.assign(_approvedPush.token.str());
                 hasMatchingPush = true;
@@ -962,6 +972,14 @@ IFACEMETHODIMP DomainGateCredential::ReportResult(
     if (ppszOptionalStatusText) *ppszOptionalStatusText = nullptr;
     if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
     if (ntsStatus != 0) {
+        // When Windows reports expired or must-change password, let LogonUI display its own
+        // change-password flow without overwriting status text or forcing password-field reveal.
+        constexpr NTSTATUS kStatusPasswordExpired = static_cast<NTSTATUS>(0xC0000071L);
+        constexpr NTSTATUS kStatusPasswordMustChange = static_cast<NTSTATUS>(0xC0000224L);
+        if (ntsStatus == kStatusPasswordMustChange || ntsStatus == kStatusPasswordExpired) {
+            return S_OK;
+        }
+
         ICredentialProviderCredentialEvents* ev = nullptr;
         bool revealPassword = false;
         {
@@ -1007,6 +1025,14 @@ void DomainGateCredential::ParseDomainAndUser(const std::wstring& input, std::ws
     } else {
         size_t at = input.find(L'@');
         if (at != std::wstring::npos) {
+            {
+                std::lock_guard<std::mutex> cacheLock(_upnCacheMutex);
+                if (!_lastUpnUser.empty() && _wcsicmp(_lastUpnInput.c_str(), input.c_str()) == 0) {
+                    outDomain = _lastUpnDomain;
+                    outUser = _lastUpnUser;
+                    return;
+                }
+            }
             // Translate UPN (e.g. alice.smith@contoso.com) to authoritative NetBIOS\sAMAccountName (CORP\asmith)
             // via AD Global Catalog / DC lookup so alternate UPN suffixes and non-matching DNS prefixes work.
             ULONG translatedLen = 0;
@@ -1019,6 +1045,12 @@ void DomainGateCredential::ParseDomainAndUser(const std::wstring& input, std::ws
                     if (samSlash != std::wstring::npos && samSlash > 0 && samSlash + 1 < samCompat.size()) {
                         outDomain = samCompat.substr(0, samSlash);
                         outUser = samCompat.substr(samSlash + 1);
+                        {
+                            std::lock_guard<std::mutex> cacheLock(_upnCacheMutex);
+                            _lastUpnInput = input;
+                            _lastUpnDomain = outDomain;
+                            _lastUpnUser = outUser;
+                        }
                         return;
                     }
                 }

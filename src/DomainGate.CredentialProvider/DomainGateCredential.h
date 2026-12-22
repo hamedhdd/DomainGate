@@ -153,8 +153,7 @@ private:
     void UpdateStatusText(const std::wstring& text, uint64_t expectedGen = 0) noexcept;
     void RunPushInitiateAndPoll(
         const ProviderConfig& cfgCopy,
-        const std::wstring& domain,
-        const std::wstring& user,
+        const std::wstring& rawUsername,
         const SecureWString& password,
         bool skipPwd,
         const std::wstring& scenario,
@@ -177,6 +176,11 @@ private:
     ApprovedPushState _approvedPush;
     PendingEnrollmentState _pendingEnrollment;
     ICredentialProviderCredentialEvents* _events = nullptr;
+
+    mutable std::mutex _upnCacheMutex;
+    mutable std::wstring _lastUpnInput;
+    mutable std::wstring _lastUpnDomain;
+    mutable std::wstring _lastUpnUser;
 
     // Monotonic generation counter: bumping this atomically invalidates any in-flight push polling
     // thread without ever blocking or calling join() on the LogonUI UI thread.

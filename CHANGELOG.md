@@ -2,6 +2,18 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.8] - 2026-12-22
+
+### Fixed (C++ Credential Provider Lock-Free UPN, Expired Password & CredUI Guard Order)
+- **Lock-Free UPN Lookup & Caching (`DomainGateCredential.h`, `DomainGateCredential.cpp`):**
+  - Removed all `ParseDomainAndUser` calls while holding `_mutex` in `CommandLinkClicked`, `GetSerialization`, and `RunPushInitiateAndPoll` so slow or unreachable DC `TranslateNameW` lookups never block LogonUI's `GetFieldState` / `GetStringValue` / `SetStringValue` callbacks.
+  - Moved UPN parsing for Push approval onto the detached worker thread (`RunPushInitiateAndPoll`), storing raw `_username` in `PushPollContext` and comparing raw strings with `_wcsicmp` on approval without another DC round-trip.
+  - Added a dedicated `_upnCacheMutex` cache (`_lastUpnInput`, `_lastUpnDomain`, `_lastUpnUser`) for successful `TranslateNameW` resolutions so repeated submits avoid redundant network calls.
+- **Expired / Must-Change Password Flow (`DomainGateCredential.cpp`):**
+  - In `ReportResult`, return `S_OK` without overwriting status text or revealing the password field when `ntsStatus` is `STATUS_PASSWORD_MUST_CHANGE` (`0xC0000224`) or `STATUS_PASSWORD_EXPIRED` (`0xC0000071`), preventing interference with LogonUI's native change-password prompt.
+- **32-bit CredUI Guard Order (`ScenarioPolicy.h`):**
+  - Checked UAC flags (`CREDUIWIN_ENUMERATE_ADMINS | CREDUIWIN_SECURE_PROMPT`) and `IsRunningInConsentExe()` BEFORE declining `CREDUIWIN_PACK_32_WOW` so genuine 64-bit `consent.exe` UAC prompts can never be declined by the 32-bit app CredUI guard.
+
 ## [2.2.7] - 2026-12-22
 
 ### Security & Fixed (C++ Credential Provider Internals)

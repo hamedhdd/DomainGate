@@ -2,6 +2,23 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.7] - 2026-12-22
+
+### Security & Fixed (C++ Credential Provider Internals)
+- **Expired / Must-Change & LAPS Password Pre-Check (`DomainGateCredential.h`, `DomainGateCredential.cpp`):**
+  - Changed `VerifyWindowsPassword` to return `enum class PwdCheck { Ok, Bad, OkButMustChange }`.
+  - Treats `ERROR_LOGON_TYPE_NOT_GRANTED` (`1385` — e.g. local/LAPS accounts with "Deny access to this computer from the network") as `PwdCheck::Ok`, and `ERROR_PASSWORD_EXPIRED` (`1330`) / `ERROR_PASSWORD_MUST_CHANGE` (`1907`) as `PwdCheck::OkButMustChange` so users complete MFA and reach Windows' built-in change-password flow instead of being locked out.
+- **Authoritative UPN Resolution & `.\` Local Mapping (`DomainGateCredential.cpp`):**
+  - Calls `TranslateNameW(..., NameUserPrincipal, NameSamCompatible, ...)` when the username contains `@` so alternate UPN suffixes and non-matching NetBIOS/DNS prefixes resolve to authoritative `DOMAIN\sAMAccountName`; maps `.\user` to `<LocalMachineName>\user`.
+- **Machine Secrets Restricted to ACL-Locked Local Key (`Config.cpp`):**
+  - Removed `MachineApiKey` / `MachineHmacKey` reads from `ApplyFromKey` so world-readable GPO keys (`HKLM\SOFTWARE\Policies\DomainGate`) can never supply machine secrets; reads DPAPI-protected `REG_BINARY` secrets exclusively from `HKLM\SOFTWARE\DomainGate` (and removed plaintext `REG_SZ` fallback in production builds).
+- **Non-Blocking Push Initiation (`DomainGateCredential.cpp`):**
+  - Moved `VerifyWindowsPassword` and `AuthHttpClient::InitiatePush` onto the detached push worker thread (`RunPushInitiateAndPoll`) so a slow or unreachable Auth Server never freezes LogonUI's UI thread when clicking "Send Push Approval".
+- **32-bit CredUI Guard, `SecureWString` Hardening & Docs (`ScenarioPolicy.h`, `SecureMemory.h`, `docs/DEPLOYMENT_GUIDE.md`):**
+  - Declines `CREDUIWIN_PACK_32_WOW` in `CPUS_CREDUI` (`E_NOTIMPL`) so 32-bit CredUI callers never receive 64-bit packed credentials.
+  - Deleted `SecureWString(const std::wstring&)` to prevent accidental unscrubbed `std::wstring` copies of passwords.
+  - Documented required UAC GPO (`ConsentPromptBehaviorAdmin = 1`) and offline/travelling laptop guidance in `docs/DEPLOYMENT_GUIDE.md`.
+
 ## [2.2.6] - 2026-12-22
 
 ### Fixed

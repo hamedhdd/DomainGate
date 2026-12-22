@@ -3,6 +3,10 @@
 #include "AuthHttpClient.h"
 #include "QrModalWindow.h"
 #include "Guids.h"
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
+#include <security.h>
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -15,9 +19,10 @@ struct PushPollContext {
     DomainGateCredential* credential;
     HMODULE selfModule;
     ProviderConfig cfg;
-    std::wstring challengeId;
     std::wstring domain;
     std::wstring user;
+    SecureWString password;
+    bool skipPwd;
     std::wstring scenario;
     uint64_t generation;
 };
@@ -451,34 +456,24 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
             return S_OK;
         }
 
-        if (!skipPwd && !VerifyWindowsPassword(domain, user, pwdCopy)) {
-            UpdateStatusText(L"Invalid username or password.", myGen);
-            return S_OK;
-        }
+        // Move LogonUserW pre-check AND AuthHttpClient::InitiatePush off LogonUI's UI thread so a slow or
+        // unreachable Auth Server never freezes the Windows logon screen.
+        UpdateStatusText(L"Sending push approval...", myGen);
 
-        AuthHttpClient client(_cfg);
         std::wstring scenario = ScenarioToApiString();
-
-        PushInitResponse init = client.InitiatePush(domain, user, scenario);
-        if (init.networkUnreachable || !init.succeeded) {
-            UpdateStatusText(init.message.empty() ? L"Unable to initiate Push approval." : init.message, myGen);
-            return S_OK;
-        }
-
-        UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your Companion device.", myGen);
 
         // Allocate and populate PushPollContext BEFORE pinning our DLL module or calling AddRef(),
         // so any std::bad_alloc inside _cfg.Clone() or string copies cannot leak an HMODULE or COM refcount.
-        auto ctx = std::make_unique<PushPollContext>(PushPollContext{
-            this,
-            nullptr,
-            _cfg.Clone(),
-            init.challengeId,
-            domain,
-            user,
-            scenario,
-            myGen
-        });
+        auto ctx = std::make_unique<PushPollContext>();
+        ctx->credential = this;
+        ctx->selfModule = nullptr;
+        ctx->cfg = _cfg.Clone();
+        ctx->domain = std::move(domain);
+        ctx->user = std::move(user);
+        ctx->password.assign(pwdCopy.str());
+        ctx->skipPwd = skipPwd;
+        ctx->scenario = std::move(scenario);
+        ctx->generation = myGen;
 
         HMODULE hSelfMod = nullptr;
         if (!GetModuleHandleExW(
@@ -508,15 +503,34 @@ IFACEMETHODIMP DomainGateCredential::CommandLinkClicked(DWORD dwFieldID) noexcep
     }
 }
 
-void DomainGateCredential::RunPushPollLoop(
+void DomainGateCredential::RunPushInitiateAndPoll(
     const ProviderConfig& cfgCopy,
-    const std::wstring& challengeId,
     const std::wstring& domain,
     const std::wstring& user,
+    const SecureWString& password,
+    bool skipPwd,
     const std::wstring& scenario,
     uint64_t myGen) noexcept
 {
+    if (_pushGeneration.load(std::memory_order_acquire) != myGen) return;
+
+    if (!skipPwd && VerifyWindowsPassword(domain, user, password) == PwdCheck::Bad) {
+        UpdateStatusText(L"Invalid username or password.", myGen);
+        return;
+    }
+    if (_pushGeneration.load(std::memory_order_acquire) != myGen) return;
+
     AuthHttpClient pollClient(cfgCopy);
+    PushInitResponse init = pollClient.InitiatePush(domain, user, scenario);
+    if (_pushGeneration.load(std::memory_order_acquire) != myGen) return;
+    if (init.networkUnreachable || !init.succeeded) {
+        UpdateStatusText(init.message.empty() ? L"Unable to initiate Push approval." : init.message, myGen);
+        return;
+    }
+
+    UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your Companion device.", myGen);
+
+    const std::wstring challengeId = init.challengeId;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(62);
     while (_pushGeneration.load(std::memory_order_acquire) == myGen && std::chrono::steady_clock::now() < deadline) {
         // Sleep in 50ms slices so generation cancellation takes effect promptly without blocking UI
@@ -580,7 +594,8 @@ DWORD WINAPI DomainGateCredential::PushPollThreadProc(LPVOID param) noexcept {
 
     // Run inside dedicated scope so all C++ objects destruct cleanly before FreeLibraryAndExitThread.
     {
-        self->RunPushPollLoop(ctx->cfg, ctx->challengeId, ctx->domain, ctx->user, ctx->scenario, ctx->generation);
+        self->RunPushInitiateAndPoll(
+            ctx->cfg, ctx->domain, ctx->user, ctx->password, ctx->skipPwd, ctx->scenario, ctx->generation);
     }
 
     delete ctx;
@@ -644,7 +659,7 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
         // Step 1: Verify AD/Windows password BEFORE contacting MFA server.
         // For CredSSP-protected RDP NLA credentials where LogonUI cannot decrypt the LSASS CredProtect blob,
         // CredSSP already validated the AD password before LogonUI launched and LSASS will re-verify it in LsaLogonUser.
-        if (!skipPwd && !deferPwdToLsa && !VerifyWindowsPassword(domain, user, password)) {
+        if (!skipPwd && !deferPwdToLsa && VerifyWindowsPassword(domain, user, password) == PwdCheck::Bad) {
             if (ppszOptionalStatusText) AllocCoTaskString(L"Invalid username or password.", ppszOptionalStatusText);
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
             return S_OK;
@@ -693,7 +708,8 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             if (!pendingQrModules.empty()) SecureZeroMemory(pendingQrModules.data(), pendingQrModules.size());
             EnrollConfirmResponse conf = client.ConfirmTotpEnrollment(domain, user, pendingEnrollId, mfaCode, scenario);
             if (!conf.networkUnreachable && conf.succeeded && !conf.decisionToken.empty()) {
-                SecureWString enrollToken(conf.decisionToken);
+                SecureWString enrollToken;
+                enrollToken.assign(conf.decisionToken);
                 SecureZeroMemory(conf.decisionToken.data(), conf.decisionToken.size() * sizeof(wchar_t));
                 conf.decisionToken.clear();
                 ConsumeDecisionResponse consumed = client.ConsumeDecisionToken(domain, user, scenario, enrollToken);
@@ -985,9 +1001,29 @@ void DomainGateCredential::ParseDomainAndUser(const std::wstring& input, std::ws
     if (slash != std::wstring::npos) {
         outDomain = input.substr(0, slash);
         outUser = input.substr(slash + 1);
+        if (outDomain == L".") {
+            outDomain = ConfigLoader::GetLocalMachineName();
+        }
     } else {
         size_t at = input.find(L'@');
         if (at != std::wstring::npos) {
+            // Translate UPN (e.g. alice.smith@contoso.com) to authoritative NetBIOS\sAMAccountName (CORP\asmith)
+            // via AD Global Catalog / DC lookup so alternate UPN suffixes and non-matching DNS prefixes work.
+            ULONG translatedLen = 0;
+            if (!TranslateNameW(input.c_str(), NameUserPrincipal, NameSamCompatible, nullptr, &translatedLen)
+                && translatedLen > 1 && translatedLen <= 512) {
+                std::wstring samCompat(translatedLen, L'\0');
+                if (TranslateNameW(input.c_str(), NameUserPrincipal, NameSamCompatible, samCompat.data(), &translatedLen)) {
+                    while (!samCompat.empty() && samCompat.back() == L'\0') samCompat.pop_back();
+                    size_t samSlash = samCompat.find(L'\\');
+                    if (samSlash != std::wstring::npos && samSlash > 0 && samSlash + 1 < samCompat.size()) {
+                        outDomain = samCompat.substr(0, samSlash);
+                        outUser = samCompat.substr(samSlash + 1);
+                        return;
+                    }
+                }
+            }
+            // Fallback if offline or TranslateNameW fails
             outUser = input.substr(0, at);
             outDomain = input.substr(at + 1);
             size_t dot = outDomain.find(L'.');
@@ -1033,7 +1069,7 @@ bool DomainGateCredential::CanDeferPasswordVerifyToLsa() const noexcept {
 #endif
 }
 
-bool DomainGateCredential::VerifyWindowsPassword(
+PwdCheck DomainGateCredential::VerifyWindowsPassword(
     const std::wstring& domain,
     const std::wstring& user,
     const SecureWString& password) const noexcept
@@ -1049,9 +1085,21 @@ bool DomainGateCredential::VerifyWindowsPassword(
 
     if (ok && hToken) {
         CloseHandle(hToken);
-        return true;
+        return PwdCheck::Ok;
     }
-    return false;
+
+    const DWORD err = GetLastError();
+    // 1385 (ERROR_LOGON_TYPE_NOT_GRANTED): password was verified, but account has "Deny access to this computer
+    // from the network" (Microsoft Security Baseline sets this on local/LAPS workstation accounts).
+    if (err == ERROR_LOGON_TYPE_NOT_GRANTED) {
+        return PwdCheck::Ok;
+    }
+    // 1330 (ERROR_PASSWORD_EXPIRED) / 1907 (ERROR_PASSWORD_MUST_CHANGE): password is correct; continue MFA
+    // and serialize to LSA so LogonUI opens its built-in change-password flow.
+    if (err == ERROR_PASSWORD_EXPIRED || err == ERROR_PASSWORD_MUST_CHANGE) {
+        return PwdCheck::OkButMustChange;
+    }
+    return PwdCheck::Bad;
 }
 
 } // namespace DomainGate

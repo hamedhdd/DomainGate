@@ -19,7 +19,8 @@ class SecureWString {
 public:
     SecureWString() = default;
     explicit SecureWString(const wchar_t* s) { assign(s); }
-    explicit SecureWString(const std::wstring& s) : _buf(s) {}
+    // Deleted: prevents callers from accidentally holding an unscrubbed std::wstring copy of a password.
+    explicit SecureWString(const std::wstring&) = delete;
 
     SecureWString(const SecureWString&) = delete;
     SecureWString& operator=(const SecureWString&) = delete;

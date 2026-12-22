@@ -90,12 +90,17 @@ bool ReadRegProtectedSecret(HKEY root, const wchar_t* subKey, const wchar_t* bin
 
     RegCloseKey(hKey);
 
+#ifdef DOMAINGATE_ENABLE_TEST_HOOKS
+    // Plaintext REG_SZ fallback is allowed ONLY in test builds; production builds require DPAPI-protected REG_BINARY.
     std::wstring plain;
     if (ReadRegString(root, subKey, strValueName, plain)) {
         out.assign(plain);
         if (!plain.empty()) SecureZeroMemory(plain.data(), plain.size() * sizeof(wchar_t));
         return true;
     }
+#else
+    (void)strValueName;
+#endif
     return false;
 }
 
@@ -147,9 +152,6 @@ void ApplyFromKey(const wchar_t* keyPath, ProviderConfig& cfg) noexcept {
     if (ReadRegString(HKEY_LOCAL_MACHINE, keyPath, L"AllowedExtraProviderGuids", strVal))
         ParseGuidAllowlist(strVal, cfg.allowedExtraProviders);
 
-    ReadRegProtectedSecret(HKEY_LOCAL_MACHINE, keyPath, L"MachineApiKeyDpapi", L"MachineApiKey", cfg.machineApiKey);
-    ReadRegProtectedSecret(HKEY_LOCAL_MACHINE, keyPath, L"MachineHmacKeyDpapi", L"MachineHmacKey", cfg.machineHmacKeyB64);
-
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"EnableForLogon", dwVal)) cfg.enableForLogon = (dwVal != 0);
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"EnableForUnlock", dwVal)) cfg.enableForUnlock = (dwVal != 0);
     if (ReadRegDword(HKEY_LOCAL_MACHINE, keyPath, L"EnableForRdp", dwVal)) cfg.enableForRdp = (dwVal != 0);
@@ -167,9 +169,14 @@ void ApplyFromKey(const wchar_t* keyPath, ProviderConfig& cfg) noexcept {
 ProviderConfig ConfigLoader::Load() noexcept {
     ProviderConfig cfg;
     try {
-        // Load local machine config first, then override with Group Policy (GPO wins).
+        // Load local machine config first, then override non-secret settings with Group Policy (GPO wins).
         ApplyFromKey(kLocalKeyPath, cfg);
         ApplyFromKey(kPolicyKeyPath, cfg);
+
+        // SECURITY: Machine API & HMAC secrets are read EXCLUSIVELY from the ACL-locked local machine key
+        // (HKLM\SOFTWARE\DomainGate, SYSTEM/Administrators only), NEVER from world-readable GPO keys.
+        ReadRegProtectedSecret(HKEY_LOCAL_MACHINE, kLocalKeyPath, L"MachineApiKeyDpapi", L"MachineApiKey", cfg.machineApiKey);
+        ReadRegProtectedSecret(HKEY_LOCAL_MACHINE, kLocalKeyPath, L"MachineHmacKeyDpapi", L"MachineHmacKey", cfg.machineHmacKeyB64);
 
 #ifdef DOMAINGATE_ENABLE_TEST_HOOKS
         // Strictly excluded from production Release builds!

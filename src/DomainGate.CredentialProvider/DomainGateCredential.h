@@ -89,6 +89,12 @@ struct ApprovedPushState {
     }
 };
 
+enum class PwdCheck {
+    Ok,
+    Bad,
+    OkButMustChange
+};
+
 class DomainGateCredential final : public ICredentialProviderCredential2 {
 public:
     DomainGateCredential(
@@ -142,10 +148,17 @@ private:
     void ParseDomainAndUser(const std::wstring& input, std::wstring& outDomain, std::wstring& outUser) const;
     std::wstring ScenarioToApiString() const;
     bool CanDeferPasswordVerifyToLsa() const noexcept;
-    bool VerifyWindowsPassword(const std::wstring& domain, const std::wstring& user, const SecureWString& password) const noexcept;
+    PwdCheck VerifyWindowsPassword(const std::wstring& domain, const std::wstring& user, const SecureWString& password) const noexcept;
     void CancelActivePushNonBlocking() noexcept;
     void UpdateStatusText(const std::wstring& text, uint64_t expectedGen = 0) noexcept;
-    void RunPushPollLoop(const ProviderConfig& cfgCopy, const std::wstring& challengeId, const std::wstring& domain, const std::wstring& user, const std::wstring& scenario, uint64_t myGen) noexcept;
+    void RunPushInitiateAndPoll(
+        const ProviderConfig& cfgCopy,
+        const std::wstring& domain,
+        const std::wstring& user,
+        const SecureWString& password,
+        bool skipPwd,
+        const std::wstring& scenario,
+        uint64_t myGen) noexcept;
     static DWORD WINAPI PushPollThreadProc(LPVOID param) noexcept;
 
     std::atomic<LONG> _refCount{ 1 };

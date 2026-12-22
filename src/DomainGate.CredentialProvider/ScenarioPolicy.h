@@ -48,6 +48,8 @@ inline bool ShouldEnforceForScenario(
         }
         case CPUS_CREDUI: {
             if (!cfg.enableForUac) return false;
+            // Decline 32-bit WOW64 CredUI callers (CREDUIWIN_PACK_32_WOW) since this 64-bit provider packs 64-bit structs.
+            if ((dwFlags & CREDUIWIN_PACK_32_WOW) != 0) return false;
             if (cfg.applyCredUiToAllPrompts) return true;
             // Covers over-the-shoulder UAC (CREDUIWIN_ENUMERATE_ADMINS) AND admin self-elevation
             // (ConsentPromptBehaviorAdmin=1 via CREDUIWIN_SECURE_PROMPT / consent.exe) without

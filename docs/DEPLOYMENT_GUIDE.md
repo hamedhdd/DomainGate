@@ -264,6 +264,8 @@ Download and extract `DomainGateSetupWizard-1.5.4-win-x64.zip` from the latest G
 
 4. **Pair with Endpoint OS Hardening (Mandatory for Production):**
    - Enable **BitLocker** and **Windows LAPS** via GPO/Intune, and keep `AllowSafeModeBypass=0` (default) so DomainGate still enforces MFA in Windows Safe Mode; use remote **WinRM** as the emergency recovery path.
+   - **Required GPO for Admin UAC Elevation MFA (`ConsentPromptBehaviorAdmin = 1`):** Windows' default UAC setting (`5`, Consent prompt / Yes-No) does **not** invoke any Credential Provider. To enforce MFA on administrator UAC prompts, configure *Computer Configuration -> Windows Settings -> Security Settings -> Local Policies -> Security Options -> User Account Control: Behavior of the elevation prompt for administrators in Admin Approval Mode* = **Prompt for credentials on the secure desktop** (`ConsentPromptBehaviorAdmin = 1`).
+   - **Offline / Travelling Laptops Warning:** With fail-closed enforcement (`FailOpenOnServerError = 0`), a laptop that cannot reach the DomainGate Auth Server (e.g. off-VPN, airplane, hotel Wi-Fi) cannot complete logon or unlock. For mobile/travelling laptops, deploy **Always-On VPN (Device Tunnel)** / pre-logon VPN so the Auth Server is reachable before logon, or scope a dedicated Mobile Laptops OU with an appropriate offline policy until offline cached TOTP is deployed.
    - Restrict **SMB (445)**, **WinRM (5985/5986)**, and **RDP (3389)** with Windows Firewall rules; use **RD Gateway / NPS** for NLA RDP until Phase 2 PKINIT is deployed.
 
 ---

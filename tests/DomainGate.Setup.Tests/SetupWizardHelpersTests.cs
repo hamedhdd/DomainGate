@@ -94,4 +94,39 @@ public sealed class SetupWizardHelpersTests
         Assert.Contains("Integrated Security=True", cs);
         Assert.False(SetupWizardHelpers.HasPlaintextDbPassword(cs));
     }
+
+    [Fact]
+    public void ValidateStep_RejectsRedactedDbPassword_AndAcceptsOverrides()
+    {
+        var opt = new WizardInstallOptions
+        {
+            ListenFqdn = "node2.corp.local",
+            Port = 8443,
+            CreateLabSelfSignedCert = true,
+            DatabaseProvider = "SqlServer",
+            DatabaseConnectionString = "Server=sql01;Database=DomainGate;Password=***REDACTED***;"
+        };
+
+        var errs = SetupWizardHelpers.ValidateStep(2, opt);
+        Assert.Contains(errs, e => e.Contains("***REDACTED***") && e.Contains("--db-connstr-file"));
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "DG_OverrideTest_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string ansPath = Path.Combine(tempDir, "answers.json");
+            string dbPath = Path.Combine(tempDir, "db.txt");
+            File.WriteAllText(ansPath, SetupWizardHelpers.ExportSanitizedAnswerFileJson(opt));
+            File.WriteAllText(dbPath, "Server=sql01;Database=DomainGate;Integrated Security=True;Encrypt=True;");
+
+            var loaded = SetupWizardHelpers.LoadAnswerFile(ansPath, dbConnStrFilePath: dbPath, tlsThumbprintOverride: "aa:bb:cc:dd");
+            Assert.Equal("Server=sql01;Database=DomainGate;Integrated Security=True;Encrypt=True;", loaded.DatabaseConnectionString);
+            Assert.Equal("AABBCCDD", loaded.TlsCertThumbprint);
+            Assert.False(loaded.CreateLabSelfSignedCert);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

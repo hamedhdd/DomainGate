@@ -336,6 +336,7 @@ public static class AdminRoutes
             HttpContext http,
             DomainGateDbContext db,
             IPasswordHasher hasher,
+            AdminSessionStore sessions,
             IAuditLogger audit,
             CancellationToken ct) =>
         {
@@ -359,10 +360,15 @@ public static class AdminRoutes
             admin.MustChangePassword = false;
             await db.SaveChangesAsync(ct);
 
+            // Revoke all other active sessions for this admin and rotate the caller's session token.
+            sessions.RevokeAllForAdmin(admin.Id);
+            string rotatedToken = sessions.CreateSession(admin.Id, admin.Username, admin.Role, mfaVerified: true);
+            AppendSessionCookie(http, rotatedToken, TimeSpan.FromHours(8));
+
             await audit.WriteAsync(new AuditEventEntry(
                 http.Items["CorrelationId"]?.ToString() ?? "-", "AdminPasswordChanged", "Succeeded",
                 "ADMIN", admin.Username, "CONSOLE", ip, LogonScenario.Unknown, null,
-                $"Admin '{admin.Username}' changed their console password."), ct);
+                $"Admin '{admin.Username}' changed their console password (other sessions revoked)."), ct);
 
             return Results.Ok(new { changed = true, mustChangePassword = false });
         });
@@ -647,8 +653,10 @@ public static class AdminRoutes
 
         adminAnyRole.MapPost("/policies/test", async (
             TestPolicyRequest body,
+            HttpContext http,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             IPolicyEngine policyEngine,
+            IAuditLogger audit,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(body.Username))
@@ -658,12 +666,21 @@ public static class AdminRoutes
                 ? LogSanitizer.NormalizeDomain(adOptions.DefaultDomain)
                 : LogSanitizer.NormalizeDomain(body.Domain);
             string machine = string.IsNullOrWhiteSpace(body.MachineName) ? "TEST-HOST" : body.MachineName.Trim().ToUpperInvariant();
+            string normUser = LogSanitizer.NormalizeUsername(body.Username);
             var eval = await policyEngine.EvaluateAsync(new PolicyEvaluationRequest(
-                domain, body.Username.Trim(), machine, "127.0.0.1", body.Scenario, "policy-test"), ct);
+                domain, normUser, machine, "127.0.0.1", body.Scenario, "policy-test", DryRun: true), ct);
+
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "AdminPolicyTest", "Succeeded",
+                domain, normUser, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                body.Scenario, null,
+                $"Admin '{session.Username}' ({session.Role}) tested policy for {domain}\\{normUser} ({body.Scenario}) -> {eval.Decision} (rule={eval.MatchedRuleName ?? "none"})."), ct);
+
             return Results.Ok(new
             {
                 domain,
-                username = body.Username.Trim(),
+                username = normUser,
                 scenario = body.Scenario.ToString(),
                 decision = eval.Decision.ToString(),
                 matchedRuleName = eval.MatchedRuleName ?? "(no matching rule)",

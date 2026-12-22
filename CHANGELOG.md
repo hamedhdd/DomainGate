@@ -2,6 +2,20 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.3] - 2026-12-22
+
+### Security & Fixed
+- **Dry-Run Policy Simulator (`Contracts.cs`, `PolicyEngine.cs`, `AdminRoutes.cs`):**
+  - Added `bool DryRun = false` to `PolicyEvaluationRequest`; when `true`, `PolicyEngine.EvaluateAsync` skips all database mutations and `WriteAuditAsync` calls (never decrements `TemporaryBypassRemainingUses` or emits fake `SecurityAlert_TemporaryBypassUsed` alerts).
+  - `POST /api/v1/admin/policies/test` now passes `DryRun: true` and writes a single `AdminPolicyTest` audit event.
+- **Server-Side `MustChangePassword` Enforcement & Session Revocation (`AdminSessionStore.cs`, `AdminRoutes.cs`):**
+  - `AdminAuthEndpointFilter` now returns `403 Forbidden` (`"Password change required."`) for every admin API route except `/me`, `/me/change-password`, and `/logout` while `AdminAccount.MustChangePassword == true`.
+  - `POST /api/v1/admin/me/change-password` now revokes all other active sessions for that admin (`RevokeAllForAdmin`) and rotates the caller's session cookie.
+- **Unattended Multi-Node Answer File Overrides & Silent Mode Hardening (`SetupWizardHelpers.cs`, `App.xaml.cs`, `MainWindow.xaml.cs`, `docs/DEPLOYMENT_GUIDE.md`):**
+  - Rejects `***REDACTED***` DB connection strings in `ValidateStep` unless supplied via `--db-connstr-file <path>` or `DOMAINGATE_DB_CONNSTR` (exit code `2`).
+  - Added `--tls-thumbprint <thumb>` override and verified the certificate exists in `LocalMachine\My` on the target server during validation.
+  - Added `AttachConsole(ATTACH_PARENT_PROCESS)` so silent mode prints to the parent console, upfront elevation check returning exit code `3`, restricted `%ProgramData%\DomainGate\Setup` ACLs to `SYSTEM` + `Administrators`, added a failure summary dialog in GUI mode when `AllSucceeded == false`, and documented silent exit codes (`0`/`1`/`2`/`3`) and `Start-Process -Wait -PassThru` in `docs/DEPLOYMENT_GUIDE.md`.
+
 ## [2.2.2] - 2026-12-22
 
 ### Security & Hardening (C++ Credential Provider, QR Window & Setup Wizard Audit)

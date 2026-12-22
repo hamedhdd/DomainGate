@@ -30,7 +30,8 @@ public sealed record PolicyEvaluationRequest(
     string MachineName,
     string ClientIp,
     LogonScenario Scenario,
-    string CorrelationId);
+    string CorrelationId,
+    bool DryRun = false);
 
 public sealed record PolicyEvaluationResult(
     PolicyDecision Decision,

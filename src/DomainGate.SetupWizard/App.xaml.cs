@@ -1,4 +1,6 @@
 ﻿using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Windows;
 using DomainGate.Setup.Core;
 using DomainGate.Setup.Core.Models;
@@ -8,11 +10,18 @@ namespace DomainGate.SetupWizard;
 
 public partial class App : Application
 {
+    private const int AttachParentProcess = -1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AttachConsole(int dwProcessId);
+
     private async void Application_Startup(object sender, StartupEventArgs e)
     {
         string? screenshotPath = null;
         string? answersPath = null;
         string? haKeyFilePath = null;
+        string? dbConnStrFilePath = null;
+        string? tlsThumbprint = null;
         bool silentMode = false;
         bool demoDcMode = false;
         int startStep = 0;
@@ -25,6 +34,10 @@ public partial class App : Application
                 answersPath = e.Args[++i];
             else if (e.Args[i].Equals("--ha-key-file", StringComparison.OrdinalIgnoreCase) && i + 1 < e.Args.Length)
                 haKeyFilePath = e.Args[++i];
+            else if (e.Args[i].Equals("--db-connstr-file", StringComparison.OrdinalIgnoreCase) && i + 1 < e.Args.Length)
+                dbConnStrFilePath = e.Args[++i];
+            else if (e.Args[i].Equals("--tls-thumbprint", StringComparison.OrdinalIgnoreCase) && i + 1 < e.Args.Length)
+                tlsThumbprint = e.Args[++i];
             else if (e.Args[i].Equals("--silent", StringComparison.OrdinalIgnoreCase))
                 silentMode = true;
             else if (e.Args[i].Equals("--demo-dc", StringComparison.OrdinalIgnoreCase))
@@ -33,10 +46,11 @@ public partial class App : Application
                 startStep = s;
         }
 
-        // D6: Unattended headless execution mode for 2nd+ HA servers
+        // D6 / #3: Unattended headless execution mode for 2nd+ HA servers
         if (silentMode || !string.IsNullOrWhiteSpace(answersPath))
         {
-            int exitCode = await RunHeadlessAsync(answersPath, haKeyFilePath);
+            AttachConsole(AttachParentProcess);
+            int exitCode = await RunHeadlessAsync(answersPath, haKeyFilePath, dbConnStrFilePath, tlsThumbprint);
             Shutdown(exitCode);
             return;
         }
@@ -46,7 +60,11 @@ public partial class App : Application
         win.Show();
     }
 
-    private static async Task<int> RunHeadlessAsync(string? answersPath, string? haKeyFilePath)
+    private static async Task<int> RunHeadlessAsync(
+        string? answersPath,
+        string? haKeyFilePath,
+        string? dbConnStrFilePath,
+        string? tlsThumbprint)
     {
         if (string.IsNullOrWhiteSpace(answersPath) || !File.Exists(answersPath))
         {
@@ -54,16 +72,27 @@ public partial class App : Application
             return 2;
         }
 
-        string logDir = SetupWizardHelpers.GetSetupLogDirectory();
-        Directory.CreateDirectory(logDir);
+        string logDir = SetupWizardHelpers.EnsureHardenedSetupLogDirectory();
         string logPath = Path.Combine(logDir, $"setup-silent-{DateTime.UtcNow:yyyyMMdd-HHmmss}.log");
 
         try
         {
-            var opt = SetupWizardHelpers.LoadAnswerFile(answersPath, haKeyFilePath);
+            var opt = SetupWizardHelpers.LoadAnswerFile(answersPath, haKeyFilePath, dbConnStrFilePath, tlsThumbprint);
+
+            // Check elevation upfront before touching files/services/AD (exit code 3).
+            bool isElevated = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+            if (!opt.DryRun && !isElevated)
+            {
+                const string elevMsg = "ERROR: Administrator elevation is required for live unattended installation (or set DryRun=true in the answer file).";
+                Console.Error.WriteLine(elevMsg);
+                await File.AppendAllTextAsync(logPath, $"[ERROR] {elevMsg}{Environment.NewLine}");
+                return 3;
+            }
+
+            var certInspector = new CertificateInspector();
             var validationErrors = new List<string>();
             for (int step = 1; step <= 3; step++)
-                validationErrors.AddRange(SetupWizardHelpers.ValidateStep(step, opt));
+                validationErrors.AddRange(SetupWizardHelpers.ValidateStep(step, opt, certInspector));
 
             if (validationErrors.Count > 0)
             {
@@ -75,7 +104,7 @@ public partial class App : Application
                 return 2;
             }
 
-            var orchestrator = SetupOrchestrator.CreateDefault(new CertificateInspector());
+            var orchestrator = SetupOrchestrator.CreateDefault(certInspector);
             var progress = new Progress<SetupProgressEvent>(ev =>
             {
                 string line = $"[{DateTime.Now:HH:mm:ss}] [{ev.Status.ToUpperInvariant()}] ({ev.StepIndex}/{ev.TotalSteps}) {ev.StepName}: {SetupWizardHelpers.MaskSecrets(ev.Message, opt.HaMasterKeyBase64)}";

@@ -294,6 +294,28 @@ Test-DomainGateConnection
      ```
      If you omit the provider argument, the CLI reads `Database:Provider` from `appsettings.Production.json` / `appsettings.json`.
 
+### Unattended / Silent Installation for Additional HA Nodes
+Export a sanitized answer file (without secrets) from Step 5 of the Setup Wizard, then run the wizard headless on peer nodes from an **elevated** PowerShell prompt using `Start-Process -Wait -PassThru`:
+```powershell
+$p = Start-Process -FilePath "C:\Deploy\DomainGateSetupWizard\DomainGate.SetupWizard.exe" `
+  -ArgumentList @(
+    '--answers', 'C:\Deploy\domaingate-answers.json',
+    '--silent',
+    '--ha-key-file', 'C:\Secure\ha-master.key',
+    '--db-connstr-file', 'C:\Secure\db-connstr.txt',
+    '--tls-thumbprint', '<NODE2_LOCALMACHINE_MY_THUMBPRINT>'
+  ) -Wait -PassThru
+Write-Host "Setup exit code: $($p.ExitCode)"
+```
+You can also pass the database connection string via the `DOMAINGATE_DB_CONNSTR` environment variable instead of `--db-connstr-file`. Masked logs are written to `%ProgramData%\DomainGate\Setup\` (ACL restricted to `SYSTEM` and `Administrators`).
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Installation succeeded |
+| `1` | Runtime installation failure (check `%ProgramData%\DomainGate\Setup\setup-silent-*.log`) |
+| `2` | Missing/invalid answer file, redacted DB connection string without override, or certificate/field validation error |
+| `3` | Administrator elevation required (re-run from an elevated prompt) |
+
 ### Emergency Uninstallation / Rollback (Remote WinRM)
 If a workstation cannot reach the Auth Server or gets misconfigured in a lab, recover remotely via **WinRM** from an admin workstation:
 ```powershell

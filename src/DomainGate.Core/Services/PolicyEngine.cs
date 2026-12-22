@@ -168,6 +168,19 @@ public sealed class PolicyEngine : IPolicyEngine
         // Helpdesk temporary MFA bypass (one-time or time-limited, strictly audited with granting admin & reason)
         if (localUser is not null && localUser.HasActiveTemporaryBypass(now))
         {
+            if (request.DryRun)
+            {
+                string usesText = localUser.TemporaryBypassRemainingUses is null
+                    ? "time-limited"
+                    : $"{localUser.TemporaryBypassRemainingUses.Value} use(s) remaining";
+                return new PolicyEvaluationResult(
+                    PolicyDecision.Bypass,
+                    completionMode,
+                    availableFactors,
+                    matchedRule.Name,
+                    $"Temporary bypass active ({usesText}), not consumed by test.");
+            }
+
             string grantedBy = localUser.TemporaryBypassGrantedBy ?? "admin";
             string reason = localUser.TemporaryBypassReason ?? "Helpdesk temporary bypass";
             if (localUser.TemporaryBypassRemainingUses is not null)
@@ -419,15 +432,17 @@ public sealed class PolicyEngine : IPolicyEngine
     }
 
     private Task WriteAuditAsync(PolicyEvaluationRequest req, string eventType, string outcome, string detail, CancellationToken ct) =>
-        _audit.WriteAsync(new AuditEventEntry(
-            req.CorrelationId,
-            eventType,
-            outcome,
-            _domainCanonicalizer.Canonicalize(req.Domain),
-            LogSanitizer.NormalizeUsername(req.Username),
-            LogSanitizer.Sanitize(req.MachineName, 128),
-            LogSanitizer.Sanitize(req.ClientIp, 64),
-            req.Scenario,
-            null,
-            detail), ct);
+        req.DryRun
+            ? Task.CompletedTask
+            : _audit.WriteAsync(new AuditEventEntry(
+                req.CorrelationId,
+                eventType,
+                outcome,
+                _domainCanonicalizer.Canonicalize(req.Domain),
+                LogSanitizer.NormalizeUsername(req.Username),
+                LogSanitizer.Sanitize(req.MachineName, 128),
+                LogSanitizer.Sanitize(req.ClientIp, 64),
+                req.Scenario,
+                null,
+                detail), ct);
 }

@@ -1,6 +1,8 @@
 using System.Net;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using DomainGate.Setup.Core.Interfaces;
 using DomainGate.Setup.Core.Models;
 
 namespace DomainGate.Setup.Core.Services;
@@ -60,7 +62,7 @@ public static partial class SetupWizardHelpers
         return first.Length > 15 ? first[..15].ToUpperInvariant() : first.ToUpperInvariant();
     }
 
-    public static IReadOnlyList<string> ValidateStep(int step, WizardInstallOptions opt)
+    public static IReadOnlyList<string> ValidateStep(int step, WizardInstallOptions opt, ICertificateInspector? certInspector = null)
     {
         var errors = new List<string>();
         switch (step)
@@ -87,7 +89,17 @@ public static partial class SetupWizardHelpers
                 if (opt.Port is < 1 or > 65535)
                     errors.Add("HTTPS port must be between 1 and 65535.");
                 if (!opt.CreateLabSelfSignedCert && string.IsNullOrWhiteSpace(opt.TlsCertThumbprint))
+                {
                     errors.Add("Select a TLS certificate or check 'Generate a lab-only self-signed certificate'.");
+                }
+                else if (!opt.CreateLabSelfSignedCert && !string.IsNullOrWhiteSpace(opt.TlsCertThumbprint) && certInspector is not null)
+                {
+                    string normThumb = opt.TlsCertThumbprint.Trim().Replace(" ", "").Replace(":", "").ToUpperInvariant();
+                    var localCerts = certInspector.ListLocalMachineCertificates(opt.ListenFqdn);
+                    bool found = localCerts.Any(c => string.Equals(c.Thumbprint, normThumb, StringComparison.OrdinalIgnoreCase));
+                    if (!found)
+                        errors.Add($"TLS certificate thumbprint '{normThumb}' was not found in LocalMachine\\My on this server. Supply this server's certificate thumbprint via --tls-thumbprint <thumbprint>.");
+                }
                 if (!string.IsNullOrWhiteSpace(opt.AdminAllowedCidrs))
                 {
                     foreach (var raw in opt.AdminAllowedCidrs.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -96,10 +108,16 @@ public static partial class SetupWizardHelpers
                             errors.Add($"Invalid CIDR entry '{raw}' in Admin Console allowlist (expected e.g. 10.0.10.0/24 or 127.0.0.1/32).");
                     }
                 }
-                if (!opt.DatabaseProvider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase) &&
-                    string.IsNullOrWhiteSpace(opt.DatabaseConnectionString))
+                if (!opt.DatabaseProvider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase))
                 {
-                    errors.Add($"A database connection string is required when DatabaseProvider is '{opt.DatabaseProvider}'.");
+                    if (string.IsNullOrWhiteSpace(opt.DatabaseConnectionString))
+                    {
+                        errors.Add($"A database connection string is required when DatabaseProvider is '{opt.DatabaseProvider}'.");
+                    }
+                    else if (opt.DatabaseConnectionString.Contains("***REDACTED***", StringComparison.OrdinalIgnoreCase))
+                    {
+                        errors.Add("Database connection string contains '***REDACTED***' from a sanitized answer file. Supply the real connection string via --db-connstr-file <path> or the DOMAINGATE_DB_CONNSTR environment variable.");
+                    }
                 }
                 break;
 
@@ -182,7 +200,11 @@ public static partial class SetupWizardHelpers
         return JsonSerializer.Serialize(clone, AnswerJsonOptions);
     }
 
-    public static WizardInstallOptions LoadAnswerFile(string jsonPath, string? haKeyFilePath = null)
+    public static WizardInstallOptions LoadAnswerFile(
+        string jsonPath,
+        string? haKeyFilePath = null,
+        string? dbConnStrFilePath = null,
+        string? tlsThumbprintOverride = null)
     {
         string json = File.ReadAllText(jsonPath);
         var opt = JsonSerializer.Deserialize<WizardInstallOptions>(json, AnswerJsonOptions)
@@ -192,9 +214,46 @@ public static partial class SetupWizardHelpers
         {
             opt.HaMasterKeyBase64 = File.ReadAllText(haKeyFilePath).Trim();
         }
+        if (!string.IsNullOrWhiteSpace(dbConnStrFilePath))
+        {
+            opt.DatabaseConnectionString = File.ReadAllText(dbConnStrFilePath).Trim();
+        }
+        else if (opt.DatabaseConnectionString.Contains("***REDACTED***", StringComparison.OrdinalIgnoreCase))
+        {
+            string? envConn = Environment.GetEnvironmentVariable("DOMAINGATE_DB_CONNSTR");
+            if (!string.IsNullOrWhiteSpace(envConn))
+            {
+                opt.DatabaseConnectionString = envConn.Trim();
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(tlsThumbprintOverride))
+        {
+            opt.TlsCertThumbprint = tlsThumbprintOverride.Trim().Replace(" ", "").Replace(":", "").ToUpperInvariant();
+            opt.CreateLabSelfSignedCert = false;
+        }
         return opt;
     }
 
     public static string GetSetupLogDirectory() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "DomainGate", "Setup");
+
+    /// <summary>
+    /// Creates %ProgramData%\DomainGate\Setup and strips inherited BUILTIN\Users read access when elevated
+    /// so setup logs (containing hostnames, accounts, and paths) are readable only by SYSTEM and Administrators.
+    /// </summary>
+    public static string EnsureHardenedSetupLogDirectory()
+    {
+        string dir = GetSetupLogDirectory();
+        Directory.CreateDirectory(dir);
+        try
+        {
+            if (OperatingSystem.IsWindows() &&
+                new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                NtfsAclHardener.HardenDataDirectory(dir, @"NT AUTHORITY\SYSTEM", []);
+            }
+        }
+        catch { }
+        return dir;
+    }
 }

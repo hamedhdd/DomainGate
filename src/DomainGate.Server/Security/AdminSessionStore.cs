@@ -187,6 +187,17 @@ public sealed class AdminAuthEndpointFilter : IEndpointFilter
         if (_requireMfaVerified && !session.MfaVerified)
             return Results.Problem("Admin MFA verification is required.", statusCode: StatusCodes.Status403Forbidden);
 
+        if (_requireMfaVerified && dbAdmin.MustChangePassword)
+        {
+            string reqPath = http.Request.Path.Value ?? string.Empty;
+            bool allowedWhileMustChange =
+                reqPath.Equals("/api/v1/admin/me", StringComparison.OrdinalIgnoreCase) ||
+                reqPath.Equals("/api/v1/admin/me/change-password", StringComparison.OrdinalIgnoreCase) ||
+                reqPath.Equals("/api/v1/admin/logout", StringComparison.OrdinalIgnoreCase);
+            if (!allowedWhileMustChange)
+                return Results.Problem("Password change required.", statusCode: StatusCodes.Status403Forbidden);
+        }
+
         if (!HttpMethods.IsGet(http.Request.Method) && !HttpMethods.IsHead(http.Request.Method))
         {
             if (http.Request.Headers["X-DomainGate-Csrf"].FirstOrDefault() != "1")

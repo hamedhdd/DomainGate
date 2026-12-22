@@ -478,8 +478,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        string logDir = SetupWizardHelpers.GetSetupLogDirectory();
-        try { Directory.CreateDirectory(logDir); } catch { }
+        string logDir = SetupWizardHelpers.EnsureHardenedSetupLogDirectory();
         _currentLogPath = Path.Combine(logDir, $"setup-{DateTime.UtcNow:yyyyMMdd-HHmmss}.log");
 
         RunInstallBtn.IsEnabled = false;
@@ -549,6 +548,23 @@ public partial class MainWindow : Window
                 }
 
                 NavigateToStep(5);
+            }
+            else
+            {
+                var failedStep = _lastSummary.StepResults.FirstOrDefault(s => !s.Succeeded && !s.Skipped);
+                string stepDesc = failedStep is not null
+                    ? $"{failedStep.StepName}: {SetupWizardHelpers.MaskSecrets(failedStep.Message, opt.HaMasterKeyBase64)}"
+                    : "One or more installation steps failed.";
+                bool rollbackRan = _lastSummary.StepResults.Any(s => s.Warnings.Any(w => w.Contains("Rollback", StringComparison.OrdinalIgnoreCase)));
+                string rollbackInfo = rollbackRan
+                    ? "Rollback was executed (review warnings in the execution log)."
+                    : "Check the execution log for rollback and recovery details.";
+                MessageBox.Show(
+                    this,
+                    $"Installation did not complete.\n\nFailed step:\n{stepDesc}\n\n{rollbackInfo}\n\nSaved log:\n{_currentLogPath}",
+                    "Installation failed",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
             }
         }
         catch (OperationCanceledException)

@@ -2106,4 +2106,103 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, machResp.StatusCode);
         Assert.True(machResp.Headers.Contains("X-Total-Count"));
     }
+
+    [Fact]
+    public async Task PolicyTest_DryRun_DoesNotConsumeOneTimeBypass_OrWriteSecurityAlert()
+    {
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        Guid userId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            var u = await enroll.EnsureUserAsync("CORP", "dryrunuser", "Dry Run User");
+            userId = u.Id;
+        }
+
+        // Grant a one-time temporary bypass
+        using (var grantReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/users/{userId}/temporary-bypass")
+        {
+            Content = JsonContent.Create(new { durationMinutes = 30, maxUses = 1, reason = "INC-5501 phone lost" })
+        })
+        {
+            grantReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(grantReq)).StatusCode);
+        }
+
+        // Call POST /api/v1/admin/policies/test
+        using (var testReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/policies/test")
+        {
+            Content = JsonContent.Create(new { username = "dryrunuser", scenario = "InteractiveLogon" })
+        })
+        {
+            testReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var res = await _client.SendAsync(testReq);
+            Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            Assert.Equal("Bypass", doc.RootElement.GetProperty("decision").GetString());
+            Assert.Contains("not consumed by test", doc.RootElement.GetProperty("reason").GetString(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Verify bypass use count is still 1 and NO SecurityAlert_TemporaryBypassUsed was written, while AdminPolicyTest WAS written
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var user = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.Users, u => u.Id == userId);
+            Assert.Equal(1, user.TemporaryBypassRemainingUses);
+            Assert.NotNull(user.TemporaryBypassUntilUtc);
+
+            bool anyAlert = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(
+                db.AuditEvents, e => e.EventType == "SecurityAlert_TemporaryBypassUsed" && e.Username == "dryrunuser");
+            Assert.False(anyAlert);
+
+            bool hasPolicyTestAudit = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(
+                db.AuditEvents, e => e.EventType == "AdminPolicyTest" && e.Username == "dryrunuser");
+            Assert.True(hasPolicyTestAudit);
+        }
+    }
+
+    [Fact]
+    public async Task MustChangePassword_BlocksAdminApiWith403_AndPasswordChangeRevokesOtherSessions()
+    {
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var adm = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.AdminAccounts, a => a.Username == "secadmin");
+            adm.MustChangePassword = true;
+            await db.SaveChangesAsync();
+        }
+
+        // Session A logs in and enrolls MFA
+        string secret = await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        // Session B (second browser) also logs in via password + TOTP on a different time step or same secret
+        using var clientB = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        var loginB = await clientB.PostAsJsonAsync("/api/v1/admin/login", new { username = "secadmin", password = "StrongTestAdmin!2026" });
+        Assert.Equal(HttpStatusCode.OK, loginB.StatusCode);
+        string codeB = new TotpAlgorithm().ComputeCode(Base32Encoder.Decode(secret), (DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30) + 1);
+        using (var mfaB = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/login/mfa") { Content = JsonContent.Create(new { code = codeB }) })
+        {
+            mfaB.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await clientB.SendAsync(mfaB)).StatusCode);
+        }
+
+        // While MustChangePassword == true, /me works but /users is blocked with 403 Forbidden
+        Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync("/api/v1/admin/me")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await _client.GetAsync("/api/v1/admin/users")).StatusCode);
+
+        // Session A changes password -> rotates Session A cookie and revokes Session B
+        using (var cpReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/me/change-password")
+        {
+            Content = JsonContent.Create(new { currentPassword = "StrongTestAdmin!2026", newPassword = "BrandNewStrongPass!2026" })
+        })
+        {
+            cpReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(cpReq)).StatusCode);
+        }
+
+        // Session A now succeeds on /users; Session B is revoked (401 Unauthorized)
+        Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync("/api/v1/admin/users")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await clientB.GetAsync("/api/v1/admin/users")).StatusCode);
+    }
 }

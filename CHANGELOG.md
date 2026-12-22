@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.15] - 2026-12-22
+
+### Fixed (Root Cause of SCM Error 1057 for `NT SERVICE\` Virtual Accounts)
+- **Omit `password=` for `NT SERVICE\` / Built-in Virtual Accounts (`SetupSteps.cs`):** Manual `sc.exe` verification on Windows Server 2025 DC proved that `NT SERVICE\<name>` **does** work on Domain Controllers once `sc.exe sidtype <name> unrestricted` is set — the actual cause of SCM error `1057` was passing `password= ""` to `sc.exe config`. Updated `BuildServiceAccountArguments` to omit `password=` for `NT SERVICE\`, `NetworkService`, and `LocalService` (keeping `password= ""` for gMSA `DOMAIN\acct$` accounts), and removed the inaccurate DC-1057 hint.
+
 ## [2.2.14] - 2026-12-22
 
 ### Fixed

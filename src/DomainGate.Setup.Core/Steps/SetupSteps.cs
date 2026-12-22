@@ -1046,11 +1046,8 @@ public sealed class InstallWindowsServiceStep(
                 {
                     bool deleted = await TryDeleteCreatedServiceAsync(runner, options.ServiceName);
                     if (deleted && rollbackContext is not null) rollbackContext.ServiceCreatedByThisRun = false;
-                    string dcHint = vCfgRes.StandardOutput.Contains("1057", StringComparison.Ordinal) || vCfgRes.StandardError.Contains("1057", StringComparison.Ordinal)
-                        ? " (Note: Windows Domain Controllers do not support custom NT SERVICE\\ virtual accounts; use a dedicated AD gMSA on Domain Controllers.)"
-                        : string.Empty;
                     return new InstallStepResult(StepId, StepName, false, false,
-                        $"sc.exe config (virtual service account) failed ({(deleted ? $"deleted partially created service '{options.ServiceName}'" : $"failed to delete '{options.ServiceName}'; orchestrator rollback will retry")}): {vCfgRes.StandardOutput} {vCfgRes.StandardError}{dcHint}".Trim(), warnings);
+                        $"sc.exe config (virtual service account) failed ({(deleted ? $"deleted partially created service '{options.ServiceName}'" : $"failed to delete '{options.ServiceName}'; orchestrator rollback will retry")}): {vCfgRes.StandardOutput} {vCfgRes.StandardError}".Trim(), warnings);
                 }
             }
         }
@@ -1111,11 +1108,16 @@ public sealed class InstallWindowsServiceStep(
         args.Add("obj=");
         args.Add(acct);
 
-        if (ServiceAccountSidResolver.IsPasswordlessServiceAccount(acct))
+        if (acct.EndsWith('$'))
         {
-            // Required by sc.exe for NT SERVICE\<name>, gMSA (DOMAIN\acct$), NetworkService, and LocalService
+            // gMSA accounts (DOMAIN\acct$) accept password= "" in sc.exe
             args.Add("password=");
             args.Add(string.Empty);
+        }
+        else if (ServiceAccountSidResolver.IsPasswordlessServiceAccount(acct))
+        {
+            // NT SERVICE\<name>, NetworkService, and LocalService MUST omit password= in sc.exe;
+            // passing password= "" causes ChangeServiceConfig to fail with SCM error 1057.
         }
         else
         {

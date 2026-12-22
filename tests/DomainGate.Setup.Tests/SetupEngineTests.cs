@@ -497,8 +497,10 @@ public sealed class SetupEngineTests : IDisposable
 
         // Verify BuildServiceAccountArguments covers virtual account, gMSA, and LocalSystem cleanly
         var warnings = new List<string>();
-        Assert.Equal(["obj=", @"NT SERVICE\DomainGateAuthServer", "password=", ""],
+        Assert.Equal(["obj=", @"NT SERVICE\DomainGateAuthServer"],
             InstallWindowsServiceStep.BuildServiceAccountArguments(@"NT SERVICE\DomainGateAuthServer", warnings));
+        Assert.Equal(["obj=", @"CORP\gmsa-domaingate$", "password=", ""],
+            InstallWindowsServiceStep.BuildServiceAccountArguments(@"CORP\gmsa-domaingate$", warnings));
         Assert.Equal(["obj=", "LocalSystem"],
             InstallWindowsServiceStep.BuildServiceAccountArguments("LocalSystem", warnings));
     }

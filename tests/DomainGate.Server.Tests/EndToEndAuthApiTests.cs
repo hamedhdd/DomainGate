@@ -1735,4 +1735,103 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         string expectedRespSig = Convert.ToHexString(HMACSHA256.HashData(hmacKey, Encoding.UTF8.GetBytes($"{nonce}.200.{respSha}"))).ToLowerInvariant();
         Assert.Equal(expectedRespSig, actualRespSig);
     }
+
+    [Fact]
+    public async Task SelfService_TotpOnlyRequiresAllowedCidrs_AndStepUpChallengeIsBoundToOriginatingSession()
+    {
+        await using var ssFactory = _factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("DomainGate:EnableSelfServicePortal", "true");
+        });
+        using var client1 = ssFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        using var client2 = ssFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+
+        string totpOnlySecret, pushUserSecret;
+        using (var scope = ssFactory.Services.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+
+            // User A: TOTP-only (no push device)
+            var uTotp = await enroll.EnsureUserAsync("CORP", "sstotponly", "TOTP Only");
+            var p1 = await enroll.BeginTotpEnrollmentAsync(uTotp.Id, "Phone", "DomainGate", autoConfirm: true);
+            totpOnlySecret = p1.Base32Secret;
+
+            // User B: has push device -> test cross-session challenge claim rejection
+            var uPush = await enroll.EnsureUserAsync("CORP", "ssbinduser", "Bind User");
+            var p2 = await enroll.BeginTotpEnrollmentAsync(uPush.Id, "Phone", "DomainGate", autoConfirm: true);
+            pushUserSecret = p2.Base32Secret;
+            using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            await enroll.RegisterPushDeviceAsync(uPush.Id, "Phone", ecdsa.ExportSubjectPublicKeyInfoPem());
+        }
+
+        var totp = new TotpAlgorithm();
+        long step = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30;
+
+        // 1. TOTP-only user blocked (403) on /recovery-codes when SelfServiceAllowedCidrs is not configured
+        using (var authReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/authenticate")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", username = "sstotponly", password = "AdAdminPass!2026", code = totp.ComputeCode(totp.DecodeBase32(totpOnlySecret), step) })
+        })
+        {
+            authReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await client1.SendAsync(authReq)).StatusCode);
+        }
+        using (var recReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/recovery-codes"))
+        {
+            recReq.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.Forbidden, (await client1.SendAsync(recReq)).StatusCode);
+        }
+
+        // 2. Push step-up challenge started by session 1 CANNOT be confirmed by session 2 of the same user
+        string codeStep1 = totp.ComputeCode(totp.DecodeBase32(pushUserSecret), step - 1);
+        string codeStep2 = totp.ComputeCode(totp.DecodeBase32(pushUserSecret), step);
+        using (var a1 = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/authenticate")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", username = "ssbinduser", password = "AdAdminPass!2026", code = codeStep1 })
+        })
+        {
+            a1.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await client1.SendAsync(a1)).StatusCode);
+        }
+        using (var a2 = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/authenticate")
+        {
+            Content = JsonContent.Create(new { domain = "CORP", username = "ssbinduser", password = "AdAdminPass!2026", code = codeStep2 })
+        })
+        {
+            a2.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await client2.SendAsync(a2)).StatusCode);
+        }
+
+        Guid chId;
+        using (var pReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/step-up/push"))
+        {
+            pReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var pResp = await client1.SendAsync(pReq);
+            Assert.Equal(HttpStatusCode.OK, pResp.StatusCode);
+            using var doc = JsonDocument.Parse(await pResp.Content.ReadAsStringAsync());
+            chId = doc.RootElement.GetProperty("challengeId").GetGuid();
+        }
+
+        using (var scope = ssFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var ch = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.PushChallenges, c => c.Id == chId);
+            ch.Status = PushChallengeStatus.Approved;
+            await db.SaveChangesAsync();
+        }
+
+        // Session 2 tries to claim Session 1's approved challenge -> rejected (400)
+        using (var badClaim = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/step-up/confirm") { Content = JsonContent.Create(new { challengeId = chId }) })
+        {
+            badClaim.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.BadRequest, (await client2.SendAsync(badClaim)).StatusCode);
+        }
+
+        // Session 1 confirms its own challenge -> 200 OK
+        using (var goodClaim = new HttpRequestMessage(HttpMethod.Post, "/api/v1/self-service/step-up/confirm") { Content = JsonContent.Create(new { challengeId = chId }) })
+        {
+            goodClaim.Headers.Add("X-DomainGate-Csrf", "1");
+            Assert.Equal(HttpStatusCode.OK, (await client1.SendAsync(goodClaim)).StatusCode);
+        }
+    }
 }

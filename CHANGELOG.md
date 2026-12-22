@@ -2,6 +2,22 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.1.1] - 2026-12-22
+
+### Security & Fixed
+1. **Closed Response-Signature Bypass Gaps (`AuthHttpClient.cpp`):**
+   - mTLS-only workstations (without a machine HMAC key) now fail closed unless `ServerCertIssuerThumbprints` CA pinning is explicitly configured.
+   - If CSPRNG nonce generation (`GenerateRandomHexNonce`) fails when an HMAC key is configured, the credential provider now fails closed immediately instead of sending an unsigned/unchecked request.
+2. **Self-Service TOTP-Only CIDR Gate, Startup Warning & Phishing-Resistant Companion Warning (`SelfServiceRoutes.cs`, `AdminSessionStore.cs`, `companion.js`):**
+   - TOTP-only self-service users (no active push device) are now permitted to modify MFA factors only when `DomainGate:SelfServiceAllowedCidrs` restricts the portal to internal networks; logs a startup `SECURITY WARNING` if the portal is enabled without `SelfServiceAllowedCidrs`.
+   - Companion PWA (`companion.js`) prominently flags `SELF-SERVICE` pushes as `"Self-service: add a factor, requested from IP <clientIp>"` with a security warning banner.
+3. **Session-Bound Step-Up Push Challenge (`Entities.cs`, `DatabaseInitializer.cs`, `SelfServiceRoutes.cs`):**
+   - Stores `PendingStepUpChallengeId` on `SelfServiceSession` in `/step-up/push` and requires an exact match in `/step-up/confirm` so another open session for the same user cannot claim the approval.
+4. **Isolated Self-Service Push Rate Limit (`Contracts.cs`, `MfaOrchestrator.cs`, `SelfServiceRoutes.cs`):**
+   - Added `SkipMachineRateLimit` on `PushInitiationRequest` so `/step-up/push` skips the shared `push-machine:SELF-SERVICE` bucket while enforcing the per-user push limit.
+5. **Machine HMAC Key Version Tracking (`Entities.cs`, `DatabaseInitializer.cs`, `EnrollmentAndMachineServices.cs`, `MachineAuthEndpointFilter.cs`):**
+   - Added `RegisteredMachine.HmacKeyVersion` (persisted on register/rotate/auto-enroll approval) and passed it into `EncryptedPayload` during request verification and response signing with `CryptographicException` guards.
+
 ## [2.1.0] - 2026-12-22
 
 ### Security

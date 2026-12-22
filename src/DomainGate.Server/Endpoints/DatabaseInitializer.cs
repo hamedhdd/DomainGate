@@ -180,6 +180,7 @@ public static class DatabaseInitializer
             await EnsureColumnAsync("Users", "TemporaryBypassGrantedBy", "TEXT NULL");
             await EnsureColumnAsync("Users", "LockoutCount", "INTEGER NOT NULL DEFAULT 0");
             await EnsureColumnAsync("RegisteredMachines", "ApprovalStatus", "TEXT NOT NULL DEFAULT 'Approved'");
+            await EnsureColumnAsync("RegisteredMachines", "HmacKeyVersion", "INTEGER NOT NULL DEFAULT 1");
             await EnsureColumnAsync("RegisteredMachines", "QuarantinedAtUtc", "INTEGER NULL");
             await EnsureColumnAsync("RegisteredMachines", "QuarantineReason", "TEXT NULL");
             await EnsureColumnAsync("RegisteredMachines", "EnrollmentRequestedFromIp", "TEXT NULL");
@@ -224,7 +225,8 @@ public static class DatabaseInitializer
                         "Domain" TEXT NOT NULL,
                         "SamAccountName" TEXT NOT NULL,
                         "ExpiresAtUtc" INTEGER NOT NULL,
-                        "StepUpPushVerifiedAtUtc" INTEGER NULL
+                        "StepUpPushVerifiedAtUtc" INTEGER NULL,
+                        "PendingStepUpChallengeId" TEXT NULL
                     );
                     CREATE INDEX IF NOT EXISTS "IX_SelfServiceSessions_UserId" ON "SelfServiceSessions" ("UserId");
                     CREATE INDEX IF NOT EXISTS "IX_SelfServiceSessions_ExpiresAtUtc" ON "SelfServiceSessions" ("ExpiresAtUtc");
@@ -256,6 +258,8 @@ public static class DatabaseInitializer
                     """;
                 await createTrusted.ExecuteNonQueryAsync();
             }
+
+            await EnsureColumnAsync("SelfServiceSessions", "PendingStepUpChallengeId", "TEXT NULL");
         }
         finally
         {

@@ -248,14 +248,17 @@ public sealed class MfaOrchestrator
         var machine = LogSanitizer.Sanitize(request.MachineName, 128).ToUpperInvariant();
         var now = _timeProvider.GetUtcNow();
 
-        var machineRl = await _rateLimiter.CheckAndConsumeAsync($"push-machine:{machine}", 12, TimeSpan.FromMinutes(2), ct);
-        if (!machineRl.Allowed)
+        if (!request.SkipMachineRateLimit)
         {
-            await _audit.WriteAsync(new AuditEventEntry(
-                request.CorrelationId, "PushInitiate", "MachineRateLimited", domain, username,
-                machine, LogSanitizer.Sanitize(request.ClientIp, 64),
-                request.Scenario, nameof(MfaFactorType.Push), $"Machine push rate limit hit ({machineRl.RetryAfterSeconds}s)."), ct);
-            return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Too many push requests from this workstation.");
+            var machineRl = await _rateLimiter.CheckAndConsumeAsync($"push-machine:{machine}", 12, TimeSpan.FromMinutes(2), ct);
+            if (!machineRl.Allowed)
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "PushInitiate", "MachineRateLimited", domain, username,
+                    machine, LogSanitizer.Sanitize(request.ClientIp, 64),
+                    request.Scenario, nameof(MfaFactorType.Push), $"Machine push rate limit hit ({machineRl.RetryAfterSeconds}s)."), ct);
+                return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Too many push requests from this workstation.");
+            }
         }
 
         // Strict push throttling to defeat MFA fatigue / bombing.

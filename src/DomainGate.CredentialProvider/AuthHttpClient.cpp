@@ -449,11 +449,30 @@ bool AuthHttpClient::SendJsonRequestToUrl(
                         headers += L"X-DomainGate-Timestamp: " + Utf8ToWide(tsStr) + L"\r\n";
                         headers += L"X-DomainGate-Signature: " + Utf8ToWide(sigHex) + L"\r\n";
                     }
-                    if (GenerateRandomHexNonce(requestNonce)) {
-                        headers += L"X-DomainGate-Request-Nonce: " + Utf8ToWide(requestNonce) + L"\r\n";
+                    if (!GenerateRandomHexNonce(requestNonce)) {
+                        // Fail closed: never send an HMAC-authenticated request without a nonce for response verification.
+                        outHttpStatus = 498;
+                        if (pCert) CertFreeCertificateContext(pCert);
+                        if (hStore) CertCloseStore(hStore, 0);
+                        WinHttpCloseHandle(hRequest);
+                        WinHttpCloseHandle(hConnect);
+                        WinHttpCloseHandle(hSession);
+                        return true;
                     }
+                    headers += L"X-DomainGate-Request-Nonce: " + Utf8ToWide(requestNonce) + L"\r\n";
                 }
             }
+        }
+
+        // Fail closed for mTLS-only machines (no HMAC key) unless ServerCertIssuerThumbprints CA pinning is configured.
+        if (isHttps && hmacKeyBytes.empty() && !_cfg.clientCertThumbprint.empty() && _cfg.serverCertIssuerThumbprints.empty()) {
+            outHttpStatus = 495;
+            if (pCert) CertFreeCertificateContext(pCert);
+            if (hStore) CertCloseStore(hStore, 0);
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            return true;
         }
 
         // Attach headers once and scrub immediately so a client-cert retry never duplicates headers.

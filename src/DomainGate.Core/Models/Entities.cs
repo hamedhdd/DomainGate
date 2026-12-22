@@ -132,6 +132,7 @@ public sealed class RegisteredMachine
     public string EncryptedHmacKeyBase64 { get; set; } = string.Empty;
     public string HmacNonceBase64 { get; set; } = string.Empty;
     public string HmacTagBase64 { get; set; } = string.Empty;
+    public int HmacKeyVersion { get; set; } = 1;
     public bool IsActive { get; set; } = true;
     public string ApprovalStatus { get; set; } = "Approved"; // Approved | Pending | Rejected
     public DateTimeOffset? QuarantinedAtUtc { get; set; }
@@ -257,6 +258,7 @@ public sealed class SelfServiceSession
     public string SamAccountName { get; set; } = string.Empty;
     public DateTimeOffset ExpiresAtUtc { get; set; }
     public DateTimeOffset? StepUpPushVerifiedAtUtc { get; set; }
+    public Guid? PendingStepUpChallengeId { get; set; }
 }
 
 public sealed class RateLimitEvent

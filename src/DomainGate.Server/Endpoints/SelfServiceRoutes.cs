@@ -211,9 +211,12 @@ public static class SelfServiceRoutes
             var corr = http.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N")[..12];
             var ip = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
             var init = await orchestrator.InitiatePushAsync(new PushInitiationRequest(
-                user.Domain, user.SamAccountName, "SELF-SERVICE", ip, LogonScenario.InteractiveLogon, corr), ct);
+                user.Domain, user.SamAccountName, "SELF-SERVICE", ip, LogonScenario.InteractiveLogon, corr, SkipMachineRateLimit: true), ct);
             if (!init.Succeeded)
                 return Results.BadRequest(new { error = init.Message });
+
+            sess.PendingStepUpChallengeId = init.ChallengeId;
+            await db.SaveChangesAsync(ct);
 
             return Results.Ok(new { challengeId = init.ChallengeId, matchNumber = init.MatchNumber, expiresAtUtc = init.ExpiresAtUtc });
         });
@@ -232,6 +235,9 @@ public static class SelfServiceRoutes
             if (sess is null || user is null) return Results.Unauthorized();
 
             var now = DateTimeOffset.UtcNow;
+            if (sess.PendingStepUpChallengeId is null || sess.PendingStepUpChallengeId.Value != body.ChallengeId)
+                return Results.BadRequest(new { error = "Push challenge does not belong to this self-service session." });
+
             var ch = await challenges.FindByIdAsync(body.ChallengeId, ct);
             if (ch is null || ch.UserId != user.Id || ch.MachineName != "SELF-SERVICE" || ch.ExpiresAtUtc < now)
                 return Results.BadRequest(new { error = "Push challenge not found or expired." });
@@ -244,6 +250,7 @@ public static class SelfServiceRoutes
                 return Results.BadRequest(new { error = "Push approval was already consumed. Initiate a new push." });
 
             sess.StepUpPushVerifiedAtUtc = now;
+            sess.PendingStepUpChallengeId = null;
             await db.SaveChangesAsync(ct);
 
             await audit.WriteAsync(new AuditEventEntry(
@@ -256,6 +263,7 @@ public static class SelfServiceRoutes
 
         ss.MapPost("/recovery-codes", async (
             HttpContext http,
+            IConfiguration config,
             DomainGateDbContext db,
             IUserRepository users,
             EnrollmentService enrollment,
@@ -266,12 +274,13 @@ public static class SelfServiceRoutes
             var (sess, user) = await TryGetActiveSessionAndUserAsync(http, db, users, ct);
             if (sess is null || user is null) return Results.Unauthorized();
 
-            if (!HasSatisfiedFactorChangeStepUp(sess, user, DateTimeOffset.UtcNow))
+            var (allowed, errMsg, reqPush) = CheckFactorChangeGate(sess, user, config, DateTimeOffset.UtcNow);
+            if (!allowed)
             {
                 return Results.Json(new
                 {
-                    error = "Approve a push notification on an already-enrolled device before generating recovery codes.",
-                    requirePushStepUp = true
+                    error = errMsg,
+                    requirePushStepUp = reqPush
                 }, statusCode: StatusCodes.Status403Forbidden);
             }
 
@@ -283,6 +292,7 @@ public static class SelfServiceRoutes
 
         ss.MapPost("/phone-pairing-code", async (
             HttpContext http,
+            IConfiguration config,
             DomainGateDbContext db,
             IUserRepository users,
             EnrollmentService enrollment,
@@ -293,12 +303,13 @@ public static class SelfServiceRoutes
             var (sess, user) = await TryGetActiveSessionAndUserAsync(http, db, users, ct);
             if (sess is null || user is null) return Results.Unauthorized();
 
-            if (!HasSatisfiedFactorChangeStepUp(sess, user, DateTimeOffset.UtcNow))
+            var (allowed, errMsg, reqPush) = CheckFactorChangeGate(sess, user, config, DateTimeOffset.UtcNow);
+            if (!allowed)
             {
                 return Results.Json(new
                 {
-                    error = "Approve a push notification on an already-enrolled device before issuing a phone pairing code.",
-                    requirePushStepUp = true
+                    error = errMsg,
+                    requirePushStepUp = reqPush
                 }, statusCode: StatusCodes.Status403Forbidden);
             }
 
@@ -335,16 +346,29 @@ public static class SelfServiceRoutes
         });
     }
 
-    private static bool HasSatisfiedFactorChangeStepUp(SelfServiceSession sess, UserAccount user, DateTimeOffset now)
+    private static (bool Allowed, string Error, bool RequirePushStepUp) CheckFactorChangeGate(
+        SelfServiceSession sess,
+        UserAccount user,
+        IConfiguration config,
+        DateTimeOffset now)
     {
         // When the user has an active enrolled push device, require a fresh push approval on that device
-        // so a single phished/relayed TOTP code cannot be turned into a permanent factor.
-        // Allow TOTP-only sessions only when the user has no active push device.
+        // bound to THIS session. When the user has only TOTP (no push device), allow factor changes only
+        // when DomainGate:SelfServiceAllowedCidrs restricts the portal to internal networks.
         bool hasActivePush = user.PushDevices.Any(d => d.IsActive);
-        if (!hasActivePush)
-            return true;
+        if (hasActivePush)
+        {
+            bool ok = sess.StepUpPushVerifiedAtUtc is not null && (now - sess.StepUpPushVerifiedAtUtc.Value) <= PushStepUpValidity;
+            return ok
+                ? (true, string.Empty, false)
+                : (false, "Approve a push notification on an already-enrolled device before modifying MFA factors.", true);
+        }
 
-        return sess.StepUpPushVerifiedAtUtc is not null && (now - sess.StepUpPushVerifiedAtUtc.Value) <= PushStepUpValidity;
+        var allowedCidrs = config.GetSection("DomainGate:SelfServiceAllowedCidrs").Get<string[]>();
+        bool cidrConfigured = allowedCidrs is { Length: > 0 } && allowedCidrs.Any(c => !string.IsNullOrWhiteSpace(c));
+        return cidrConfigured
+            ? (true, string.Empty, false)
+            : (false, "Factor changes for TOTP-only accounts require DomainGate:SelfServiceAllowedCidrs to restrict the Self-Service Portal to internal networks.", false);
     }
 
     private static async Task NotifyOutOfBandFactorChangeAsync(

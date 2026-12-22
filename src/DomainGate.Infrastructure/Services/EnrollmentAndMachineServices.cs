@@ -673,6 +673,7 @@ public sealed class MachineRegistrationService
                 EncryptedHmacKeyBase64 = encHmac.CiphertextBase64,
                 HmacNonceBase64 = encHmac.NonceBase64,
                 HmacTagBase64 = encHmac.TagBase64,
+                HmacKeyVersion = encHmac.KeyVersion,
                 IsActive = true
             };
             await _machines.AddAsync(existing, ct);
@@ -685,6 +686,7 @@ public sealed class MachineRegistrationService
             existing.EncryptedHmacKeyBase64 = encHmac.CiphertextBase64;
             existing.HmacNonceBase64 = encHmac.NonceBase64;
             existing.HmacTagBase64 = encHmac.TagBase64;
+            existing.HmacKeyVersion = encHmac.KeyVersion;
             existing.IsActive = true;
         }
 
@@ -747,8 +749,16 @@ public sealed class MachineRegistrationService
 
         // SECURITY (Anti-DoS): Verify the fast HMAC-SHA256 request signature FIRST before verifying ApiKeyHash.
         // An unauthenticated caller holding only a leaked ApiKeyPrefix can never trigger legacy Argon2id hashing.
-        byte[] hmacKey = _protector.Decrypt(new EncryptedPayload(
-            machine.EncryptedHmacKeyBase64, machine.HmacNonceBase64, machine.HmacTagBase64));
+        byte[] hmacKey;
+        try
+        {
+            hmacKey = _protector.Decrypt(new EncryptedPayload(
+                machine.EncryptedHmacKeyBase64, machine.HmacNonceBase64, machine.HmacTagBase64, machine.HmacKeyVersion));
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
         try
         {
             string canonical = $"{unixTs}.{httpMethod.ToUpperInvariant()}.{pathAndQuery}.{bodySha256Hex.ToLowerInvariant()}";
@@ -893,6 +903,7 @@ public sealed class MachineRegistrationService
         machine.EncryptedHmacKeyBase64 = encHmac.CiphertextBase64;
         machine.HmacNonceBase64 = encHmac.NonceBase64;
         machine.HmacTagBase64 = encHmac.TagBase64;
+        machine.HmacKeyVersion = encHmac.KeyVersion;
         machine.PendingApiKeyCiphertext = encPickup.CiphertextBase64;
         machine.PendingApiKeyNonce = encPickup.NonceBase64;
         machine.PendingApiKeyTag = encPickup.TagBase64;

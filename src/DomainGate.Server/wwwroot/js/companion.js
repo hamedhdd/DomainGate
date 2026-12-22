@@ -166,8 +166,17 @@
     }
 
     for (const ch of list) {
+      const isSelfService = (ch.machineName || '').toUpperCase() === 'SELF-SERVICE';
       const card = el('div', 'challenge-card');
-      card.appendChild(el('div', 'panel-title', 'Approve Windows sign-in'));
+      card.appendChild(el('div', 'panel-title', isSelfService
+        ? `Self-service: add a factor, requested from IP ${ch.clientIp || 'unknown'}`
+        : 'Approve Windows sign-in'));
+
+      if (isSelfService) {
+        const warn = el('div', 'banner banner-error',
+          `Security check: Someone at IP ${ch.clientIp || 'unknown'} is requesting to add or modify MFA factors in the Self-Service Portal. Deny if you did not initiate this.`);
+        card.appendChild(warn);
+      }
 
       const meta = el('div', 'challenge-meta');
       const m1 = el('div');
@@ -177,7 +186,7 @@
 
       const m2 = el('div');
       m2.appendChild(el('div', 'stat-label', 'Scenario'));
-      m2.appendChild(el('div', '', ch.scenario));
+      m2.appendChild(el('div', '', isSelfService ? 'Self-Service Factor Change' : ch.scenario));
       meta.appendChild(m2);
 
       const m3 = el('div');
@@ -192,7 +201,9 @@
       card.appendChild(meta);
 
       const field = el('div', 'field');
-      const lbl = el('label', '', 'Enter the 2-digit number shown on your Windows screen');
+      const lbl = el('label', '', isSelfService
+        ? 'Enter the 2-digit number shown in the Self-Service Portal'
+        : 'Enter the 2-digit number shown on your Windows screen');
       const input = el('input', 'match-input');
       input.type = 'text';
       input.inputMode = 'numeric';

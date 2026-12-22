@@ -122,8 +122,18 @@ public sealed class MachineAuthMiddleware(RequestDelegate next)
             string canonicalResp = $"{requestNonce}.{http.Response.StatusCode}.{respSha256}";
 
             var protector = http.RequestServices.GetRequiredService<ISecretProtector>();
-            byte[] hmacKey = protector.Decrypt(new EncryptedPayload(
-                machine.EncryptedHmacKeyBase64, machine.HmacNonceBase64, machine.HmacTagBase64));
+            byte[] hmacKey;
+            try
+            {
+                hmacKey = protector.Decrypt(new EncryptedPayload(
+                    machine.EncryptedHmacKeyBase64, machine.HmacNonceBase64, machine.HmacTagBase64, machine.HmacKeyVersion));
+            }
+            catch (CryptographicException)
+            {
+                http.Response.Body = originalBody;
+                http.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                return;
+            }
             try
             {
                 string respSig = Convert.ToHexString(HMACSHA256.HashData(hmacKey, Encoding.UTF8.GetBytes(canonicalResp))).ToLowerInvariant();

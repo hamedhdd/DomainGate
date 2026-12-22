@@ -289,7 +289,10 @@ public sealed class SelfServiceNetworkAllowlistMiddleware
     private readonly RequestDelegate _next;
     private readonly List<IPNetwork> _allowedNetworks = [];
 
-    public SelfServiceNetworkAllowlistMiddleware(RequestDelegate next, IConfiguration configuration)
+    public SelfServiceNetworkAllowlistMiddleware(
+        RequestDelegate next,
+        IConfiguration configuration,
+        ILogger<SelfServiceNetworkAllowlistMiddleware> logger)
     {
         _next = next;
         var raw = configuration.GetSection("DomainGate:SelfServiceAllowedCidrs").Get<string[]>();
@@ -320,6 +323,11 @@ public sealed class SelfServiceNetworkAllowlistMiddleware
                 throw new InvalidOperationException(
                     $"Invalid DomainGate:SelfServiceAllowedCidrs configuration (bad entries: {string.Join(", ", invalidEntries)}). Refusing to start fail-open; fix CIDR syntax or remove the setting.");
             }
+        }
+        else if (bool.TryParse(configuration["DomainGate:EnableSelfServicePortal"], out bool ssEnabled) && ssEnabled)
+        {
+            logger.LogWarning(
+                "SECURITY WARNING: DomainGate:EnableSelfServicePortal is enabled without DomainGate:SelfServiceAllowedCidrs. Configure DomainGate:SelfServiceAllowedCidrs to restrict self-service factor changes to internal networks.");
         }
     }
 

@@ -10,11 +10,16 @@ if (-not (Test-Path (Join-Path $nativeDir "DomainGateCP.dll"))) {
     throw "DomainGateCP.dll not found at $nativeDir. Run build-native.ps1 first."
 }
 
-$msiOut = Join-Path $distDir "DomainGateEndpoint-2.0.1-x64.msi"
+[xml]$propsXml = Get-Content (Join-Path $repoRoot "Directory.Build.props")
+$version = $propsXml.Project.PropertyGroup.Version.Trim()
+$productVersion = if ($version.Split('.').Count -eq 3) { "$version.0" } else { $version }
+
+$msiOut = Join-Path $distDir "DomainGateEndpoint-$version-x64.msi"
 wix build (Join-Path $scriptDir "DomainGateEndpoint.wxs") `
     -arch x64 `
     -d "NativeOutDir=$nativeDir" `
     -d "PsDir=$psDir" `
+    -d "ProductVersion=$productVersion" `
     -o $msiOut
 
 if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed with exit code $LASTEXITCODE" }

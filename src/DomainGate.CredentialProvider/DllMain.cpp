@@ -128,44 +128,70 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
 }
 
 STDAPI DllRegisterServer() {
-    wchar_t modulePath[MAX_PATH]{};
-    DWORD len = GetModuleFileNameW(DomainGate::g_hModule, modulePath, _countof(modulePath));
-    if (len == 0 || len >= _countof(modulePath)) return E_FAIL;
+    try {
+        wchar_t modulePath[MAX_PATH]{};
+        DWORD len = GetModuleFileNameW(DomainGate::g_hModule, modulePath, _countof(modulePath));
+        if (len == 0 || len >= _countof(modulePath)) return E_FAIL;
 
-    std::wstring dllPath(modulePath, len);
+        std::wstring dllPath(modulePath, len);
 
-    auto registerClsid = [&](const wchar_t* clsid, const wchar_t* friendlyName) -> HRESULT {
-        std::wstring base = std::wstring(L"CLSID\\") + clsid;
-        HRESULT hr = DomainGate::WriteRegStr(HKEY_CLASSES_ROOT, base, nullptr, friendlyName);
+        auto registerClsid = [&](const wchar_t* clsid, const wchar_t* friendlyName) -> HRESULT {
+            std::wstring base = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + clsid;
+            HRESULT hr = DomainGate::WriteRegStr(HKEY_LOCAL_MACHINE, base, nullptr, friendlyName);
+            if (FAILED(hr)) return hr;
+            hr = DomainGate::WriteRegStr(HKEY_LOCAL_MACHINE, base + L"\\InprocServer32", nullptr, dllPath);
+            if (FAILED(hr)) return hr;
+            return DomainGate::WriteRegStr(HKEY_LOCAL_MACHINE, base + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
+        };
+
+        HRESULT hr = registerClsid(kProviderClsidStr, L"DomainGate Credential Provider v2");
         if (FAILED(hr)) return hr;
-        hr = DomainGate::WriteRegStr(HKEY_CLASSES_ROOT, base + L"\\InprocServer32", nullptr, dllPath);
+        hr = registerClsid(kFilterClsidStr, L"DomainGate Credential Provider Filter");
         if (FAILED(hr)) return hr;
-        return DomainGate::WriteRegStr(HKEY_CLASSES_ROOT, base + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
-    };
 
-    HRESULT hr = registerClsid(kProviderClsidStr, L"DomainGate Credential Provider v2");
-    if (FAILED(hr)) return hr;
-    hr = registerClsid(kFilterClsidStr, L"DomainGate Credential Provider Filter");
-    if (FAILED(hr)) return hr;
+        // Register provider BEFORE filter so a partial registration never leaves the filter active without its provider.
+        hr = DomainGate::WriteRegStr(
+            HKEY_LOCAL_MACHINE,
+            std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") + kProviderClsidStr,
+            nullptr,
+            L"DomainGate Credential Provider v2");
+        if (FAILED(hr)) return hr;
 
-    hr = DomainGate::WriteRegStr(
-        HKEY_LOCAL_MACHINE,
-        std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") + kProviderClsidStr,
-        nullptr,
-        L"DomainGate Credential Provider v2");
-    if (FAILED(hr)) return hr;
-
-    return DomainGate::WriteRegStr(
-        HKEY_LOCAL_MACHINE,
-        std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters\\") + kFilterClsidStr,
-        nullptr,
-        L"DomainGate Credential Provider Filter");
+        return DomainGate::WriteRegStr(
+            HKEY_LOCAL_MACHINE,
+            std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters\\") + kFilterClsidStr,
+            nullptr,
+            L"DomainGate Credential Provider Filter");
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
 }
 
 STDAPI DllUnregisterServer() {
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") + kProviderClsidStr).c_str());
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters\\") + kFilterClsidStr).c_str());
-    RegDeleteTreeW(HKEY_CLASSES_ROOT, (std::wstring(L"CLSID\\") + kProviderClsidStr).c_str());
-    RegDeleteTreeW(HKEY_CLASSES_ROOT, (std::wstring(L"CLSID\\") + kFilterClsidStr).c_str());
-    return S_OK;
+    try {
+        auto deleteTree = [](HKEY root, const std::wstring& subkey) -> HRESULT {
+            LSTATUS rc = RegDeleteTreeW(root, subkey.c_str());
+            if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND) return S_OK;
+            return HRESULT_FROM_WIN32(rc);
+        };
+
+        // Remove the filter FIRST. If filter removal fails, abort immediately before removing
+        // the provider so LogonUI is never left with an active allowlist filter and no provider tile.
+        HRESULT hr = deleteTree(
+            HKEY_LOCAL_MACHINE,
+            std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters\\") + kFilterClsidStr);
+        if (FAILED(hr)) return hr;
+
+        hr = deleteTree(
+            HKEY_LOCAL_MACHINE,
+            std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") + kProviderClsidStr);
+        if (FAILED(hr)) return hr;
+
+        hr = deleteTree(HKEY_LOCAL_MACHINE, std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kFilterClsidStr);
+        if (FAILED(hr)) return hr;
+
+        return deleteTree(HKEY_LOCAL_MACHINE, std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kProviderClsidStr);
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
 }

@@ -16,6 +16,10 @@
 #include "../../src/DomainGate.CredentialProvider/Guids.h"
 
 namespace {
+// Built-in Windows Password Credential Provider {60b78e88-ead8-445c-9cfd-0b87f74ea6cd} (used only by filter tests)
+constexpr GUID CLSID_WindowsPasswordCredentialProvider =
+    { 0x60b78e88, 0xead8, 0x445c, { 0x9c, 0xfd, 0x0b, 0x87, 0xf7, 0x4e, 0xa6, 0xcd } };
+
 class MockCpUser final : public ICredentialProviderUser {
 public:
     MockCpUser(std::wstring sid, std::wstring qualName, std::wstring dispName)

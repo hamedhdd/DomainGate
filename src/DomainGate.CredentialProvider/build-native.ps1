@@ -19,6 +19,15 @@ if (-not (Test-Path $vcvars)) {
 $cpDir = Join-Path $repoRoot "src\DomainGate.CredentialProvider"
 $harnessDir = Join-Path $repoRoot "tests\DomainGate.CpTestHarness"
 
+# Read single-source version from Directory.Build.props for DLL VERSIONINFO resource
+[xml]$propsXml = Get-Content (Join-Path $repoRoot "Directory.Build.props")
+$verStr = $propsXml.Project.PropertyGroup.Version.Trim()
+$verParts = $verStr.Split('.')
+$verMajor = if ($verParts.Length -ge 1) { [int]$verParts[0] } else { 2 }
+$verMinor = if ($verParts.Length -ge 2) { [int]$verParts[1] } else { 0 }
+$verPatch = if ($verParts.Length -ge 3) { [int]$verParts[2] } else { 0 }
+$verFull  = "$verMajor.$verMinor.$verPatch.0"
+
 $cpSources = @(
     "Config.cpp",
     "AuthHttpClient.cpp",
@@ -30,6 +39,8 @@ $cpSources = @(
 ) | ForEach-Object { "`"$(Join-Path $cpDir $_)`"" }
 
 $defFile    = Join-Path $cpDir "DomainGateCP.def"
+$rcFile     = Join-Path $cpDir "DomainGateCP.rc"
+$resOut     = Join-Path $outDir "DomainGateCP.res"
 $dllOut     = Join-Path $outDir "DomainGateCP.dll"
 $testDllOut = Join-Path $testDir "DomainGateCP.Test.dll"
 $exeOut     = Join-Path $testDir "DomainGate.CpTestHarness.exe"
@@ -40,12 +51,16 @@ $libs = "ole32.lib shlwapi.lib secur32.lib winhttp.lib crypt32.lib bcrypt.lib ad
 
 $cmd = @"
 call "$vcvars" >nul
+echo [0/3] Compiling VERSIONINFO resource ($verFull)...
+rc.exe /nologo /D DG_VER_MAJOR=$verMajor /D DG_VER_MINOR=$verMinor /D DG_VER_PATCH=$verPatch /D DG_VER_STR=\"$verFull\" /fo "$resOut" "$rcFile"
+if errorlevel 1 exit /b 1
+
 echo [1/3] Building PRODUCTION DomainGateCP.dll (zero test hooks)...
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$outDir\\" $($cpSources -join ' ') /LD /Fe"$dllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$outDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$dllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
 if errorlevel 1 exit /b 1
 
 echo [2/3] Building TEST-ONLY DomainGateCP.Test.dll (with DOMAINGATE_ENABLE_TEST_HOOKS)...
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDOMAINGATE_ENABLE_TEST_HOOKS $optFlag /Fo"$testDir\\" $($cpSources -join ' ') /LD /Fe"$testDllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDOMAINGATE_ENABLE_TEST_HOOKS $optFlag /Fo"$testDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$testDllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
 if errorlevel 1 exit /b 1
 
 echo [3/3] Building DomainGate.CpTestHarness.exe...

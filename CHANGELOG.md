@@ -2,6 +2,19 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.16] - 2026-12-22
+
+### Security & Fixed (Endpoint MSI Upgrades, `VERSIONINFO` Resource & Safe Uninstall Order)
+- **Dynamic MSI Version & DLL `VERSIONINFO` Resource (`DomainGateEndpoint.wxs`, `build-msi.ps1`, `DomainGateCP.rc`, `build-native.ps1`):**
+  - Replaced hardcoded `Version="2.0.1.0"` in `DomainGateEndpoint.wxs` with `$(var.ProductVersion)` driven from `Directory.Build.props` in `build-msi.ps1`, so `MajorUpgrade` cleanly replaces older endpoint MSI versions via GPO/Intune/SCCM.
+  - Added a compiled Win32 `VS_VERSION_INFO` resource (`DomainGateCP.rc`) to `DomainGateCP.dll` so file properties display the exact installed version (`2.2.16.0`).
+- **Preserve Endpoint Config on MSI Upgrade/Repair (`DomainGateEndpoint.wxs`, `docs/DEPLOYMENT_GUIDE.md`):**
+  - Moved `HKLM\SOFTWARE\DomainGate` defaults (`EnableFor*`, `FailOpenOnServerError`, `AllowSafeModeBypass`, `TimeoutMs`) and optional `ServerUrl` / `DefaultDomain` into separate `NeverOverwrite="yes"` components with 64-bit `RegistrySearch` (`AppSearch`) for `SERVERURL`/`DEFAULTDOMAIN`, and removed hardcoded `https://mfa.corp.local:8443` / `CORP` fallbacks.
+  - Documented GPO (`HKLM\SOFTWARE\Policies\DomainGate`) as the recommended source of truth and noted that `Register-DomainGateMachine` applies the SYSTEM/Administrators-only ACL on `HKLM\SOFTWARE\DomainGate` when writing machine secrets.
+- **Filter-First Safe Uninstall & COM Registration Hardening (`DllMain.cpp`, `Uninstall-DomainGateLab.ps1`, `Guids.h`):**
+  - Reordered `DllUnregisterServer` and `Uninstall-DomainGateLab.ps1` to remove the **filter** key first and abort immediately if filter removal fails, preventing LogonUI from being left with an active allowlist filter and no provider tile.
+  - Updated `DllRegisterServer`/`DllUnregisterServer` to write/delete explicit `HKLM\SOFTWARE\Classes\CLSID\...` paths inside `try/catch` blocks (`E_OUTOFMEMORY` on allocation failure), and removed unused `CLSID_WindowsPasswordCredentialProvider` from `Guids.h`.
+
 ## [2.2.15] - 2026-12-22
 
 ### Fixed (Root Cause of SCM Error 1057 for `NT SERVICE\` Virtual Accounts)

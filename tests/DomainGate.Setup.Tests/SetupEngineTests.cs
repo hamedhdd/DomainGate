@@ -1266,6 +1266,34 @@ public sealed class SetupEngineTests : IDisposable
         Assert.True(File.Exists(Path.Combine(targetDir, "DomainGate.Server.exe")));
     }
 
+    [Fact]
+    public async Task InstallWindowsServiceStep_FreshVirtualServiceAccount_CreatesThenSidtypeThenConfiguresAccount()
+    {
+        string targetDir = Path.Combine(_tempDir, "virtual-svc-target");
+        Directory.CreateDirectory(targetDir);
+        await File.WriteAllTextAsync(Path.Combine(targetDir, "DomainGate.Server.exe"), "EXE");
+
+        var runner = new FakeProcessRunner();
+        var lifecycle = new FakeServiceLifecycle(exists: false, running: false);
+        var step = new InstallWindowsServiceStep(runner, new FakeRegistryKeyStore(), lifecycle);
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ServiceName = "DomainGateFreshSvc",
+            ServiceAccount = @"NT SERVICE\DomainGateFreshSvc",
+            InstallWindowsService = true
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.True(res.Succeeded, res.Message);
+        Assert.True(runner.Invocations.Count >= 3);
+        Assert.Equal("create", runner.Invocations[0].Args[0]);
+        Assert.DoesNotContain("obj=", runner.Invocations[0].Args);
+        Assert.Equal("sidtype", runner.Invocations[1].Args[0]);
+        Assert.Equal("config", runner.Invocations[2].Args[0]);
+        Assert.Contains(@"NT SERVICE\DomainGateFreshSvc", runner.Invocations[2].Args);
+    }
+
     private sealed class CancelOnAclCertInspector(Action onGrant) : ICertificateInspector
     {
         private readonly CertificateInspector _inner = new();

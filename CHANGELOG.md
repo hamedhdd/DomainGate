@@ -6,6 +6,7 @@ All notable changes to **DomainGate** are documented in this file following [Kee
 
 ### Fixed (Sealed Placeholder Preservation & Failed Fresh-Install Retry Guidance)
 - **Preserve Existing `data\db.connstr.dpapi` on `__SEALED_DPAPI__` (`SetupSteps.cs`):** `WriteServerConfigStep` now treats `DatabaseConnectionString == "__SEALED_DPAPI__"` as "keep existing sealed file" — failing early if `data\db.connstr.dpapi` does not exist instead of deleting it and leaving a broken placeholder.
+- **Fresh-Install Virtual Service Account (`NT SERVICE\<name>`) SCM Fix (`SetupSteps.cs`):** Fixed `CreateService FAILED 1057` caught during real Windows Server 2025 fresh-install wizard testing by running `sc.exe create` -> `sc.exe sidtype <name> unrestricted` -> `sc.exe config obj= "NT SERVICE\<name>" password= ""` before starting the service.
 - **Failed Fresh-Install Retry Guidance (`SetupSteps.cs`):** Clarified the fresh-install pre-existing file refusal message to explain that a folder left behind by a previous failed DomainGate install can be safely deleted before retrying.
 
 ## [2.2.11] - 2026-12-22

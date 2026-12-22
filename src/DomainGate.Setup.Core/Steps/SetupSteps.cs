@@ -1002,6 +1002,9 @@ public sealed class InstallWindowsServiceStep(
         }
         else
         {
+            bool isVirtualSvcAcct = !string.IsNullOrWhiteSpace(options.ServiceAccount)
+                && options.ServiceAccount.Trim().StartsWith(@"NT SERVICE\", StringComparison.OrdinalIgnoreCase);
+
             var createArgs = new List<string>
             {
                 "create", options.ServiceName,
@@ -1009,10 +1012,25 @@ public sealed class InstallWindowsServiceStep(
                 "start=", "auto",
                 "DisplayName=", "DomainGate MFA Authentication Server"
             };
-            createArgs.AddRange(accountArgs);
+            // On Windows SCM, CreateService with obj= "NT SERVICE\<name>" fails with error 1057 until
+            // the service exists and its virtual SID is enabled via 'sc.exe sidtype <name> unrestricted'.
+            if (!isVirtualSvcAcct)
+            {
+                createArgs.AddRange(accountArgs);
+            }
             var createRes = await runner.RunAsync("sc.exe", createArgs, ct);
             if (createRes.ExitCode != 0)
                 return new InstallStepResult(StepId, StepName, false, false, $"sc.exe create failed: {createRes.StandardOutput} {createRes.StandardError}", warnings);
+
+            if (isVirtualSvcAcct)
+            {
+                await runner.RunAsync("sc.exe", ["sidtype", options.ServiceName, "unrestricted"], ct);
+                var vCfgArgs = new List<string> { "config", options.ServiceName };
+                vCfgArgs.AddRange(accountArgs);
+                var vCfgRes = await runner.RunAsync("sc.exe", vCfgArgs, ct);
+                if (vCfgRes.ExitCode != 0)
+                    return new InstallStepResult(StepId, StepName, false, false, $"sc.exe config (virtual service account) failed: {vCfgRes.StandardOutput} {vCfgRes.StandardError}", warnings);
+            }
         }
 
         // Enable dedicated per-service SID (S-1-5-80-...), and disarm SCM crash-recovery restarts UNTIL boot is verified

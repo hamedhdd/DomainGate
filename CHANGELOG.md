@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.9] - 2026-12-22
+
+### Fixed (C++ Credential Provider Negative UPN Cache)
+- **60-Second Negative UPN Lookup Cache (`DomainGateCredential.h`, `DomainGateCredential.cpp`):** Cached failed `TranslateNameW` UPN lookups for 60 seconds (`_lastUpnSucceeded = false`, `_lastUpnCachedAt`) so an offline laptop submitting a UPN does not wait for `TranslateNameW` to time out repeatedly on every logon attempt while still re-trying automatically once back on the network.
+
 ## [2.2.8] - 2026-12-22
 
 ### Fixed (C++ Credential Provider Lock-Free UPN, Expired Password & CredUI Guard Order)

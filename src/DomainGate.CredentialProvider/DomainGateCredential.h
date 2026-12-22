@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <credentialprovider.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -181,6 +182,8 @@ private:
     mutable std::wstring _lastUpnInput;
     mutable std::wstring _lastUpnDomain;
     mutable std::wstring _lastUpnUser;
+    mutable bool _lastUpnSucceeded = false;
+    mutable std::chrono::steady_clock::time_point _lastUpnCachedAt{};
 
     // Monotonic generation counter: bumping this atomically invalidates any in-flight push polling
     // thread without ever blocking or calling join() on the LogonUI UI thread.

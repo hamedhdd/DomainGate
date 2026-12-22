@@ -1025,12 +1025,16 @@ void DomainGateCredential::ParseDomainAndUser(const std::wstring& input, std::ws
     } else {
         size_t at = input.find(L'@');
         if (at != std::wstring::npos) {
+            constexpr auto kNegativeCacheTtl = std::chrono::seconds(60);
+            const auto now = std::chrono::steady_clock::now();
             {
                 std::lock_guard<std::mutex> cacheLock(_upnCacheMutex);
                 if (!_lastUpnUser.empty() && _wcsicmp(_lastUpnInput.c_str(), input.c_str()) == 0) {
-                    outDomain = _lastUpnDomain;
-                    outUser = _lastUpnUser;
-                    return;
+                    if (_lastUpnSucceeded || (now - _lastUpnCachedAt) < kNegativeCacheTtl) {
+                        outDomain = _lastUpnDomain;
+                        outUser = _lastUpnUser;
+                        return;
+                    }
                 }
             }
             // Translate UPN (e.g. alice.smith@contoso.com) to authoritative NetBIOS\sAMAccountName (CORP\asmith)
@@ -1050,16 +1054,27 @@ void DomainGateCredential::ParseDomainAndUser(const std::wstring& input, std::ws
                             _lastUpnInput = input;
                             _lastUpnDomain = outDomain;
                             _lastUpnUser = outUser;
+                            _lastUpnSucceeded = true;
+                            _lastUpnCachedAt = std::chrono::steady_clock::now();
                         }
                         return;
                     }
                 }
             }
-            // Fallback if offline or TranslateNameW fails
+            // Fallback if offline or TranslateNameW fails; cache the negative result for 60s
+            // so an offline laptop does not wait for TranslateNameW to time out on every submit.
             outUser = input.substr(0, at);
             outDomain = input.substr(at + 1);
             size_t dot = outDomain.find(L'.');
             if (dot != std::wstring::npos) outDomain = outDomain.substr(0, dot);
+            {
+                std::lock_guard<std::mutex> cacheLock(_upnCacheMutex);
+                _lastUpnInput = input;
+                _lastUpnDomain = outDomain;
+                _lastUpnUser = outUser;
+                _lastUpnSucceeded = false;
+                _lastUpnCachedAt = std::chrono::steady_clock::now();
+            }
         } else {
             outUser = input;
             outDomain = _cfg.defaultDomain.empty() ? ConfigLoader::GetLocalMachineName() : _cfg.defaultDomain;

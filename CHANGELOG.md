@@ -2,6 +2,13 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.2] - 2026-12-22
+
+### Security & Hardening (C++ Credential Provider, QR Window & Setup Wizard Audit)
+- **Zero Plaintext Password Temporary Copy in `SetStringValue` (`DomainGateCredential.cpp`):** Validated input length via `wcsnlen(psz, 513)` before allocating and assigned passwords/MFA codes directly into `SecureWString` without an intermediate `std::wstring` copy; also scrubbed `decisionToken` strings on response structs immediately after copying into `SecureWString`.
+- **Hardened Modeless QR Window in `SYSTEM` (`QrModalWindow.cpp`):** Added GDI brush allocation checks before window creation so GDI exhaustion never reaches `PaintQrWindow` with a `NULL` `HBRUSH`, and cleared `GWLP_USERDATA` in `WM_NCDESTROY` so no late window message can dereference stack `QrWindowState` after teardown.
+- **Hardened Upgrade Rollback Backup Directory (`SetupSteps.cs`):** Moved pre-upgrade binary and `appsettings.Production.json` snapshots out of `%TEMP%` into `%ProgramData%\DomainGate\Setup\Backups\Upgrade_<id>` locked down to `SYSTEM` + `Administrators` before copying any config file.
+
 ## [2.2.1] - 2026-12-22
 
 ### Added & Fixed

@@ -337,8 +337,8 @@ IFACEMETHODIMP DomainGateCredential::GetComboBoxValueAt(DWORD /*dwFieldID*/, DWO
 
 IFACEMETHODIMP DomainGateCredential::SetStringValue(DWORD dwFieldID, PCWSTR psz) noexcept {
     try {
-        std::wstring val = psz ? psz : L"";
-        if (val.size() > 512) return E_INVALIDARG;
+        const size_t len = psz ? wcsnlen(psz, 513) : 0;
+        if (len > 512) return E_INVALIDARG;
 
         // SECURITY & UI RESPONSIVENESS: Atomically bump _pushGeneration without blocking the UI thread
         // (no thread::join on LogonUI STA -> eliminates freezes during HTTP calls and COM SetFieldString deadlocks).
@@ -352,18 +352,16 @@ IFACEMETHODIMP DomainGateCredential::SetStringValue(DWORD dwFieldID, PCWSTR psz)
                 _approvedPush.Clear();
                 _pendingEnrollment.Clear();
                 _remotePasswordIsCredProtected = false;
-                _username = std::move(val);
+                _username.assign(psz ? psz : L"", len);
                 return S_OK;
             case FID_PASSWORD:
                 _approvedPush.Clear();
                 _pendingEnrollment.Clear();
                 _remotePasswordIsCredProtected = false;
-                _password.assign(val);
-                if (!val.empty()) SecureZeroMemory(val.data(), val.size() * sizeof(wchar_t));
+                _password.assign(psz ? psz : L"");
                 return S_OK;
             case FID_MFA_CODE:
-                _mfaCode.assign(val);
-                if (!val.empty()) SecureZeroMemory(val.data(), val.size() * sizeof(wchar_t));
+                _mfaCode.assign(psz ? psz : L"");
                 return S_OK;
             default:
                 return E_INVALIDARG;
@@ -696,6 +694,8 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
             EnrollConfirmResponse conf = client.ConfirmTotpEnrollment(domain, user, pendingEnrollId, mfaCode, scenario);
             if (!conf.networkUnreachable && conf.succeeded && !conf.decisionToken.empty()) {
                 SecureWString enrollToken(conf.decisionToken);
+                SecureZeroMemory(conf.decisionToken.data(), conf.decisionToken.size() * sizeof(wchar_t));
+                conf.decisionToken.clear();
                 ConsumeDecisionResponse consumed = client.ConsumeDecisionToken(domain, user, scenario, enrollToken);
                 if (!consumed.networkUnreachable && consumed.consumed) {
                     mfaSatisfied = true;
@@ -864,6 +864,8 @@ IFACEMETHODIMP DomainGateCredential::GetSerialization(
                     VerifyResponse vr = client.VerifyFactor(domain, user, factor, mfaCode, scenario);
                     if (!vr.networkUnreachable && vr.succeeded && !vr.decisionToken.empty()) {
                         decisionTokenToConsume.assign(vr.decisionToken);
+                        SecureZeroMemory(vr.decisionToken.data(), vr.decisionToken.size() * sizeof(wchar_t));
+                        vr.decisionToken.clear();
                     } else {
                         if (ppszOptionalStatusText) AllocCoTaskString(vr.message.empty() ? L"MFA verification failed." : vr.message, ppszOptionalStatusText);
                         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;

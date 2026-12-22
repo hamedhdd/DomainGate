@@ -280,6 +280,9 @@ LRESULT CALLBACK QrModelessWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             PostQuitMessage(0);
             return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return 0;
         default:
             break;
     }
@@ -327,6 +330,10 @@ DWORD WINAPI QrWindowThreadProc(LPVOID param) noexcept {
                 st.hBorderBrush = CreateSolidBrush(RGB(63, 63, 70));
                 st.hWhiteBrush = CreateSolidBrush(RGB(255, 255, 255));
                 st.hBlackBrush = CreateSolidBrush(RGB(0, 0, 0));
+
+                if (!st.hBgBrush || !st.hKeyBgBrush || !st.hBorderBrush || !st.hWhiteBrush || !st.hBlackBrush) {
+                    throw std::bad_alloc();
+                }
 
                 st.hTitleFont = CreateFontW(-st.Scale(18), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
                 st.hSubFont = CreateFontW(-st.Scale(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");

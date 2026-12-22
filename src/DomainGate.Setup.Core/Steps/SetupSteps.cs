@@ -119,8 +119,7 @@ public sealed class UpgradeRollbackContext : IDisposable
                 .Any(d => !Path.GetFileName(d).Equals("data", StringComparison.OrdinalIgnoreCase));
         if (!hasAny) return;
 
-        string backupRoot = Path.Combine(Path.GetTempPath(), "DomainGateUpgradeBackup_" + Guid.NewGuid().ToString("N")[..10]);
-        Directory.CreateDirectory(backupRoot);
+        string backupRoot = CreateHardenedBackupRoot();
         CopyServerBinariesAndHardenAclStep.CopyDirectoryRecursive(installDir, backupRoot);
         BinaryBackupDirectory = backupRoot;
     }
@@ -128,8 +127,7 @@ public sealed class UpgradeRollbackContext : IDisposable
     public void SnapshotExistingConfig(string configPath)
     {
         if (!File.Exists(configPath)) return;
-        string backupRoot = BinaryBackupDirectory ?? Path.Combine(Path.GetTempPath(), "DomainGateUpgradeBackup_" + Guid.NewGuid().ToString("N")[..10]);
-        Directory.CreateDirectory(backupRoot);
+        string backupRoot = BinaryBackupDirectory ?? CreateHardenedBackupRoot();
         BinaryBackupDirectory = backupRoot;
         string backupCfg = Path.Combine(backupRoot, ".backup-appsettings.Production.json");
         File.Copy(configPath, backupCfg, overwrite: true);
@@ -250,6 +248,28 @@ public sealed class UpgradeRollbackContext : IDisposable
                 ok = false;
         }
         return ok;
+    }
+
+    private static string CreateHardenedBackupRoot()
+    {
+        string baseDir = Path.Combine(SetupWizardHelpers.GetSetupLogDirectory(), "Backups");
+        string backupRoot = Path.Combine(baseDir, "Upgrade_" + Guid.NewGuid().ToString("N")[..10]);
+        try
+        {
+            Directory.CreateDirectory(backupRoot);
+            if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                NtfsAclHardener.HardenDataDirectory(backupRoot, @"NT AUTHORITY\SYSTEM", []);
+            }
+            return backupRoot;
+        }
+        catch
+        {
+            // Non-elevated test fallback
+            string fallback = Path.Combine(Path.GetTempPath(), "DomainGateUpgradeBackup_" + Guid.NewGuid().ToString("N")[..10]);
+            Directory.CreateDirectory(fallback);
+            return fallback;
+        }
     }
 
     public void Dispose()

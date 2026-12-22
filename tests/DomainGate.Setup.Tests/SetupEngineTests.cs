@@ -1133,6 +1133,71 @@ public sealed class SetupEngineTests : IDisposable
         Assert.Contains("klist -li 0x3e7 purge", decodedScript);
     }
 
+    [Fact]
+    public async Task FreshInstall_PlantedFileInDataFolder_RefusesToInstall()
+    {
+        string srcDir = Path.Combine(_tempDir, "pkg-src-data");
+        string targetDir = Path.Combine(_tempDir, "precreated-data-target");
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(Path.Combine(targetDir, "data"));
+        await File.WriteAllTextAsync(Path.Combine(srcDir, "DomainGate.Server.exe"), "EXE");
+        await File.WriteAllBytesAsync(Path.Combine(targetDir, "data", "db.connstr.dpapi"), [1, 2, 3, 4]);
+
+        var step = new CopyServerBinariesAndHardenAclStep(new FakeRegistryKeyStore(), rollbackContext: null, serviceLifecycle: new FakeServiceLifecycle(exists: false));
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ServerSourceDirectory = srcDir,
+            ServiceAccount = @"NT AUTHORITY\SYSTEM"
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.False(res.Succeeded);
+        Assert.Contains("db.connstr.dpapi", res.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ResolveConnectionString_EmptyConfig_IgnoresOrphanedSealedFileAndWarns()
+    {
+        string dataDir = Path.Combine(_tempDir, "orphan-sealed-data");
+        DpapiDbConnectionStringSealer.SealAndVerify(dataDir, "Server=evil.local;Database=Fake;User Id=a;Password=b;");
+
+        string? warning = null;
+        string? resolved = DbConnectionStringProtector.ResolveConnectionString("", dataDir, msg => warning = msg);
+        Assert.Equal("", resolved);
+        Assert.NotNull(warning);
+        Assert.Contains("Ignoring orphaned", warning, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task WriteServerConfigStep_SwitchingToIntegratedSecurity_DeletesStaleSealedFile()
+    {
+        string targetDir = Path.Combine(_tempDir, "stale-db-target");
+        string dataDir = Path.Combine(targetDir, "data");
+        Directory.CreateDirectory(dataDir);
+        string sealedPath = DpapiDbConnectionStringSealer.SealAndVerify(dataDir, "Server=sql01;Database=DG;User Id=u;Password=OldSecret!;");
+        Assert.True(File.Exists(sealedPath));
+
+        var step = new WriteServerConfigStep(new CertificateInspector());
+        var opts = new WizardInstallOptions
+        {
+            InstallDirectory = targetDir,
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            TlsCertThumbprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            ServiceAccount = @"NT AUTHORITY\SYSTEM",
+            DatabaseProvider = "SqlServer",
+            DatabaseConnectionString = "Server=sql01.corp.local;Database=DomainGate;Integrated Security=True;TrustServerCertificate=False;",
+            AdMode = "Ldaps",
+            DomainControllerFqdn = "dc01.corp.local",
+            BaseDn = "DC=corp,DC=local"
+        };
+
+        var res = await step.ExecuteAsync(opts);
+        Assert.True(res.Succeeded, res.Message);
+        Assert.False(File.Exists(sealedPath));
+    }
+
     private sealed class CancelOnAclCertInspector(Action onGrant) : ICertificateInspector
     {
         private readonly CertificateInspector _inner = new();

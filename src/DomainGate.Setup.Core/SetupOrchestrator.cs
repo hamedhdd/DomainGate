@@ -339,6 +339,27 @@ public sealed class SetupOrchestrator
                 progress?.Report(new SetupProgressEvent(_steps.Count, _steps.Count, "Rollback and restart previous service", restarted && filesRestored ? "Succeeded" : "Failed", rollbackMsg));
             }
 
+            // After a successful upgrade that switched TLS certificates, revoke the old certificate's private-key Read ACL
+            // so the service account no longer retains access to the retired certificate's private key.
+            if (allOk && !options.DryRun && _rollbackContext is { PreviousTlsThumbprint: not null } && _rollbackCertInspector is not null)
+            {
+                string newThumb = options.TlsCertThumbprint.Trim().Replace(" ", "").Replace(":", "");
+                if (!string.IsNullOrWhiteSpace(newThumb)
+                    && !string.Equals(_rollbackContext.PreviousTlsThumbprint, newThumb, StringComparison.OrdinalIgnoreCase))
+                {
+                    string acctToRevoke = _rollbackContext.PreviousServiceSnapshot?.ServiceAccount ?? options.ServiceAccount;
+                    try
+                    {
+                        _rollbackCertInspector.RevokePrivateKeyReadAccessByThumbprint(_rollbackContext.PreviousTlsThumbprint, acctToRevoke);
+                        if (!string.Equals(acctToRevoke, options.ServiceAccount, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _rollbackCertInspector.RevokePrivateKeyReadAccessByThumbprint(_rollbackContext.PreviousTlsThumbprint, options.ServiceAccount);
+                        }
+                    }
+                    catch { }
+                }
+            }
+
             // Apply deferred non-elevated test-mode ACLs once all writes/rollback have finished
             if (!options.DryRun && _rollbackContext is { DeferredNonElevatedAclHardening: true } && !string.IsNullOrWhiteSpace(_rollbackContext.InstallDirectory))
             {

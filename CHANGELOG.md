@@ -2,6 +2,15 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.2.11] - 2026-12-22
+
+### Security & Fixed (Fresh-Install `data\` Planting, Orphan Sealed DB File & Certificate/gMSA Hygiene)
+- **Fresh-Install `data\` Planting Guard (`SetupSteps.cs`):** `FindUnexpectedPreExistingFile` now rejects any pre-existing file inside `data\` (such as planted `db.connstr.dpapi`, `domaingate.db`, or `master.key.dpapi`) or `appsettings.Production.json` on fresh installs (`!isExistingService`), skipping `data\` only during upgrades.
+- **Explicit Placeholder Required for Sealed DB File (`AesGcmSecretProtector.cs`, `InfrastructureServiceCollectionExtensions.cs`):** `DbConnectionStringProtector.ResolveConnectionString` now unseals `data\db.connstr.dpapi` ONLY when `Database:ConnectionString` is explicitly `"__SEALED_DPAPI__"`. When empty and an orphaned file exists, it logs a warning and ignores the file.
+- **HA gMSA Group Target OU (`SetupSteps.cs`):** `ProvisionGmsaStep` passes `-Path $targetOu` (from `AdGroupsTargetOu`) when creating `GmsaAllowedPrincipalsGroup` and warns when left blank (recommending a Tier-0 OU).
+- **Stale Sealed DB Password Cleanup & Rollback Snapshot (`SetupSteps.cs`):** `WriteServerConfigStep` deletes any stale `data\db.connstr.dpapi` when switching away from SQL-auth passwords (e.g., to Integrated Security), and `UpgradeRollbackContext` snapshots and restores `data\db.connstr.dpapi` on failed upgrades.
+- **Old TLS Certificate Key ACL Revocation (`ISetupServices.cs`, `CertificateInspector.cs`, `SetupOrchestrator.cs`):** After a successful upgrade that switches TLS certificates, `SetupOrchestrator` revokes the previous certificate's private-key Read ACL via `RevokePrivateKeyReadAccessByThumbprint`.
+
 ## [2.2.10] - 2026-12-22
 
 ### Security & Fixed (Setup Wizard DC Hardening & QR Window / Credential Provider)

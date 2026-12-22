@@ -18,6 +18,8 @@ public interface ICertificateInspector
     PrivateKeyAclResult GrantPrivateKeyReadAccess(string thumbprint, string serviceAccount, StoreLocation storeLocation = StoreLocation.LocalMachine);
     PrivateKeyAclResult RevokePrivateKeyReadAccess(string keyFilePath, string serviceAccount) =>
         new(true, "No-op private key ACL revocation.");
+    PrivateKeyAclResult RevokePrivateKeyReadAccessByThumbprint(string thumbprint, string serviceAccount, StoreLocation storeLocation = StoreLocation.LocalMachine) =>
+        new(true, "No-op private key ACL revocation by thumbprint.");
 }
 
 public interface ILdapsPreflightTester

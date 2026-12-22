@@ -252,6 +252,32 @@ public sealed class CertificateInspector : ICertificateInspector
             keyFilePath);
     }
 
+    public PrivateKeyAclResult RevokePrivateKeyReadAccessByThumbprint(
+        string thumbprint,
+        string serviceAccount,
+        StoreLocation storeLocation = StoreLocation.LocalMachine)
+    {
+        if (ServiceAccountSidResolver.IsSystemAccount(serviceAccount))
+            return new PrivateKeyAclResult(true, "Service account is SYSTEM; skipping private key ACL revocation.");
+
+        string normalized = thumbprint.Trim().Replace(" ", "").Replace(":", "").ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(normalized))
+            return new PrivateKeyAclResult(true, "Previous certificate thumbprint is empty.");
+
+        using var store = new X509Store(StoreName.My, storeLocation);
+        store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+        var found = store.Certificates.Find(X509FindType.FindByThumbprint, normalized, validOnly: false);
+        if (found.Count == 0)
+            return new PrivateKeyAclResult(true, $"Previous certificate '{normalized}' no longer present in {storeLocation}\\My.");
+
+        using var cert = found[0];
+        string? keyFilePath = TryResolvePrivateKeyFilePath(cert, storeLocation);
+        if (string.IsNullOrWhiteSpace(keyFilePath))
+            return new PrivateKeyAclResult(true, $"No on-disk private key file found for previous certificate '{normalized}'.");
+
+        return RevokePrivateKeyReadAccess(keyFilePath, serviceAccount);
+    }
+
     public static string? TryResolvePrivateKeyFilePath(X509Certificate2 cert, StoreLocation storeLocation = StoreLocation.LocalMachine)
     {
         string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);

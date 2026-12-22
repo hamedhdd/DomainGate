@@ -104,6 +104,9 @@ public sealed class UpgradeRollbackContext : IDisposable
     public bool ServiceConfigModified { get; set; }
     public string? BinaryBackupDirectory { get; set; }
     public string? ConfigBackupPath { get; set; }
+    public string? DbConnStrBackupPath { get; set; }
+    public bool DbConnStrExistedBeforeUpgrade { get; set; }
+    public bool DbConnStrModified { get; set; }
     public string? PreviousTlsThumbprint { get; set; }
     public string? GrantedTlsPrivateKeyPath { get; set; }
     public string? GrantedTlsPrivateKeyAccount { get; set; }
@@ -146,6 +149,21 @@ public sealed class UpgradeRollbackContext : IDisposable
             }
         }
         catch { }
+    }
+
+    public void SnapshotExistingSealedDbConnStr(string sealedPath)
+    {
+        if (!File.Exists(sealedPath))
+        {
+            DbConnStrExistedBeforeUpgrade = false;
+            return;
+        }
+        DbConnStrExistedBeforeUpgrade = true;
+        string backupRoot = BinaryBackupDirectory ?? CreateHardenedBackupRoot();
+        BinaryBackupDirectory = backupRoot;
+        string backupFile = Path.Combine(backupRoot, ".backup-db.connstr.dpapi");
+        File.Copy(sealedPath, backupFile, overwrite: true);
+        DbConnStrBackupPath = backupFile;
     }
 
     /// <summary>
@@ -208,6 +226,28 @@ public sealed class UpgradeRollbackContext : IDisposable
             {
                 allRestored = false;
                 warnings.Add($"Rollback warning: could not restore appsettings.Production.json: {ex.Message}");
+            }
+        }
+
+        if (DbConnStrModified)
+        {
+            string sealedDest = Path.Combine(installDir, "data", DpapiDbConnectionStringSealer.SealedFileName);
+            try
+            {
+                if (DbConnStrExistedBeforeUpgrade && !string.IsNullOrWhiteSpace(DbConnStrBackupPath) && File.Exists(DbConnStrBackupPath))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(sealedDest)!);
+                    File.Copy(DbConnStrBackupPath, sealedDest, overwrite: true);
+                }
+                else if (!DbConnStrExistedBeforeUpgrade && File.Exists(sealedDest))
+                {
+                    File.Delete(sealedDest);
+                }
+            }
+            catch (Exception ex)
+            {
+                allRestored = false;
+                warnings.Add($"Rollback warning: could not restore data\\{DpapiDbConnectionStringSealer.SealedFileName}: {ex.Message}");
             }
         }
 
@@ -360,14 +400,21 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
 
         string hostComputer = Environment.MachineName + "$";
         string haGroup = options.GmsaAllowedPrincipalsGroup?.Trim() ?? string.Empty;
+        string haGroupOu = options.AdGroupsTargetOu?.Trim() ?? string.Empty;
         if (!string.IsNullOrWhiteSpace(haGroup) && !SetupInputValidation.IsSafeAdName(haGroup))
             return new InstallStepResult(StepId, StepName, false, false, $"Invalid gMSA allowed principals group name '{haGroup}'.", []);
+
+        var preWarnings = new List<string>();
+        if (!string.IsNullOrWhiteSpace(haGroup) && string.IsNullOrWhiteSpace(haGroupOu))
+        {
+            preWarnings.Add($"No target OU specified for HA gMSA group '{haGroup}'; it will be created in CN=Users. Place it in a restricted Tier-0 OU (via AdGroupsTargetOu) so only Tier-0 admins can add computers allowed to retrieve the gMSA password.");
+        }
 
         if (options.DryRun)
         {
             string principalDesc = string.IsNullOrWhiteSpace(haGroup) ? $"'{hostComputer}'" : $"dedicated HA group '{haGroup}' (containing '{hostComputer}')";
             return new InstallStepResult(StepId, StepName, true, false,
-                $"[Dry-Run] Would ensure AD gMSA '{gmsaName}' exists, audit PrincipalsAllowedToRetrieveManagedPassword and DNSHostName, authorize {principalDesc}, and run Install-ADServiceAccount.", []);
+                $"[Dry-Run] Would ensure AD gMSA '{gmsaName}' exists, audit PrincipalsAllowedToRetrieveManagedPassword and DNSHostName, authorize {principalDesc}, and run Install-ADServiceAccount.", preWarnings);
         }
 
         string allowLabKdsLiteral = options.AllowLabKdsRootKeyInit ? "$true" : "$false";
@@ -380,12 +427,13 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
             $"$fqdn = {SetupInputValidation.EscapePsSingleQuoted(options.ListenFqdn.Trim())}",
             $"$hostComp = {SetupInputValidation.EscapePsSingleQuoted(hostComputer)}",
             $"$haGroup = {SetupInputValidation.EscapePsSingleQuoted(haGroup)}",
+            $"$targetOu = {SetupInputValidation.EscapePsSingleQuoted(haGroupOu)}",
             $"$allowLabKdsInit = {allowLabKdsLiteral}",
             "$hostObj = Get-ADComputer -Identity $env:COMPUTERNAME -ErrorAction Stop",
             "$targetPrincipal = $hostComp",
             "if ($haGroup) { " +
                 "$grp = Get-ADGroup -Filter \"Name -eq '$haGroup'\" -ErrorAction SilentlyContinue; " +
-                "if (-not $grp) { $grp = New-ADGroup -Name $haGroup -GroupCategory Security -GroupScope Global -Description 'DomainGate Auth Server HA nodes authorized to retrieve gMSA password' -PassThru }; " +
+                "if (-not $grp) { if ($targetOu) { $grp = New-ADGroup -Name $haGroup -Path $targetOu -GroupCategory Security -GroupScope Global -Description 'DomainGate Auth Server HA nodes authorized to retrieve gMSA password' -PassThru } else { $grp = New-ADGroup -Name $haGroup -GroupCategory Security -GroupScope Global -Description 'DomainGate Auth Server HA nodes authorized to retrieve gMSA password' -PassThru } }; " +
                 "$isMember = @(Get-ADGroupMember -Identity $grp -ErrorAction SilentlyContinue | Where-Object { $_.DistinguishedName -eq $hostObj.DistinguishedName }).Count -gt 0; " +
                 "if (-not $isMember) { Add-ADGroupMember -Identity $grp -Members $hostObj -ErrorAction Stop; Write-Output 'DG_NOTE:Added computer account to HA gMSA group; run klist -li 0x3e7 purge or reboot this node before starting the service if Install-ADServiceAccount fails.' }; " +
                 "$targetPrincipal = $grp.SamAccountName " +
@@ -449,7 +497,7 @@ public sealed class ProvisionGmsaStep(IProcessRunner runner) : ISetupStep
                 $"gMSA provisioning failed: {cleanErr} ({tip})", []);
         }
 
-        var gmsaWarnings = new List<string>();
+        var gmsaWarnings = new List<string>(preWarnings);
         foreach (string line in (res.StandardOutput ?? string.Empty).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
             if (line.StartsWith("DG_WARN:", StringComparison.Ordinal))
@@ -582,17 +630,18 @@ public sealed class CopyServerBinariesAndHardenAclStep(
                 "Administrator elevation is required to set folder ownership and harden NTFS permissions on the install directory.", warnings));
         }
 
-        // Fresh-install DLL-planting guard: if no existing service is installed and the target folder already exists
-        // with unexpected files not belonging to the server package (e.g. a pre-planted version.dll), refuse to install.
+        // Fresh-install DLL/data-planting guard: if no existing service is installed and the target folder already exists
+        // with unexpected files (including any pre-planted files inside data\ such as db.connstr.dpapi, domaingate.db,
+        // or master.key.dpapi, or non-package DLLs like version.dll), refuse to install.
         bool isExistingService = (rollbackContext?.ServiceWasStoppedForUpgrade == true)
             || (_serviceLifecycle is not null && _serviceLifecycle.ServiceExists(options.ServiceName));
         if (!isExistingService && Directory.Exists(options.InstallDirectory))
         {
-            string? unexpected = FindUnexpectedPreExistingFile(options.InstallDirectory, options.ServerSourceDirectory);
+            string? unexpected = FindUnexpectedPreExistingFile(options.InstallDirectory, options.ServerSourceDirectory, isFreshInstall: true);
             if (unexpected is not null)
             {
                 return Task.FromResult(new InstallStepResult(StepId, StepName, false, false,
-                    $"Refusing fresh install into existing folder '{options.InstallDirectory}' because it contains unexpected pre-existing file '{unexpected}' not in the server package. Remove or empty the folder (or use the default under %ProgramFiles%\\DomainGate\\Server) to prevent DLL hijacking.", warnings));
+                    $"Refusing fresh install into existing folder '{options.InstallDirectory}' because it contains unexpected pre-existing file '{unexpected}' not in the server package. Remove or empty the folder (or use the default under %ProgramFiles%\\DomainGate\\Server) to prevent DLL/data planting.", warnings));
             }
         }
 
@@ -650,7 +699,7 @@ public sealed class CopyServerBinariesAndHardenAclStep(
             $"Installed server binaries to '{options.InstallDirectory}' with protected NTFS ACLs on both install root (ReadAndExecute) and data\\ (Modify).", warnings));
     }
 
-    internal static string? FindUnexpectedPreExistingFile(string installDir, string sourceDir)
+    internal static string? FindUnexpectedPreExistingFile(string installDir, string sourceDir, bool isFreshInstall = true)
     {
         var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string srcFile in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
@@ -661,11 +710,16 @@ public sealed class CopyServerBinariesAndHardenAclStep(
         foreach (string existing in Directory.EnumerateFiles(installDir, "*", SearchOption.AllDirectories))
         {
             string rel = Path.GetRelativePath(installDir, existing);
-            if (rel.Equals("appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (rel.StartsWith("data" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                || rel.StartsWith("data/", StringComparison.OrdinalIgnoreCase))
-                continue;
+            // Only skip data\ and appsettings.Production.json during upgrades; on a fresh install,
+            // pre-planted files in data\ (e.g. db.connstr.dpapi, domaingate.db, master.key.dpapi) MUST be refused.
+            if (!isFreshInstall)
+            {
+                if (rel.Equals("appsettings.Production.json", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (rel.StartsWith("data" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                    || rel.StartsWith("data/", StringComparison.OrdinalIgnoreCase))
+                    continue;
+            }
             if (!allowed.Contains(rel))
                 return rel;
         }
@@ -843,10 +897,26 @@ public sealed class WriteServerConfigStep(
         }
 
         Directory.CreateDirectory(options.InstallDirectory);
+        string dataDir = Path.Combine(options.InstallDirectory, "data");
+        string sealedDbPath = Path.Combine(dataDir, DpapiDbConnectionStringSealer.SealedFileName);
         if (sealDbConnStr)
         {
-            string dataDir = Path.Combine(options.InstallDirectory, "data");
+            if (rollbackContext is not null)
+            {
+                rollbackContext.SnapshotExistingSealedDbConnStr(sealedDbPath);
+                rollbackContext.DbConnStrModified = true;
+            }
             DpapiDbConnectionStringSealer.SealAndVerify(dataDir, options.DatabaseConnectionString);
+        }
+        else if (File.Exists(sealedDbPath))
+        {
+            // Connection string no longer carries a SQL password (e.g. switched to Integrated Security) — remove stale sealed password file.
+            if (rollbackContext is not null)
+            {
+                rollbackContext.SnapshotExistingSealedDbConnStr(sealedDbPath);
+                rollbackContext.DbConnStrModified = true;
+            }
+            File.Delete(sealedDbPath);
         }
         if (rollbackContext is not null)
         {

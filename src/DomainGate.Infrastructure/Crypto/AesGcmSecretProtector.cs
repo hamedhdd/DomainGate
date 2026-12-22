@@ -134,12 +134,12 @@ public static class DbConnectionStringProtector
     public const string SealedFileName = "db.connstr.dpapi";
     private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("DomainGate.DbConnectionString.v1");
 
-    public static string? ResolveConnectionString(string? configuredConnectionString, string dataDirectory)
+    public static string? ResolveConnectionString(string? configuredConnectionString, string dataDirectory, Action<string>? onWarning = null)
     {
         bool isPlaceholder = string.Equals(configuredConnectionString?.Trim(), SealedPlaceholder, StringComparison.Ordinal);
         string sealedPath = Path.Combine(dataDirectory, SealedFileName);
 
-        if (isPlaceholder || (string.IsNullOrWhiteSpace(configuredConnectionString) && File.Exists(sealedPath)))
+        if (isPlaceholder)
         {
             if (!OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException("DPAPI-sealed database connection string (db.connstr.dpapi) requires Windows.");
@@ -156,6 +156,11 @@ public static class DbConnectionStringProtector
             {
                 CryptographicOperations.ZeroMemory(plainBytes);
             }
+        }
+
+        if (string.IsNullOrWhiteSpace(configuredConnectionString) && File.Exists(sealedPath))
+        {
+            onWarning?.Invoke($"Ignoring orphaned '{sealedPath}' because Database:ConnectionString is empty (expected '{SealedPlaceholder}' to use the DPAPI-sealed file).");
         }
 
         return configuredConnectionString;

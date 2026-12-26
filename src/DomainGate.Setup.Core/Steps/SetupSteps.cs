@@ -1397,6 +1397,11 @@ public sealed class PostInstallHealthCheckStep(
             }
             catch (Exception ex)
             {
+                if (ContainsAuthenticationException(ex))
+                {
+                    return new InstallStepResult(StepId, StepName, false, false,
+                        $"TLS certificate validation failed at '{healthUrl}': {ex.Message} (Ensure TLS certificate is trusted by LocalMachine\\Root and SAN matches '{options.ListenFqdn}').", []);
+                }
                 lastErr = ex.Message;
             }
 
@@ -1415,5 +1420,23 @@ public sealed class PostInstallHealthCheckStep(
 
         return new InstallStepResult(StepId, StepName, false, false,
             $"Health check timed out after {timeoutSec}s at '{healthUrl}': {lastErr} (Ensure TLS certificate is trusted by LocalMachine\\Root and SAN matches '{options.ListenFqdn}').", []);
+    }
+
+    private static bool ContainsAuthenticationException(Exception ex)
+    {
+        for (Exception? cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is System.Security.Authentication.AuthenticationException)
+                return true;
+            if (cur is AggregateException agg)
+            {
+                foreach (var inner in agg.InnerExceptions)
+                {
+                    if (ContainsAuthenticationException(inner))
+                        return true;
+                }
+            }
+        }
+        return false;
     }
 }

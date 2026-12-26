@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.11] - 2026-12-26
+
+### Fixed
+- **Immediate Fail-Fast on TLS Certificate Errors in Health Check (`SetupSteps.cs`, `Install-DomainGateDC.ps1`):** Because Kestrel only opens port `8443` after database initialization completes, a TLS handshake error (`AuthenticationException` / `WebExceptionStatus.TrustFailure`) means the server is up and the certificate is untrusted or mismatched. Both the C# Setup Wizard and `Install-DomainGateDC.ps1` now fail immediately with the certificate trust/SAN guidance instead of waiting out the full 240s deadline.
+
 ## [2.3.10] - 2026-12-26
 
 ### Fixed & Changed

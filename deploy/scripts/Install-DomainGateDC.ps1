@@ -825,6 +825,14 @@ if ($DryRun) {
                     if ($hr.status -eq 'healthy') { $healthOk = $true; break }
                     $lastHealthErr = "Health endpoint responded without 'healthy' status."
                 } catch {
+                    $curEx = $_.Exception
+                    while ($null -ne $curEx) {
+                        if ($curEx -is [System.Security.Authentication.AuthenticationException] -or
+                            ($curEx -is [System.Net.WebException] -and $curEx.Status -eq [System.Net.WebExceptionStatus]::TrustFailure)) {
+                            throw "Post-upgrade HTTPS TLS validation failed at '$healthUrl': $($_.Exception.Message) (Ensure TLS certificate is trusted by LocalMachine\Root and SAN matches '$ListenFqdn')."
+                        }
+                        $curEx = $curEx.InnerException
+                    }
                     $lastHealthErr = $_.Exception.Message
                 }
                 $svcState = Get-Service -Name 'DomainGateAuthServer' -ErrorAction SilentlyContinue

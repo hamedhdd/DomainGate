@@ -1425,6 +1425,43 @@ public sealed class SetupEngineTests : IDisposable
         Assert.True(sw.Elapsed >= TimeSpan.FromMilliseconds(120), $"Expected poll delay after non-healthy responses too, elapsed={sw.Elapsed}");
     }
 
+    [Fact]
+    public async Task PostInstallHealthCheckStep_FailsImmediately_OnTlsAuthenticationException()
+    {
+        var lifecycle = new FakeServiceLifecycle(exists: true, running: true);
+        int probes = 0;
+        var step = new PostInstallHealthCheckStep(
+            lifecycle,
+            httpGetAsync: (_, _) =>
+            {
+                probes++;
+                throw new HttpRequestException(
+                    "The SSL connection could not be established, see inner exception.",
+                    new System.Security.Authentication.AuthenticationException("The remote certificate is invalid because of errors in the certificate chain: UntrustedRoot"));
+            },
+            pollInterval: TimeSpan.FromSeconds(5));
+
+        var opts = new WizardInstallOptions
+        {
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            ServiceName = "DomainGateAuthServer",
+            InstallWindowsService = true,
+            RunPostInstallHealthCheck = true,
+            HealthCheckTimeoutSeconds = 240
+        };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var res = await step.ExecuteAsync(opts);
+        sw.Stop();
+
+        Assert.False(res.Succeeded);
+        Assert.Equal(1, probes);
+        Assert.Contains("TLS certificate validation failed", res.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("LocalMachine\\Root", res.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected immediate fail-fast on TLS AuthenticationException, took {sw.Elapsed}");
+    }
+
     private sealed class ConditionalFailProcessRunner(Func<IReadOnlyList<string>, int> exitCodeFor) : IProcessRunner
     {
         public List<(string FileName, IReadOnlyList<string> Args)> Invocations { get; } = [];

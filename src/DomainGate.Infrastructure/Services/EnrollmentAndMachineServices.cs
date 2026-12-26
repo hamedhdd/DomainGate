@@ -616,6 +616,22 @@ public sealed class EnrollmentService
 
 public sealed class MachineRegistrationService
 {
+    private static readonly System.Text.RegularExpressions.Regex AgentVersionRegex = new(
+        @"^[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.\-]+)?$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(100));
+
+    // SECURITY: X-DomainGate-Agent-Version is self-reported by the endpoint and NOT covered by the
+    // HMAC request signature. Treat it as strictly informational dashboard telemetry — it must NEVER
+    // be used to allow, deny, or weaken any authentication, authorization, or policy decision.
+    private static string? SanitizeAgentVersion(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim();
+        if (trimmed.Length > 32) return null;
+        return AgentVersionRegex.IsMatch(trimmed) ? trimmed : null;
+    }
+
     private readonly IMachineRepository _machines;
     private readonly IPasswordHasher _hasher;
     private readonly ITokenHasher _tokenHasher;
@@ -713,16 +729,6 @@ public sealed class MachineRegistrationService
         string? agentVersion = null,
         CancellationToken ct = default)
     {
-        static string? SanitizeAgentVersion(string? raw)
-        {
-            if (string.IsNullOrWhiteSpace(raw)) return null;
-            string trimmed = raw.Trim();
-            if (trimmed.Length > 32) return null;
-            return System.Text.RegularExpressions.Regex.IsMatch(trimmed, @"^[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.\-]+)?$")
-                ? trimmed
-                : null;
-        }
-
         string? validAgentVersion = SanitizeAgentVersion(agentVersion);
 
         // Path 1: mTLS AD CS Client Certificate

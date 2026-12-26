@@ -126,4 +126,30 @@ public sealed class SecurityCryptoTests
         Assert.DoesNotContain("\r", clean);
         Assert.DoesNotContain("\n", clean);
     }
+
+    [Theory]
+    [InlineData("1.0.0", "2.3.5", true)]
+    [InlineData("2.3.4", "2.3.5", true)]
+    [InlineData("2.3.5", "2.3.5", false)]
+    [InlineData("2.3.5.0", "2.3.5", false)]
+    [InlineData("2.4.0", "2.3.5", false)]          // newer agent than server is never outdated
+    [InlineData("2.4.0-beta.1", "2.4.0", false)]   // prerelease suffix ignored
+    [InlineData("2.4.0", "2.4.0-beta.1", false)]   // prerelease suffix ignored
+    [InlineData("2.3.4", "2.3.4", false)]          // MinimumAgentVersion pin respected
+    [InlineData(null, "2.3.5", true)]
+    [InlineData("invalid", "2.3.5", true)]
+    public void DomainGateVersion_IsAgentOutdated_ComparesNumericallyAndIgnoresSuffixes(
+        string? agentVersion, string minimumVersion, bool expectedOutdated)
+    {
+        Assert.Equal(expectedOutdated, DomainGateVersion.IsAgentOutdated(agentVersion, minimumVersion));
+    }
+
+    [Fact]
+    public void DomainGateVersion_ResolveMinimumAgentVersion_UsesValidConfigOrFallsBackToCurrent()
+    {
+        Assert.Equal("2.3.4", DomainGateVersion.ResolveMinimumAgentVersion("2.3.4"));
+        Assert.Equal(DomainGateVersion.Current, DomainGateVersion.ResolveMinimumAgentVersion(null));
+        Assert.Equal(DomainGateVersion.Current, DomainGateVersion.ResolveMinimumAgentVersion(""));
+        Assert.Equal(DomainGateVersion.Current, DomainGateVersion.ResolveMinimumAgentVersion("not-a-version"));
+    }
 }

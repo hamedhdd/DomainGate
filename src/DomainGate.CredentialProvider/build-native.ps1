@@ -19,9 +19,12 @@ if (-not (Test-Path $vcvars)) {
 $cpDir = Join-Path $repoRoot "src\DomainGate.CredentialProvider"
 $harnessDir = Join-Path $repoRoot "tests\DomainGate.CpTestHarness"
 
-# Read single-source version from Directory.Build.props for DLL VERSIONINFO resource (strip any -prerelease suffix)
+# Read single-source version from Directory.Build.props:
+# - Full SemVer string ($rawVer, e.g. 2.4.0-beta.1) is passed to /DDG_AGENT_VER_STR for X-DomainGate-Agent-Version.
+# - Numeric prefix ($verStr, e.g. 2.4.0) is used for Win32 VERSIONINFO rc.exe resource fields.
 [xml]$propsXml = Get-Content (Join-Path $repoRoot "Directory.Build.props")
-$verStr = ($propsXml.Project.PropertyGroup.Version.Trim() -split '-')[0]
+$rawVer   = $propsXml.Project.PropertyGroup.Version.Trim()
+$verStr   = ($rawVer -split '-')[0]
 $verParts = $verStr.Split('.')
 $verMajor = if ($verParts.Length -ge 1) { [int]$verParts[0] } else { 2 }
 $verMinor = if ($verParts.Length -ge 2) { [int]$verParts[1] } else { 0 }
@@ -56,11 +59,11 @@ rc.exe /nologo /D DG_VER_MAJOR=$verMajor /D DG_VER_MINOR=$verMinor /D DG_VER_PAT
 if errorlevel 1 exit /b 1
 
 echo [1/3] Building PRODUCTION DomainGateCP.dll (zero test hooks)...
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDG_AGENT_VER_STR=\"$verStr\" $optFlag /Fo"$outDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$dllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDG_AGENT_VER_STR=\"$rawVer\" $optFlag /Fo"$outDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$dllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
 if errorlevel 1 exit /b 1
 
 echo [2/3] Building TEST-ONLY DomainGateCP.Test.dll (with DOMAINGATE_ENABLE_TEST_HOOKS)...
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDOMAINGATE_ENABLE_TEST_HOOKS /DDG_AGENT_VER_STR=\"$verStr\" $optFlag /Fo"$testDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$testDllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDOMAINGATE_ENABLE_TEST_HOOKS /DDG_AGENT_VER_STR=\"$rawVer\" $optFlag /Fo"$testDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$testDllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
 if errorlevel 1 exit /b 1
 
 echo [3/3] Building DomainGate.CpTestHarness.exe...

@@ -2266,5 +2266,32 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             var row = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == mach.MachineId);
             Assert.Equal(currentVer, row.AgentVersion);
         }
+
+        // Verify /api/v1/admin/machines and /dashboard: old (1.0.0) is outdated, current & newer (9.9.9) are NOT outdated
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            await machSvc.RegisterOrRotateMachineAsync("CORP", "VER-OLD-01"); // stays at default 1.0.0
+            var newer = await machSvc.RegisterOrRotateMachineAsync("CORP", "VER-NEWER-01");
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var newerRow = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == newer.MachineId);
+            newerRow.AgentVersion = "9.9.9";
+            await db.SaveChangesAsync();
+        }
+
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+        var machines = await _client.GetFromJsonAsync<JsonElement[]>("/api/v1/admin/machines");
+        Assert.NotNull(machines);
+
+        var oldEntry = machines!.First(m => m.GetProperty("machineName").GetString() == "VER-OLD-01");
+        var curEntry = machines!.First(m => m.GetProperty("machineName").GetString() == "VER-CHECK-01");
+        var newEntry = machines!.First(m => m.GetProperty("machineName").GetString() == "VER-NEWER-01");
+
+        Assert.Equal("1.0.0", oldEntry.GetProperty("agentVersion").GetString());
+        Assert.True(oldEntry.GetProperty("isAgentOutdated").GetBoolean());
+        Assert.Equal(currentVer, curEntry.GetProperty("agentVersion").GetString());
+        Assert.False(curEntry.GetProperty("isAgentOutdated").GetBoolean());
+        Assert.Equal("9.9.9", newEntry.GetProperty("agentVersion").GetString());
+        Assert.False(newEntry.GetProperty("isAgentOutdated").GetBoolean());
     }
 }

@@ -22,4 +22,57 @@ public static class DomainGateVersion
         var ver = asm.GetName().Version;
         return ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "2.2.0";
     }
+
+    /// <summary>
+    /// Resolves the minimum expected endpoint agent version from optional configuration
+    /// (DomainGate:MinimumAgentVersion), falling back to the running server version.
+    /// </summary>
+    public static string ResolveMinimumAgentVersion(string? configuredMinimum)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredMinimum))
+        {
+            string trimmed = configuredMinimum.Trim();
+            if (TryParseNumericVersion(trimmed, out _))
+                return trimmed;
+        }
+        return Current;
+    }
+
+    /// <summary>
+    /// Compares a self-reported endpoint agent version against a minimum expected version using numeric
+    /// Version comparison (ignoring any -prerelease or +build suffix). Flags an endpoint as outdated
+    /// ONLY when its version is strictly lower than minimumVersion (or missing/unparseable).
+    /// Newer agents and equal versions are never flagged as outdated.
+    /// </summary>
+    public static bool IsAgentOutdated(string? agentVersion, string minimumVersion)
+    {
+        if (!TryParseNumericVersion(minimumVersion, out var minVer))
+            return false;
+        if (!TryParseNumericVersion(agentVersion, out var curVer))
+            return true;
+        return curVer < minVer;
+    }
+
+    public static bool TryParseNumericVersion(string? raw, out Version normalized)
+    {
+        normalized = new Version(0, 0, 0, 0);
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        string s = raw.Trim();
+        int dash = s.IndexOf('-');
+        if (dash >= 0) s = s[..dash];
+        int plus = s.IndexOf('+');
+        if (plus >= 0) s = s[..plus];
+
+        if (!Version.TryParse(s, out var parsed))
+            return false;
+
+        normalized = new Version(
+            parsed.Major,
+            parsed.Minor,
+            Math.Max(0, parsed.Build),
+            Math.Max(0, parsed.Revision));
+        return true;
+    }
 }

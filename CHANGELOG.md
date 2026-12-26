@@ -2,6 +2,18 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.5] - 2026-12-26
+
+### Fixed & Changed
+- **Numeric Agent Version Comparison & `DomainGate:MinimumAgentVersion` (`DomainGateVersion.cs`, `AdminRoutes.cs`, `appsettings.json`):**
+  - Replaced exact string inequality in `/api/v1/admin/dashboard` and `/api/v1/admin/machines` with `DomainGateVersion.IsAgentOutdated(agentVersion, minimumVersion)` using numeric `Version.TryParse` (stripping any `-prerelease` / `+build` suffix), so agents that are equal to or newer than the server/minimum are never flagged as outdated.
+  - Added optional `DomainGate:MinimumAgentVersion` setting (defaults to the running server version when blank) so server-only patches do not force-flag all workstations as outdated.
+- **Full Prerelease Version in Native Header & Safe C++ Fallback (`build-native.ps1`, `AuthHttpClient.cpp`):**
+  - Kept numeric `Major.Minor.Patch.0` for Win32 `rc.exe` `VERSIONINFO`, while passing the full raw SemVer string (`$rawVer`, including `-beta` suffixes) to `/DDG_AGENT_VER_STR`.
+  - Moved `DG_AGENT_VER_STR` macros and `kAgentVersionW`/`kUserAgentW` constants to the top of `AuthHttpClient.cpp` and changed the non-script fallback from a stale hardcoded version to `"0.0.0-dev"`.
+- **Compiled Static Regex & Security Annotation (`EnrollmentAndMachineServices.cs`):**
+  - Replaced per-request `Regex.IsMatch` with a compiled `static readonly Regex` with a `100ms` timeout, and documented that `X-DomainGate-Agent-Version` is self-reported, unsigned telemetry that must never be used for allow/deny decisions.
+
 ## [2.3.4] - 2026-12-26
 
 ### Fixed

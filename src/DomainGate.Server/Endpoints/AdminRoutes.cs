@@ -383,6 +383,7 @@ public static class AdminRoutes
             IPkinitCertificateIssuer pkinit,
             DomainGateDbContext db,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            IConfiguration config,
             CancellationToken ct) =>
         {
             var now = DateTimeOffset.UtcNow;
@@ -426,16 +427,17 @@ public static class AdminRoutes
                     remainingSeconds = Math.Max(1, (int)Math.Ceiling((a.LockoutUntilUtc!.Value - now).TotalSeconds))
                 });
 
-            var expectedAgentVer = DomainGate.Core.DomainGateVersion.Current;
+            var serverVer = DomainGate.Core.DomainGateVersion.Current;
+            var expectedAgentVer = DomainGate.Core.DomainGateVersion.ResolveMinimumAgentVersion(config["DomainGate:MinimumAgentVersion"]);
             int outdatedMachinesCount = allMachines.Count(m =>
                 m.IsActive && m.ApprovalStatus == "Approved" &&
-                !string.Equals(m.AgentVersion, expectedAgentVer, StringComparison.OrdinalIgnoreCase));
+                DomainGate.Core.DomainGateVersion.IsAgentOutdated(m.AgentVersion, expectedAgentVer));
 
             return Results.Ok(new
             {
                 systemHealth = new
                 {
-                    serverVersion = expectedAgentVer,
+                    serverVersion = serverVer,
                     databaseProvider = DatabaseSchemaUpgrader.DetectProvider(db).ToString(),
                     schemaStatus = "Verified",
                     adMode = adOptions.Mode,
@@ -698,6 +700,7 @@ public static class AdminRoutes
             int? pageSize,
             HttpContext http,
             IMachineRepository machines,
+            IConfiguration config,
             CancellationToken ct) =>
         {
             var list = await machines.ListAllAsync(ct);
@@ -730,7 +733,7 @@ public static class AdminRoutes
                 int ps = Math.Clamp(pageSize ?? 25, 1, 200);
                 materialized = materialized.Skip((p - 1) * ps).Take(ps).ToList();
             }
-            string expectedAgent = DomainGate.Core.DomainGateVersion.Current;
+            string expectedAgent = DomainGate.Core.DomainGateVersion.ResolveMinimumAgentVersion(config["DomainGate:MinimumAgentVersion"]);
             return Results.Ok(materialized.Select(m => new
             {
                 m.Id,
@@ -744,7 +747,7 @@ public static class AdminRoutes
                 m.QuarantineReason,
                 m.EnrollmentRequestedFromIp,
                 m.AgentVersion,
-                isAgentOutdated = m.IsActive && m.ApprovalStatus == "Approved" && !string.Equals(m.AgentVersion, expectedAgent, StringComparison.OrdinalIgnoreCase),
+                isAgentOutdated = m.IsActive && m.ApprovalStatus == "Approved" && DomainGate.Core.DomainGateVersion.IsAgentOutdated(m.AgentVersion, expectedAgent),
                 m.CreatedAtUtc,
                 m.LastSeenAtUtc
             }));

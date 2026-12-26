@@ -5,9 +5,18 @@
 #include <chrono>
 #include <vector>
 
+#ifndef DG_AGENT_VER_STR
+#define DG_AGENT_VER_STR "0.0.0-dev"
+#endif
+#define DG_WIDE2(x) L##x
+#define DG_WIDE(x) DG_WIDE2(x)
+
 namespace DomainGate {
 
 namespace {
+
+constexpr const wchar_t* kAgentVersionW = DG_WIDE(DG_AGENT_VER_STR);
+constexpr const wchar_t* kUserAgentW = L"DomainGateCP/" DG_WIDE(DG_AGENT_VER_STR);
 
 std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -364,14 +373,6 @@ bool AuthHttpClient::SendJsonRequestToUrl(
             return false;
 #endif
         }
-
-#ifndef DG_AGENT_VER_STR
-#define DG_AGENT_VER_STR "2.3.4"
-#endif
-#define DG_WIDE2(x) L##x
-#define DG_WIDE(x) DG_WIDE2(x)
-static constexpr const wchar_t* kAgentVersionW = DG_WIDE(DG_AGENT_VER_STR);
-static constexpr const wchar_t* kUserAgentW = L"DomainGateCP/" DG_WIDE(DG_AGENT_VER_STR);
 
         HINTERNET hSession = WinHttpOpen(kUserAgentW, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) {

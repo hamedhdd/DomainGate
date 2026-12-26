@@ -512,20 +512,24 @@ a {
 }
 
 .meter-fill {
+  width: 0;
   height: 100%;
   background-color: var(--accent);
-  transition: transform 240ms var(--ease);
-  transform-origin: left center;
+  transition: width 240ms var(--ease);
 }
 
 .meter-fill-ok {
+  width: 0;
   height: 100%;
   background-color: var(--ok);
+  transition: width 240ms var(--ease);
 }
 
 .meter-fill-err {
+  width: 0;
   height: 100%;
   background-color: var(--err);
+  transition: width 240ms var(--ease);
 }
 
 /* Asymmetric Split Grid */
@@ -1185,6 +1189,50 @@ tr.row-security-alert td {
   background-color: var(--err-bg);
 }
 
+/* CSP-safe layout and spacing utilities (zero inline style attributes) */
+.brand-row-flush {
+  padding: 0;
+}
+
+.session-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ad-results-wrap {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  margin-bottom: 16px;
+}
+
+.toolbar-search {
+  width: 220px;
+}
+
+.code-confirm-input {
+  max-width: 140px;
+}
+
+.mt-12 {
+  margin-top: 12px;
+}
+
+.mt-16 {
+  margin-top: 16px;
+}
+
+.mb-12 {
+  margin: 0 0 12px 0;
+}
+
+.mb-16 {
+  margin-bottom: 16px;
+}
+
 @media (max-width: 960px) {
   .health-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1213,5 +1261,12 @@ tr.row-security-alert td {
   .login-shell {
     grid-template-columns: 1fr;
     max-width: 420px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
   }
 }

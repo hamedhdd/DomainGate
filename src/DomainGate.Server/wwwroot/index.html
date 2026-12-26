@@ -11,7 +11,7 @@
     <div class="login-shell">
       <div class="login-aside">
         <div>
-          <div class="brand-row" style="padding: 0;">
+          <div class="brand-row brand-row-flush">
             <span class="brand-mark" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             </span>
@@ -127,7 +127,7 @@
     </aside>
 
     <main class="main-content">
-      <div id="sessionExpiryBanner" class="banner banner-err hidden" role="alert" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+      <div id="sessionExpiryBanner" class="banner banner-err session-banner hidden" role="alert">
         <span id="sessionExpiryText">Your console session will expire due to inactivity in less than 2 minutes.</span>
         <button id="staySignedInBtn" class="btn btn-sm btn-primary" type="button">Stay signed in</button>
       </div>
@@ -168,13 +168,13 @@
           <div class="stat-card">
             <div class="stat-label">Enrolled users</div>
             <div class="stat-value" id="metricEnrolled">0</div>
-            <div class="meter-track" aria-hidden="true"><div id="metricEnrollBarFill" class="meter-fill" style="width: 0%;"></div></div>
+            <div class="meter-track" aria-hidden="true"><div id="metricEnrollBarFill" class="meter-fill"></div></div>
             <div class="stat-meta" id="metricTotalUsers">0 total tracked</div>
           </div>
           <div class="stat-card">
             <div class="stat-label">MFA checks (24h)</div>
             <div class="stat-value" id="metricAuthTotal">0</div>
-            <div class="meter-track" aria-hidden="true"><div id="metricAuthOkBar" class="meter-fill-ok" style="width: 0%;"></div><div id="metricAuthFailBar" class="meter-fill-err" style="width: 0%;"></div></div>
+            <div class="meter-track" aria-hidden="true"><div id="metricAuthOkBar" class="meter-fill-ok"></div><div id="metricAuthFailBar" class="meter-fill-err"></div></div>
             <div class="stat-meta" id="metricAuthSplit">0 succeeded, 0 failed</div>
           </div>
           <div class="stat-card">
@@ -286,7 +286,7 @@
             <span class="stat-meta" id="adDirectoryBadge">Managed domain</span>
           </div>
           <div class="panel-body">
-            <form id="adUserSearchForm" class="form-grid" style="margin-bottom: 16px;">
+            <form id="adUserSearchForm" class="form-grid mb-16">
               <div class="field">
                 <label for="adDomainReadonly">Active Directory domain (read-only)</label>
                 <input id="adDomainReadonly" class="input mono" type="text" readonly>
@@ -299,7 +299,7 @@
                 <button id="adUserSearchBtn" class="btn btn-primary" type="submit">Query AD</button>
               </div>
             </form>
-            <div class="table-wrap" style="max-height: 240px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-control); margin-bottom: 16px;">
+            <div class="table-wrap ad-results-wrap">
               <table>
                 <thead>
                   <tr>
@@ -335,7 +335,7 @@
                 <button class="btn btn-primary" type="submit">Enable 2FA for user</button>
               </div>
             </form>
-            <p class="stat-meta" style="margin-top: 12px;">To allow first-time QR enrollment on the Windows/RDP logon screen, enable the policy opt-in and issue a time-limited one-time invite code for the user below.</p>
+            <p class="stat-meta mt-12">To allow first-time QR enrollment on the Windows/RDP logon screen, enable the policy opt-in and issue a time-limited one-time invite code for the user below.</p>
             <div id="enrollmentResult" class="result-box hidden"></div>
           </div>
         </div>
@@ -370,7 +370,7 @@
           </div>
           <div class="toolbar-row">
             <div class="toolbar-group">
-              <input id="usersSearchInput" class="input" type="text" placeholder="Search users" style="width:220px;">
+              <input id="usersSearchInput" class="input toolbar-search" type="text" placeholder="Search users">
               <select id="usersQuickFilter" class="select">
                 <option value="">All users</option>
                 <option value="not-enrolled">Not enrolled</option>
@@ -506,7 +506,7 @@
                 <button class="btn" type="submit">Evaluate policy</button>
               </div>
             </form>
-            <div id="testPolicyResult" class="result-box hidden" style="margin-top:12px;"></div>
+            <div id="testPolicyResult" class="result-box mt-12 hidden"></div>
           </div>
         </div>
 
@@ -550,7 +550,7 @@
             <span class="stat-meta">Recommended: AD computer auto-enrollment with admin approval</span>
           </div>
           <div class="panel-body">
-            <p class="stat-meta" style="margin: 0 0 12px 0;">
+            <p class="stat-meta mb-12">
               For domain-joined workstations, enable <span class="mono">DomainGate:EnableMachineAutoEnroll</span> and run
               <span class="mono">Request-DomainGateAutoEnrollment</span> as <span class="mono">SYSTEM</span> so each machine authenticates with its AD computer account and receives keys automatically after approval below.
             </p>
@@ -584,7 +584,7 @@
           </div>
           <div class="toolbar-row">
             <div class="toolbar-group">
-              <input id="machinesSearchInput" class="input" type="text" placeholder="Search endpoints" style="width:220px;">
+              <input id="machinesSearchInput" class="input toolbar-search" type="text" placeholder="Search endpoints">
               <select id="machinesQuickFilter" class="select">
                 <option value="">All endpoints</option>
                 <option value="quarantined">Quarantined</option>
@@ -818,7 +818,7 @@
       <div id="secretModalConfirmRow" class="field hidden">
         <label for="secretModalConfirmCode">Enter 6-digit code from authenticator to confirm</label>
         <div class="row-actions">
-          <input id="secretModalConfirmCode" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="000000" style="max-width: 140px;">
+          <input id="secretModalConfirmCode" class="input mono code-confirm-input" type="text" inputmode="numeric" maxlength="6" placeholder="000000">
           <button id="secretModalConfirmBtn" class="btn btn-primary" type="button">Confirm TOTP</button>
         </div>
       </div>

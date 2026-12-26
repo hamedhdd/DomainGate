@@ -2205,4 +2205,22 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync("/api/v1/admin/users")).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await clientB.GetAsync("/api/v1/admin/users")).StatusCode);
     }
+
+    [Theory]
+    [InlineData("/")]
+    [InlineData("/companion.html")]
+    [InlineData("/self-service.html")]
+    public async Task StaticHtmlPages_HaveStrictStyleCsp_AndZeroInlineStyleAttributes(string path)
+    {
+        var resp = await _client.GetAsync(path);
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        Assert.True(resp.Headers.TryGetValues("Content-Security-Policy", out var cspValues));
+        string csp = string.Join("; ", cspValues);
+        Assert.Contains("style-src 'self'", csp);
+        Assert.DoesNotContain("unsafe-inline", csp, StringComparison.OrdinalIgnoreCase);
+
+        string html = await resp.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("style=", html, StringComparison.OrdinalIgnoreCase);
+    }
 }

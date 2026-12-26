@@ -2,6 +2,21 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.2] - 2026-12-26
+
+### Fixed
+- **Strict CSP Inline-Style Compliance (`index.html`, `companion.html`, `self-service.html`, `app.css`):**
+  - Removed all 16 inline `style="..."` attributes across all static HTML pages that were silently blocked by `Content-Security-Policy: style-src 'self'` (including the AD search results scroll container `.ad-results-wrap`, `.session-banner`, `.toolbar-search`, `.code-confirm-input`, `.brand-row-flush`, and spacing utilities `.mt-12`/`.mt-16`/`.mb-12`/`.mb-16`). Kept the strict CSP without `'unsafe-inline'`.
+  - Added an automated server test (`StaticHtmlPages_HaveStrictStyleCsp_AndZeroInlineStyleAttributes`) enforcing zero inline `style=` attributes across `/`, `/companion.html`, and `/self-service.html`.
+- **Overview 24h Verification Meter Math & Animation (`admin.js`, `app.css`):**
+  - Computed `authFailPct` directly from `m.authFailed24h / authTotal` instead of `100 - authOkPct`, so non-success/non-failure audit outcomes no longer inflate the red failure segment.
+  - Changed `.meter-fill`, `.meter-fill-ok`, and `.meter-fill-err` transitions from `transform` to `width 240ms var(--ease)` (with `width: 0` default) so meter bars animate smoothly.
+  - Removed obsolete pre-v2.3.1 fallback field names (`recentPush`, `activeLockouts`, `pendingMachines`, `lk.type`, `remainingMinutes`) from `loadDashboard()`.
+- **Accessibility Reduced Motion (`app.css`):**
+  - Added `@media (prefers-reduced-motion: reduce)` to disable modal, drawer, and meter animations for users requesting reduced motion.
+- **Prerelease-Safe MSBuild Versions (`Directory.Build.props`):**
+  - Derived `AssemblyVersion` and `FileVersion` from `$(Version.Split('-')[0]).0` so prerelease versions (e.g., `2.4.0-beta.1`) build cleanly while preserving the full SemVer string in `InformationalVersion`.
+
 ## [2.3.1] - 2026-12-26
 
 ### Fixed

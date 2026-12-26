@@ -513,14 +513,14 @@
       if (enrollBar) enrollBar.style.width = `${enrollPct}%`;
 
       const authTotal = Number(m.authTotal24h ?? 0);
-      const authOkPct = authTotal > 0 ? Math.round((Number(m.authSucceeded24h ?? 0) / authTotal) * 100) : 0;
-      const authFailPct = authTotal > 0 ? Math.max(0, 100 - authOkPct) : 0;
+      const authOkPct = authTotal > 0 ? Math.min(100, Math.round((Number(m.authSucceeded24h ?? 0) / authTotal) * 100)) : 0;
+      const authFailPct = authTotal > 0 ? Math.min(100 - authOkPct, Math.round((Number(m.authFailed24h ?? 0) / authTotal) * 100)) : 0;
       const authOkBar = document.getElementById('metricAuthOkBar');
       const authFailBar = document.getElementById('metricAuthFailBar');
       if (authOkBar) authOkBar.style.width = `${authOkPct}%`;
       if (authFailBar) authFailBar.style.width = `${authFailPct}%`;
       const pendingMach = document.getElementById('metricPendingMachines');
-      if (pendingMach) pendingMach.textContent = `${m.pendingMachineApprovals ?? m.pendingMachines ?? 0} pending approvals`;
+      if (pendingMach) pendingMach.textContent = `${m.pendingMachineApprovals ?? 0} pending approvals`;
 
       const silentBody = document.getElementById('overviewSilentMachinesBody');
       if (silentBody) {
@@ -545,7 +545,7 @@
       const lockBody = document.getElementById('overviewLockoutsBody');
       if (lockBody) {
         clearChildren(lockBody);
-        const list = data.lockedAccounts || data.activeLockouts || [];
+        const list = data.lockedAccounts || [];
         if (!list.length) {
           const tr = el('tr');
           const td = el('td', 'empty-state', 'No active account lockouts.');
@@ -554,8 +554,8 @@
           lockBody.appendChild(tr);
         } else {
           for (const lk of list) {
-            const kind = lk.kind || lk.type || 'User';
-            const remMin = lk.remainingMinutes ?? Math.max(1, Math.ceil((lk.remainingSeconds ?? 0) / 60));
+            const kind = lk.kind || 'User';
+            const remMin = Math.max(1, Math.ceil((lk.remainingSeconds ?? 0) / 60));
             const tr = el('tr');
             tr.appendChild(el('td', 'mono', lk.account));
             tr.appendChild(el('td', '', kind));
@@ -616,16 +616,16 @@
       }
 
       const pushBody = document.getElementById('overviewPushBody');
-      const recentPush = data.recentChallenges || data.recentPush || [];
+      const recentChallenges = data.recentChallenges || [];
       clearChildren(pushBody);
-      if (!recentPush.length) {
+      if (!recentChallenges.length) {
         const tr = el('tr');
         const td = el('td', 'empty-state', 'No push challenges recorded yet.');
         td.colSpan = 3;
         tr.appendChild(td);
         pushBody.appendChild(tr);
       } else {
-        for (const p of recentPush) {
+        for (const p of recentChallenges) {
           const tr = el('tr');
           tr.appendChild(el('td', 'mono', p.user));
           tr.appendChild(el('td', 'mono', p.machineName));

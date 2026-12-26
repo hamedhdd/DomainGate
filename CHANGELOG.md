@@ -2,6 +2,13 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.7] - 2026-12-26
+
+### Changed
+- **Version Fallback & Test Longevity (`DomainGateVersion.cs`, `SecurityCryptoTests.cs`):**
+  - Replaced the unreachable hardcoded `"2.3.6"` fallback in `DomainGateVersion.ResolveVersion()` with `"0.0.0"` so it never goes stale on future bumps.
+  - Updated `DomainGateVersion_ResolveMinimumAgentVersion_UsesValidConfigOrFallsBackToCurrent` to assert `DomainGateVersion.Current` matches `typeof(DomainGateVersion).Assembly.GetName().Version` instead of hardcoding `Major == 2`.
+
 ## [2.3.6] - 2026-12-26
 
 ### Fixed

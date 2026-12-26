@@ -23,7 +23,7 @@ public static class DomainGateVersion
             return plus > 0 ? info[..plus] : info;
         }
         var ver = asm.GetName().Version;
-        return ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "2.3.6";
+        return ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "0.0.0";
     }
 
     /// <summary>

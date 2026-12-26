@@ -149,7 +149,8 @@ public sealed class SecurityCryptoTests
     {
         // Ensure DomainGateVersion.Current reads DomainGate.Core metadata (not testhost 15.x/17.x)
         Assert.True(DomainGateVersion.TryParseNumericVersion(DomainGateVersion.Current, out var cur));
-        Assert.Equal(2, cur.Major);
+        var asmVer = typeof(DomainGateVersion).Assembly.GetName().Version!;
+        Assert.Equal(new Version(asmVer.Major, asmVer.Minor, Math.Max(0, asmVer.Build), 0), cur);
 
         Assert.Equal("2.3.4", DomainGateVersion.ResolveMinimumAgentVersion("2.3.4"));
         Assert.Equal(DomainGateVersion.Current, DomainGateVersion.ResolveMinimumAgentVersion(null));

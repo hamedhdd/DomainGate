@@ -12,7 +12,10 @@ public static class DomainGateVersion
 
     private static string ResolveVersion()
     {
-        var asm = Assembly.GetEntryAssembly() ?? typeof(DomainGateVersion).Assembly;
+        // Always read metadata from DomainGate.Core itself (built with Directory.Build.props),
+        // never Assembly.GetEntryAssembly(), which resolves to testhost.dll (17.x) under dotnet test
+        // or host processes like w3wp.exe.
+        var asm = typeof(DomainGateVersion).Assembly;
         var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
         if (!string.IsNullOrWhiteSpace(info))
         {
@@ -20,7 +23,7 @@ public static class DomainGateVersion
             return plus > 0 ? info[..plus] : info;
         }
         var ver = asm.GetName().Version;
-        return ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "2.2.0";
+        return ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "2.3.6";
     }
 
     /// <summary>

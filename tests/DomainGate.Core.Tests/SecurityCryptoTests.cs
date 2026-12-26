@@ -147,6 +147,10 @@ public sealed class SecurityCryptoTests
     [Fact]
     public void DomainGateVersion_ResolveMinimumAgentVersion_UsesValidConfigOrFallsBackToCurrent()
     {
+        // Ensure DomainGateVersion.Current reads DomainGate.Core metadata (not testhost 15.x/17.x)
+        Assert.True(DomainGateVersion.TryParseNumericVersion(DomainGateVersion.Current, out var cur));
+        Assert.Equal(2, cur.Major);
+
         Assert.Equal("2.3.4", DomainGateVersion.ResolveMinimumAgentVersion("2.3.4"));
         Assert.Equal(DomainGateVersion.Current, DomainGateVersion.ResolveMinimumAgentVersion(null));
         Assert.Equal(DomainGateVersion.Current, DomainGateVersion.ResolveMinimumAgentVersion(""));

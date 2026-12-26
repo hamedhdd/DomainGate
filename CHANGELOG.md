@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.6] - 2026-12-26
+
+### Fixed
+- **Assembly Version Resolution (`DomainGateVersion.cs`):** Read `AssemblyInformationalVersionAttribute` from `typeof(DomainGateVersion).Assembly` (`DomainGate.Core`) instead of `Assembly.GetEntryAssembly()`, preventing non-DomainGate host processes (such as `testhost.dll` `17.x` or IIS `w3wp.exe`) from masking `DomainGateVersion.Current`.
+
 ## [2.3.5] - 2026-12-26
 
 ### Fixed & Changed

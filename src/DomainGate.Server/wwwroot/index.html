@@ -8,46 +8,59 @@
 </head>
 <body>
   <div id="loginView" class="login-wrap hidden">
-    <form id="loginForm" class="login-panel" autocomplete="on">
-      <div class="brand-row">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        </span>
-        <span class="brand-name">DomainGate</span>
-      </div>
-      <div>
-        <h1 class="page-title">Sign in to console</h1>
-        <p class="page-subtitle">Manage Active Directory MFA policies, factors, and Windows endpoints</p>
-      </div>
-      <div id="loginError" class="banner banner-err hidden" role="alert"></div>
-      <div id="loginPasswordStep" class="field">
-        <div class="field">
-          <label for="loginUsername">Username</label>
-          <input id="loginUsername" class="input" type="text" name="username" autocomplete="username" required>
+    <div class="login-shell">
+      <div class="login-aside">
+        <div>
+          <div class="brand-row" style="padding: 0;">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </span>
+            <span class="brand-name">DomainGate</span>
+          </div>
+          <p class="login-aside-copy">Active Directory second-factor control plane for Windows interactive logon, unlock, RDP, and UAC prompts.</p>
         </div>
-        <div class="field">
-          <label for="loginPassword">Password</label>
-          <input id="loginPassword" class="input" type="password" name="password" autocomplete="current-password" required>
+        <div class="login-aside-meta">
+          <span>Fail-closed policy enforcement</span>
+          <span>DPAPI-sealed keys and Argon2id hashes</span>
+          <span>Mandatory admin 2FA</span>
         </div>
-        <button id="loginSubmit" class="btn btn-primary" type="submit">Continue</button>
       </div>
-      <div id="loginMfaStep" class="field hidden">
-        <div id="adminMfaEnrollBox" class="field hidden">
-          <div class="stat-meta">Admin MFA is mandatory. Scan this QR code in your authenticator app before entering the 6-digit code.</div>
-          <div class="qr-frame"><img id="adminMfaQr" alt="Admin TOTP enrollment QR code"></div>
-          <div id="adminMfaSecret" class="mono"></div>
+
+      <form id="loginForm" class="login-panel" autocomplete="on">
+        <div>
+          <h1 class="page-title">Sign in</h1>
+          <p class="page-subtitle">Authenticate with your console or Active Directory admin account</p>
         </div>
-        <div class="field">
-          <label for="loginMfaCode">Authenticator 6-digit code</label>
-          <input id="loginMfaCode" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code">
+        <div id="loginError" class="banner banner-err hidden" role="alert"></div>
+        <div id="loginPasswordStep" class="form-stack">
+          <div class="field">
+            <label for="loginUsername">Username</label>
+            <input id="loginUsername" class="input" type="text" name="username" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label for="loginPassword">Password</label>
+            <input id="loginPassword" class="input" type="password" name="password" autocomplete="current-password" required>
+          </div>
+          <button id="loginSubmit" class="btn btn-primary" type="submit">Continue</button>
         </div>
-        <button id="loginMfaVerifyBtn" class="btn btn-primary" type="button">Verify and sign in</button>
-      </div>
-      <a class="nav-item" href="/companion.html">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
-        <span>Open Companion Push Approver</span>
-      </a>
-    </form>
+        <div id="loginMfaStep" class="form-stack hidden">
+          <div id="adminMfaEnrollBox" class="form-stack hidden">
+            <div class="stat-meta">Admin 2FA is required. Scan this QR code in your authenticator app before entering the 6-digit code.</div>
+            <div class="qr-frame"><img id="adminMfaQr" alt="Admin TOTP enrollment QR code"></div>
+            <div id="adminMfaSecret" class="mono"></div>
+          </div>
+          <div class="field">
+            <label for="loginMfaCode">Authenticator 6-digit code</label>
+            <input id="loginMfaCode" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code">
+          </div>
+          <button id="loginMfaVerifyBtn" class="btn btn-primary" type="button">Verify and sign in</button>
+        </div>
+        <a class="login-footer-link" href="/companion.html">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          <span>Open Companion Push Approver</span>
+        </a>
+      </form>
+    </div>
   </div>
 
   <div id="appShell" class="app-shell hidden">
@@ -155,11 +168,13 @@
           <div class="stat-card">
             <div class="stat-label">Enrolled users</div>
             <div class="stat-value" id="metricEnrolled">0</div>
+            <div class="meter-track" aria-hidden="true"><div id="metricEnrollBarFill" class="meter-fill" style="width: 0%;"></div></div>
             <div class="stat-meta" id="metricTotalUsers">0 total tracked</div>
           </div>
           <div class="stat-card">
             <div class="stat-label">MFA checks (24h)</div>
             <div class="stat-value" id="metricAuthTotal">0</div>
+            <div class="meter-track" aria-hidden="true"><div id="metricAuthOkBar" class="meter-fill-ok" style="width: 0%;"></div><div id="metricAuthFailBar" class="meter-fill-err" style="width: 0%;"></div></div>
             <div class="stat-meta" id="metricAuthSplit">0 succeeded, 0 failed</div>
           </div>
           <div class="stat-card">
@@ -174,7 +189,7 @@
           </div>
         </div>
 
-        <div class="split-grid" style="margin-bottom: 18px;">
+        <div class="split-grid">
           <div class="panel">
             <div class="panel-header">
               <h2 class="panel-title">Silent endpoints (&gt;24h)</h2>
@@ -355,7 +370,7 @@
           </div>
           <div class="toolbar-row">
             <div class="toolbar-group">
-              <input id="usersSearchInput" class="input" type="text" placeholder="Search users..." style="width:220px;">
+              <input id="usersSearchInput" class="input" type="text" placeholder="Search users" style="width:220px;">
               <select id="usersQuickFilter" class="select">
                 <option value="">All users</option>
                 <option value="not-enrolled">Not enrolled</option>
@@ -569,7 +584,7 @@
           </div>
           <div class="toolbar-row">
             <div class="toolbar-group">
-              <input id="machinesSearchInput" class="input" type="text" placeholder="Search endpoints..." style="width:220px;">
+              <input id="machinesSearchInput" class="input" type="text" placeholder="Search endpoints" style="width:220px;">
               <select id="machinesQuickFilter" class="select">
                 <option value="">All endpoints</option>
                 <option value="quarantined">Quarantined</option>

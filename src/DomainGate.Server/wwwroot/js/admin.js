@@ -507,7 +507,18 @@
       document.getElementById('metricPkinitMeta').textContent = m.pkinitEnabled ? 'PKINIT passwordless active' : 'Password + 2FA active';
 
       const enrollSum = document.getElementById('metricEnrollmentSummary');
-      if (enrollSum) enrollSum.textContent = `${m.enrollmentPercent ?? 0}% enrolled`;
+      const enrollPct = Math.max(0, Math.min(100, Number(m.enrollmentPercent ?? 0)));
+      if (enrollSum) enrollSum.textContent = `${enrollPct}% enrolled`;
+      const enrollBar = document.getElementById('metricEnrollBarFill');
+      if (enrollBar) enrollBar.style.width = `${enrollPct}%`;
+
+      const authTotal = Number(m.authTotal24h ?? 0);
+      const authOkPct = authTotal > 0 ? Math.round((Number(m.authSucceeded24h ?? 0) / authTotal) * 100) : 0;
+      const authFailPct = authTotal > 0 ? Math.max(0, 100 - authOkPct) : 0;
+      const authOkBar = document.getElementById('metricAuthOkBar');
+      const authFailBar = document.getElementById('metricAuthFailBar');
+      if (authOkBar) authOkBar.style.width = `${authOkPct}%`;
+      if (authFailBar) authFailBar.style.width = `${authFailPct}%`;
       const pendingMach = document.getElementById('metricPendingMachines');
       if (pendingMach) pendingMach.textContent = `${m.pendingMachines ?? 0} pending approvals`;
 

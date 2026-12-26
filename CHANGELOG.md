@@ -2,6 +2,16 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.0] - 2026-12-26
+
+### Changed (Web UI `unslop` + `impeccable` Operate Redesign)
+- **Graphite-Ink Instrument Rail + Warm-Alabaster Workspace (`app.css`, `index.html`, `companion.html`, `self-service.html`, `admin.js`):**
+  - Replaced the generic flat slate-gray template shell with a high-contrast deep graphite-ink sidebar (`#14161a` with subtle top-highlight active rows) paired with a warm-alabaster operational workspace (`#f6f6f4`), pure white `#ffffff` cards, `1px` hairlines, and a single steel-cobalt accent (`#1b56c6`, contrast $\ge 6.8:1$).
+  - Consolidated the 4 separate `health-item` boxes on Overview into one unified horizontal **System Telemetry Strip** separated by vertical hairlines, and added live **Enrollment Coverage** and **24h Verification Ratio** progress meters inside the Overview metric cards.
+  - Upgraded the console sign-in screen to a composed two-column split card (dark `#14161a` brand/security context rail + crisp `#ffffff` form panel) and normalized all spacing to a strict 4px grid (`form-stack` `16px` field gaps, `12px`/`8px`/`4px` nested radii).
+  - Themed browser surfaces (custom thin scrollbars, selection highlight, focus rings, caret color, underline offset), added subtle `180ms` modal/drawer entrance transitions (`cubic-bezier(0.22, 1, 0.36, 1)`), and shortened placeholder copy (`Search users`, `Search endpoints`).
+  - Refreshed `docs/screenshots/admin-console-overview.jpg` to reflect the v2.3.0 visual design.
+
 ## [2.2.17] - 2026-12-22
 
 ### Fixed (MSI Same-Version Upgrades & Prerelease Version Parsing)

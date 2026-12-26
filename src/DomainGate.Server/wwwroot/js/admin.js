@@ -554,11 +554,11 @@
           lockBody.appendChild(tr);
         } else {
           for (const lk of list) {
-            const kind = lk.kind || 'User';
+            const kind = lk.kind || '';
             const remMin = Math.max(1, Math.ceil((lk.remainingSeconds ?? 0) / 60));
             const tr = el('tr');
             tr.appendChild(el('td', 'mono', lk.account));
-            tr.appendChild(el('td', '', kind));
+            tr.appendChild(el('td', '', kind || '-'));
             tr.appendChild(el('td', 'mono', `${remMin} min`));
             const tdAct = el('td');
             if (kind === 'User') {

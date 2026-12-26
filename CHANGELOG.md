@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.3] - 2026-12-26
+
+### Fixed
+- **Fail-Safe Lockout Row Default (`admin.js`):** Defaulted missing `lk.kind` in the Overview Active Lockouts table to `''` (rendered as `-`) instead of `'User'`, ensuring the **Unlock** action button only appears when `kind === 'User'` is explicitly present.
+
 ## [2.3.2] - 2026-12-26
 
 ### Fixed

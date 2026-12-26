@@ -62,7 +62,7 @@ public sealed class SetupOrchestrator
             new CreateDomainGpoStep(pr),
             new CreateAdSecurityGroupsStep(pr),
             new StageEndpointMsiStep(),
-            healthCheckStepOverride ?? new PostInstallHealthCheckStep()
+            healthCheckStepOverride ?? new PostInstallHealthCheckStep(sl)
         ], pr, rollback, sl, ci);
     }
 

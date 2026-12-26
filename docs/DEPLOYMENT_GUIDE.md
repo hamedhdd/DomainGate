@@ -286,6 +286,7 @@ Test-DomainGateConnection
    - **Recommended production setup**: Have a DBA pre-create the `DomainGate` database ahead of time rather than granting `dbcreator` (SQL Server) or `CREATEDB` (PostgreSQL) to the DomainGate service account.
 2. **Schema upgrade permissions & multi-node safety**:
    - On startup, DomainGate automatically acquires an exclusive database lock (`sp_getapplock` on SQL Server, `pg_advisory_lock` on PostgreSQL) so multiple HA nodes starting simultaneously never race on `ALTER TABLE`, applies all missing tables and columns idempotently, and verifies every `DbSet` before accepting traffic.
+   - **Service readiness monitoring (`v2.3.8+`)**: `DomainGateAuthServer` connects to Windows SCM immediately on boot and performs database connectivity retries (up to 3 minutes for unreachable/booting SQL servers) and schema initialization before opening port `8443`. Consequently, **`Running` in the Windows service list does not yet guarantee readiness** — monitor **`https://<fqdn>:8443/api/v1/health`** (`"status": "healthy"`) as the authoritative readiness signal.
    - Automatic schema upgrades require **`db_ddladmin`** on SQL Server or **table-owner rights** on PostgreSQL.
    - **Least-privilege DBAs (`db_datareader` / `db_datawriter` only):** Generate the exact idempotent SQL script without starting Kestrel or touching the database, and have your DBA apply it before starting the new server version:
      ```powershell

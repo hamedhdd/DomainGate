@@ -43,7 +43,8 @@ param(
     [switch]$SkipGpo,
     [switch]$SkipAdGroups,
     [switch]$SkipFirewall,
-    [switch]$SkipHealthCheck
+    [switch]$SkipHealthCheck,
+    [int]$HealthCheckTimeoutSeconds = 120
 )
 
 Set-StrictMode -Version Latest
@@ -801,7 +802,13 @@ if ($DryRun) {
             $healthUrl = "https://$ListenFqdn`:$Port/api/v1/health"
             $healthOk = $false
             $lastHealthErr = ''
-            for ($hAttempt = 1; $hAttempt -le 6; $hAttempt++) {
+            $healthTimeout = [Math]::Max(5, [Math]::Min(600, $HealthCheckTimeoutSeconds))
+            $healthDeadline = (Get-Date).AddSeconds($healthTimeout)
+            while ($true) {
+                $svcState = Get-Service -Name 'DomainGateAuthServer' -ErrorAction SilentlyContinue
+                if ($null -ne $svcState -and $svcState.Status -eq 'Stopped') {
+                    throw "Service 'DomainGateAuthServer' stopped during database initialization — see Application event log / DomainGate logs."
+                }
                 try {
                     # Bypass system HTTP proxy so local/DC HTTPS health checks never route out via proxy
                     if ($PSVersionTable.PSVersion.Major -ge 7) {
@@ -816,13 +823,19 @@ if ($DryRun) {
                         }
                     }
                     if ($hr.status -eq 'healthy') { $healthOk = $true; break }
+                    $lastHealthErr = "Health endpoint responded without 'healthy' status."
                 } catch {
                     $lastHealthErr = $_.Exception.Message
-                    Start-Sleep -Seconds 1
                 }
+                $svcState = Get-Service -Name 'DomainGateAuthServer' -ErrorAction SilentlyContinue
+                if ($null -ne $svcState -and $svcState.Status -eq 'Stopped') {
+                    throw "Service 'DomainGateAuthServer' stopped during database initialization — see Application event log / DomainGate logs."
+                }
+                if ((Get-Date) -ge $healthDeadline) { break }
+                Start-Sleep -Seconds 2
             }
             if (-not $healthOk) {
-                throw "Post-upgrade HTTPS health check failed at '$healthUrl': $lastHealthErr"
+                throw "Post-upgrade HTTPS health check timed out after ${healthTimeout}s at '$healthUrl': $lastHealthErr"
             }
             Write-Host "Verified live HTTPS health endpoint at '$healthUrl'." -ForegroundColor Green
         }

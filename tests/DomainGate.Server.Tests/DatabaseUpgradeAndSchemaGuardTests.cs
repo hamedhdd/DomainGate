@@ -1030,4 +1030,80 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
             "LastLoginAtUtc" timestamp with time zone NULL
         );
         """;
+
+    [Fact]
+    public async Task DatabaseStartupRetry_RetriesTransientConnectivityFailures_AndSucceedsWhenDatabaseRecovers()
+    {
+        int attempts = 0;
+        await DatabaseStartupRetry.ExecuteAsync(
+            _ =>
+            {
+                attempts++;
+                if (attempts == 1)
+                    throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused);
+                if (attempts == 2)
+                    throw new NpgsqlException("Failed to connect to 10.0.0.10:5432",
+                        new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.HostUnreachable));
+                if (attempts == 3)
+                    throw new PostgresException("the database system is starting up", "FATAL", "FATAL", "57P03");
+                return Task.CompletedTask;
+            },
+            NullLogger.Instance,
+            CancellationToken.None,
+            maxWindow: TimeSpan.FromSeconds(10),
+            backoffSchedule: [TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(15)]);
+
+        Assert.Equal(4, attempts);
+    }
+
+    [Fact]
+    public async Task DatabaseStartupRetry_DoesNotRetrySchemaPermissionOrAuthErrors()
+    {
+        int permAttempts = 0;
+        await Assert.ThrowsAsync<PostgresException>(() =>
+            DatabaseStartupRetry.ExecuteAsync(
+                _ =>
+                {
+                    permAttempts++;
+                    throw new PostgresException("permission denied for table Users", "ERROR", "ERROR", "42501");
+                },
+                NullLogger.Instance,
+                CancellationToken.None,
+                maxWindow: TimeSpan.FromSeconds(10),
+                backoffSchedule: [TimeSpan.FromMilliseconds(10)]));
+        Assert.Equal(1, permAttempts);
+
+        int schemaAttempts = 0;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            DatabaseStartupRetry.ExecuteAsync(
+                _ =>
+                {
+                    schemaAttempts++;
+                    throw new InvalidOperationException("Database schema is out of date.");
+                },
+                NullLogger.Instance,
+                CancellationToken.None,
+                maxWindow: TimeSpan.FromSeconds(10),
+                backoffSchedule: [TimeSpan.FromMilliseconds(10)]));
+        Assert.Equal(1, schemaAttempts);
+    }
+
+    [Fact]
+    public async Task DatabaseStartupRetry_RespectsCancellationTokenDuringBackoff()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(60));
+        int attempts = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            DatabaseStartupRetry.ExecuteAsync(
+                _ =>
+                {
+                    attempts++;
+                    throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused);
+                },
+                NullLogger.Instance,
+                cts.Token,
+                maxWindow: TimeSpan.FromMinutes(3),
+                backoffSchedule: [TimeSpan.FromSeconds(30)]));
+        Assert.Equal(1, attempts);
+    }
 }

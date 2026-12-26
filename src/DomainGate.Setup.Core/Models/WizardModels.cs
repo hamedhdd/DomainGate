@@ -126,6 +126,12 @@ public sealed class WizardInstallOptions
     public bool StageEndpointMsi { get; set; } = true;
     public string MsiStagingDirectory { get; set; } = string.Empty;
     public bool RunPostInstallHealthCheck { get; set; } = true;
+    /// <summary>
+    /// Total seconds the post-install health check polls /api/v1/health before failing and triggering rollback.
+    /// Allows time for initial database creation, schema upgrades, or boot-time DB retries while still
+    /// failing immediately if the Windows service transitions to Stopped.
+    /// </summary>
+    public int HealthCheckTimeoutSeconds { get; set; } = 120;
     public bool DryRun { get; set; }
 }
 

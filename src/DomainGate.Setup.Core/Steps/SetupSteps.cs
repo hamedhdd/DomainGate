@@ -1337,8 +1337,13 @@ public sealed class StageEndpointMsiStep : ISetupStep
 
 /// <summary>
 /// Step 9: Verifies live HTTPS health endpoint using strict TLS certificate validation.
+/// Polls until HealthCheckTimeoutSeconds (default 120s) with a 2s interval after every
+/// non-healthy or failed attempt, and fails immediately if the Windows service stops.
 /// </summary>
-public sealed class PostInstallHealthCheckStep : ISetupStep
+public sealed class PostInstallHealthCheckStep(
+    IWindowsServiceLifecycle? serviceLifecycle = null,
+    Func<string, CancellationToken, Task<string>>? httpGetAsync = null,
+    TimeSpan? pollInterval = null) : ISetupStep
 {
     public string StepId => "health-check";
     public string StepName => "Verify HTTPS Auth Server health endpoint";
@@ -1353,29 +1358,62 @@ public sealed class PostInstallHealthCheckStep : ISetupStep
                 $"[Dry-Run] Would query '{healthUrl}' with strict TLS validation.", []);
         }
 
+        int timeoutSec = Math.Clamp(options.HealthCheckTimeoutSeconds, 5, 600);
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(timeoutSec);
+        var interval = pollInterval ?? TimeSpan.FromSeconds(2);
+
         // Bypass system/corporate HTTP proxies so local/DC HTTPS health checks never route out via proxy and trigger false rollbacks.
-        using var handler = new HttpClientHandler { UseProxy = false };
-        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
-        Exception? lastErr = null;
-        for (int attempt = 0; attempt < 6; attempt++)
+        using var handler = httpGetAsync is null ? new HttpClientHandler { UseProxy = false } : null;
+        using var http = handler is not null ? new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) } : null;
+        string? lastErr = null;
+
+        while (true)
         {
+            ct.ThrowIfCancellationRequested();
+
+            if (serviceLifecycle is not null && serviceLifecycle.IsServiceStopped(options.ServiceName))
+            {
+                return new InstallStepResult(StepId, StepName, false, false,
+                    $"Service '{options.ServiceName}' stopped during database initialization — see Application event log / DomainGate logs.", []);
+            }
+
             try
             {
-                string body = await http.GetStringAsync(healthUrl, ct);
+                string body = httpGetAsync is not null
+                    ? await httpGetAsync(healthUrl, ct)
+                    : await http!.GetStringAsync(healthUrl, ct);
+
                 if (body.Contains("\"healthy\"", StringComparison.OrdinalIgnoreCase))
                 {
                     return new InstallStepResult(StepId, StepName, true, false,
                         $"Verified live HTTPS health endpoint at '{healthUrl}'.", []);
                 }
+
+                lastErr = "Health endpoint responded without '\"healthy\"' status.";
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
-                lastErr = ex;
-                await Task.Delay(1000, ct);
+                lastErr = ex.Message;
             }
+
+            if (serviceLifecycle is not null && serviceLifecycle.IsServiceStopped(options.ServiceName))
+            {
+                return new InstallStepResult(StepId, StepName, false, false,
+                    $"Service '{options.ServiceName}' stopped during database initialization — see Application event log / DomainGate logs.", []);
+            }
+
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                break;
+
+            await Task.Delay(remaining < interval ? remaining : interval, ct);
         }
 
         return new InstallStepResult(StepId, StepName, false, false,
-            $"Health check failed at '{healthUrl}': {lastErr?.Message} (Ensure TLS certificate is trusted by LocalMachine\\Root and SAN matches '{options.ListenFqdn}').", []);
+            $"Health check timed out after {timeoutSec}s at '{healthUrl}': {lastErr} (Ensure TLS certificate is trusted by LocalMachine\\Root and SAN matches '{options.ListenFqdn}').", []);
     }
 }

@@ -292,6 +292,19 @@ public sealed class WindowsServiceLifecycle(IProcessRunner runner) : IWindowsSer
         }
     }
 
+    public bool IsServiceStopped(string serviceName)
+    {
+        try
+        {
+            using var sc = new ServiceController(serviceName);
+            return sc.Status == ServiceControllerStatus.Stopped;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public ServiceConfigSnapshot? CaptureSnapshot(string serviceName)
     {
         try

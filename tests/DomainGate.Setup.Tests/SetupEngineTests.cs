@@ -1351,6 +1351,78 @@ public sealed class SetupEngineTests : IDisposable
         Assert.Contains(runner.Invocations, inv => inv.Args.Count >= 2 && inv.Args[0] == "delete" && inv.Args[1] == "DomainGateSidFailSvc");
     }
 
+    [Fact]
+    public async Task PostInstallHealthCheckStep_FailsImmediately_WhenServiceTransitionsToStopped()
+    {
+        var lifecycle = new FakeServiceLifecycle(exists: true, running: true);
+        int probes = 0;
+        var step = new PostInstallHealthCheckStep(
+            lifecycle,
+            httpGetAsync: (_, _) =>
+            {
+                probes++;
+                // Simulate service crashing during DB initialization on the first probe
+                lifecycle.Running = false;
+                throw new HttpRequestException("Connection refused");
+            },
+            pollInterval: TimeSpan.FromSeconds(5));
+
+        var opts = new WizardInstallOptions
+        {
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            ServiceName = "DomainGateAuthServer",
+            InstallWindowsService = true,
+            RunPostInstallHealthCheck = true,
+            HealthCheckTimeoutSeconds = 120
+        };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var res = await step.ExecuteAsync(opts);
+        sw.Stop();
+
+        Assert.False(res.Succeeded);
+        Assert.Equal(1, probes);
+        Assert.Contains("stopped during database initialization", res.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected immediate fail-fast on Stopped service, took {sw.Elapsed}");
+    }
+
+    [Fact]
+    public async Task PostInstallHealthCheckStep_RetriesPastSixAttempts_WithDelayOnBothErrorsAndNonHealthyReplies()
+    {
+        var lifecycle = new FakeServiceLifecycle(exists: true, running: true);
+        int probes = 0;
+        var step = new PostInstallHealthCheckStep(
+            lifecycle,
+            httpGetAsync: (_, _) =>
+            {
+                probes++;
+                if (probes <= 4) throw new HttpRequestException("Connection refused (DB still initializing)");
+                if (probes <= 7) return Task.FromResult("{\"status\":\"starting\"}");
+                return Task.FromResult("{\"status\":\"healthy\",\"version\":\"2.3.9\"}");
+            },
+            pollInterval: TimeSpan.FromMilliseconds(25));
+
+        var opts = new WizardInstallOptions
+        {
+            ListenFqdn = "dc01.corp.local",
+            Port = 8443,
+            ServiceName = "DomainGateAuthServer",
+            InstallWindowsService = true,
+            RunPostInstallHealthCheck = true,
+            HealthCheckTimeoutSeconds = 30
+        };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var res = await step.ExecuteAsync(opts);
+        sw.Stop();
+
+        Assert.True(res.Succeeded, res.Message);
+        Assert.Equal(8, probes);
+        // 7 sleeps * 25ms -> proves non-healthy replies (probes 5-7) also waited instead of spinning in <1ms
+        Assert.True(sw.Elapsed >= TimeSpan.FromMilliseconds(120), $"Expected poll delay after non-healthy responses too, elapsed={sw.Elapsed}");
+    }
+
     private sealed class ConditionalFailProcessRunner(Func<IReadOnlyList<string>, int> exitCodeFor) : IProcessRunner
     {
         public List<(string FileName, IReadOnlyList<string> Args)> Invocations { get; } = [];

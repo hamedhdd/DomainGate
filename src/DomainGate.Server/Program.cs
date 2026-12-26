@@ -139,7 +139,10 @@ internal sealed class DatabaseInitializationHostedService(
     ILogger<DatabaseInitializationHostedService> logger) : IHostedLifecycleService
 {
     public Task StartingAsync(CancellationToken cancellationToken) =>
-        DatabaseInitializer.InitializeAsync(services, configuration, logger, cancellationToken);
+        DatabaseStartupRetry.ExecuteAsync(
+            ct => DatabaseInitializer.InitializeAsync(services, configuration, logger, ct),
+            logger,
+            cancellationToken);
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;

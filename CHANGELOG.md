@@ -2,6 +2,17 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.9] - 2026-12-26
+
+### Fixed & Changed
+- **Deadline-Based Post-Install Health Check with Service-Crash Fast-Fail (`SetupSteps.cs`, `WizardModels.cs`, `WindowsSecurityHelpers.cs`, `Install-DomainGateDC.ps1`):**
+  - Replaced the fixed 6-attempt / 1s loop in `PostInstallHealthCheckStep` and `Install-DomainGateDC.ps1` with a configurable deadline (`HealthCheckTimeoutSeconds`, default `120s`) and a `2s` wait after every non-healthy or failed probe (fixing the spin bug when the endpoint replied without `"healthy"`).
+  - Checked the Windows service status on every iteration so a service that transitions to `Stopped` during database initialization fails immediately with an actionable Event Log message instead of waiting for the deadline.
+- **Transient Database Connection Retries at Boot (`DatabaseStartupRetry.cs`, `Program.cs`):**
+  - Wrapped `DatabaseInitializer.InitializeAsync(...)` in `DatabaseInitializationHostedService.StartingAsync` with a 3-minute exponential-backoff retry (`2s, 5s, 10s, 15s, 20s, 30s`) strictly for transient database connectivity/startup errors (`DbException.IsTransient`, `SqlException` network/startup error numbers, `NpgsqlException` transport errors, `PostgresException` `57P03`/`08*`, `SocketException`, `TimeoutException`), while respecting `CancellationToken` and failing immediately on schema, permission, or authentication errors.
+- **Operational Readiness Note (`DEPLOYMENT_GUIDE.md`):**
+  - Because database initialization runs asynchronously after Windows SCM marks `DomainGateAuthServer` as `Running` (starting in `v2.3.8`), **`Running` in the Windows Services list no longer means ready**. Configure monitoring, load balancers, and automation to probe **`https://<fqdn>:8443/api/v1/health`** (`status == "healthy"`) as the authoritative readiness signal.
+
 ## [2.3.8] - 2026-12-26
 
 ### Fixed

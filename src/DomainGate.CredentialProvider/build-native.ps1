@@ -56,11 +56,11 @@ rc.exe /nologo /D DG_VER_MAJOR=$verMajor /D DG_VER_MINOR=$verMinor /D DG_VER_PAT
 if errorlevel 1 exit /b 1
 
 echo [1/3] Building PRODUCTION DomainGateCP.dll (zero test hooks)...
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN $optFlag /Fo"$outDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$dllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDG_AGENT_VER_STR=\"$verStr\" $optFlag /Fo"$outDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$dllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
 if errorlevel 1 exit /b 1
 
 echo [2/3] Building TEST-ONLY DomainGateCP.Test.dll (with DOMAINGATE_ENABLE_TEST_HOOKS)...
-cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDOMAINGATE_ENABLE_TEST_HOOKS $optFlag /Fo"$testDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$testDllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
+cl.exe /nologo /std:c++20 /W4 /WX /EHsc /GS /guard:cf /sdl /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DDOMAINGATE_ENABLE_TEST_HOOKS /DDG_AGENT_VER_STR=\"$verStr\" $optFlag /Fo"$testDir\\" $($cpSources -join ' ') "$resOut" /LD /Fe"$testDllOut" /link /DEF:"$defFile" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF $libs
 if errorlevel 1 exit /b 1
 
 echo [3/3] Building DomainGate.CpTestHarness.exe...

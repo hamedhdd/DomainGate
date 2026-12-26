@@ -710,8 +710,21 @@ public sealed class MachineRegistrationService
         string httpMethod,
         string pathAndQuery,
         string bodySha256Hex,
+        string? agentVersion = null,
         CancellationToken ct = default)
     {
+        static string? SanitizeAgentVersion(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string trimmed = raw.Trim();
+            if (trimmed.Length > 32) return null;
+            return System.Text.RegularExpressions.Regex.IsMatch(trimmed, @"^[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.\-]+)?$")
+                ? trimmed
+                : null;
+        }
+
+        string? validAgentVersion = SanitizeAgentVersion(agentVersion);
+
         // Path 1: mTLS AD CS Client Certificate
         if (!string.IsNullOrWhiteSpace(clientCertThumbprint))
         {
@@ -720,6 +733,8 @@ public sealed class MachineRegistrationService
             if (certMachine is not null)
             {
                 certMachine.LastSeenAtUtc = DateTimeOffset.UtcNow;
+                if (validAgentVersion is not null)
+                    certMachine.AgentVersion = validAgentVersion;
                 await _machines.SaveChangesAsync(ct);
                 return certMachine;
             }
@@ -797,6 +812,8 @@ public sealed class MachineRegistrationService
         }
 
         machine.LastSeenAtUtc = DateTimeOffset.UtcNow;
+        if (validAgentVersion is not null)
+            machine.AgentVersion = validAgentVersion;
         await _machines.SaveChangesAsync(ct);
         return machine;
     }

@@ -2,6 +2,14 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.4] - 2026-12-26
+
+### Fixed
+- **Endpoint Agent Version Reporting (`AuthHttpClient.cpp`, `build-native.ps1`, `MachineAuthEndpointFilter.cs`, `EnrollmentAndMachineServices.cs`):**
+  - Previously, `RegisteredMachine.AgentVersion` defaulted to `"1.0.0"` and was never updated on endpoint check-ins, causing the Admin Console Overview telemetry strip to permanently report every endpoint as outdated (`N outdated (expect v2.3.x)`).
+  - Updated `DomainGateCP.dll` (`AuthHttpClient.cpp`) to send its compile-time version (driven from `Directory.Build.props`) in both `X-DomainGate-Agent-Version` and `User-Agent: DomainGateCP/<version>`.
+  - Updated `MachineAuthMiddleware` and `MachineRegistrationService.AuthenticateMachineAsync` to validate (strict SemVer pattern, max 32 chars) and persist `X-DomainGate-Agent-Version` on both mTLS and HMAC-authenticated check-ins, plus added an automated test (`MachineAuth_RecordsValidAgentVersionHeader_AndIgnoresMalformedValues`).
+
 ## [2.3.3] - 2026-12-26
 
 ### Fixed

@@ -39,6 +39,7 @@ public sealed class MachineAuthMiddleware(RequestDelegate next)
         string? apiKey = http.Request.Headers["X-DomainGate-Machine-Key"].FirstOrDefault();
         string? timestamp = http.Request.Headers["X-DomainGate-Timestamp"].FirstOrDefault();
         string? signature = http.Request.Headers["X-DomainGate-Signature"].FirstOrDefault();
+        string? agentVersion = http.Request.Headers["X-DomainGate-Agent-Version"].FirstOrDefault();
 
         const int maxBodyBytes = 65536;
         if (http.Request.ContentLength is > maxBodyBytes)
@@ -80,6 +81,7 @@ public sealed class MachineAuthMiddleware(RequestDelegate next)
             http.Request.Method,
             pathAndQuery,
             bodySha256Hex,
+            agentVersion,
             http.RequestAborted);
 
         if (machine is null)

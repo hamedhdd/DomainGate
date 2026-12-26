@@ -2223,4 +2223,48 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         string html = await resp.Content.ReadAsStringAsync();
         Assert.DoesNotContain("style=", html, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task MachineAuth_RecordsValidAgentVersionHeader_AndIgnoresMalformedValues()
+    {
+        MachineRegistrationResult mach;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var machSvc = scope.ServiceProvider.GetRequiredService<MachineRegistrationService>();
+            mach = await machSvc.RegisterOrRotateMachineAsync("CORP", "VER-CHECK-01");
+        }
+
+        // Send a valid X-DomainGate-Agent-Version header
+        string currentVer = DomainGate.Core.DomainGateVersion.Current;
+        using (var req = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", mach.ApiKeyPlaintext, mach.HmacSecretBase64,
+            new { domain = "CORP", username = "veruser", scenario = "InteractiveLogon" }))
+        {
+            req.Headers.Add("X-DomainGate-Agent-Version", currentVer);
+            var resp = await _client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var row = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == mach.MachineId);
+            Assert.Equal(currentVer, row.AgentVersion);
+        }
+
+        // Send a malformed header value -> existing AgentVersion must remain unchanged
+        using (var badReq = CreateSignedMachineRequest(HttpMethod.Post, "/api/v1/auth/policy", mach.ApiKeyPlaintext, mach.HmacSecretBase64,
+            new { domain = "CORP", username = "veruser", scenario = "InteractiveLogon" }))
+        {
+            badReq.Headers.Add("X-DomainGate-Agent-Version", "not-a-semver<script>");
+            var resp = await _client.SendAsync(badReq);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var row = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.RegisteredMachines, m => m.Id == mach.MachineId);
+            Assert.Equal(currentVer, row.AgentVersion);
+        }
+    }
 }

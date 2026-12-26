@@ -365,7 +365,15 @@ bool AuthHttpClient::SendJsonRequestToUrl(
 #endif
         }
 
-        HINTERNET hSession = WinHttpOpen(L"DomainGateCP/1.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+#ifndef DG_AGENT_VER_STR
+#define DG_AGENT_VER_STR "2.3.4"
+#endif
+#define DG_WIDE2(x) L##x
+#define DG_WIDE(x) DG_WIDE2(x)
+static constexpr const wchar_t* kAgentVersionW = DG_WIDE(DG_AGENT_VER_STR);
+static constexpr const wchar_t* kUserAgentW = L"DomainGateCP/" DG_WIDE(DG_AGENT_VER_STR);
+
+        HINTERNET hSession = WinHttpOpen(kUserAgentW, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) {
             if (outWinHttpError) *outWinHttpError = GetLastError();
             return false;
@@ -417,7 +425,9 @@ bool AuthHttpClient::SendJsonRequestToUrl(
             WinHttpSetOption(hRequest, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, WINHTTP_NO_CLIENT_CERT_CONTEXT, 0);
         }
 
-        std::wstring headers = L"Content-Type: application/json\r\nAccept: application/json\r\n";
+        std::wstring headers = L"Content-Type: application/json\r\nAccept: application/json\r\nX-DomainGate-Agent-Version: ";
+        headers += kAgentVersionW;
+        headers += L"\r\n";
         std::vector<BYTE> hmacKeyBytes;
         struct HmacKeyScrubber {
             std::vector<BYTE>& k;

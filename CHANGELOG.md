@@ -2,6 +2,13 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.1] - 2026-12-26
+
+### Fixed
+- **Admin Console Overview Auto-Refresh Error (`admin.js`):**
+  - Fixed `TypeError: Cannot read properties of undefined (reading 'length')` thrown on every Overview load and 60-second auto-refresh when `loadDashboard()` read `data.recentPush.length` instead of the server's `data.recentChallenges` field.
+  - Aligned Overview **Active Lockouts** (`data.lockedAccounts` with `kind` and `remainingSeconds`) and **Pending Approvals** (`m.pendingMachineApprovals`) with the exact `/api/v1/admin/dashboard` payload shape, and guarded `data.recentAudit || []`.
+
 ## [2.3.0] - 2026-12-26
 
 ### Changed (Web UI `unslop` + `impeccable` Operate Redesign)

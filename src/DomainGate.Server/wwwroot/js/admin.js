@@ -520,7 +520,7 @@
       if (authOkBar) authOkBar.style.width = `${authOkPct}%`;
       if (authFailBar) authFailBar.style.width = `${authFailPct}%`;
       const pendingMach = document.getElementById('metricPendingMachines');
-      if (pendingMach) pendingMach.textContent = `${m.pendingMachines ?? 0} pending approvals`;
+      if (pendingMach) pendingMach.textContent = `${m.pendingMachineApprovals ?? m.pendingMachines ?? 0} pending approvals`;
 
       const silentBody = document.getElementById('overviewSilentMachinesBody');
       if (silentBody) {
@@ -545,7 +545,7 @@
       const lockBody = document.getElementById('overviewLockoutsBody');
       if (lockBody) {
         clearChildren(lockBody);
-        const list = data.activeLockouts || [];
+        const list = data.lockedAccounts || data.activeLockouts || [];
         if (!list.length) {
           const tr = el('tr');
           const td = el('td', 'empty-state', 'No active account lockouts.');
@@ -554,12 +554,14 @@
           lockBody.appendChild(tr);
         } else {
           for (const lk of list) {
+            const kind = lk.kind || lk.type || 'User';
+            const remMin = lk.remainingMinutes ?? Math.max(1, Math.ceil((lk.remainingSeconds ?? 0) / 60));
             const tr = el('tr');
             tr.appendChild(el('td', 'mono', lk.account));
-            tr.appendChild(el('td', '', lk.type));
-            tr.appendChild(el('td', 'mono', `${lk.remainingMinutes} min`));
+            tr.appendChild(el('td', '', kind));
+            tr.appendChild(el('td', 'mono', `${remMin} min`));
             const tdAct = el('td');
-            if (lk.type === 'User') {
+            if (kind === 'User') {
               const btn = applyRoleGate(el('button', 'btn btn-sm', 'Unlock'), 'Operator');
               btn.type = 'button';
               btn.addEventListener('click', async () => {
@@ -590,15 +592,16 @@
       }
 
       const auditBody = document.getElementById('overviewAuditBody');
+      const recentAudit = data.recentAudit || [];
       clearChildren(auditBody);
-      if (!data.recentAudit.length) {
+      if (!recentAudit.length) {
         const tr = el('tr');
         const td = el('td', 'empty-state', 'No authentication events recorded yet.');
         td.colSpan = 6;
         tr.appendChild(td);
         auditBody.appendChild(tr);
       } else {
-        for (const ev of data.recentAudit) {
+        for (const ev of recentAudit) {
           const tr = el('tr');
           tr.appendChild(el('td', 'mono', formatUtc(ev.timestampUtc)));
           tr.appendChild(el('td', 'mono', `${ev.domain}\\${ev.username}`));
@@ -613,15 +616,16 @@
       }
 
       const pushBody = document.getElementById('overviewPushBody');
+      const recentPush = data.recentChallenges || data.recentPush || [];
       clearChildren(pushBody);
-      if (!data.recentPush.length) {
+      if (!recentPush.length) {
         const tr = el('tr');
         const td = el('td', 'empty-state', 'No push challenges recorded yet.');
         td.colSpan = 3;
         tr.appendChild(td);
         pushBody.appendChild(tr);
       } else {
-        for (const p of data.recentPush) {
+        for (const p of recentPush) {
           const tr = el('tr');
           tr.appendChild(el('td', 'mono', p.user));
           tr.appendChild(el('td', 'mono', p.machineName));

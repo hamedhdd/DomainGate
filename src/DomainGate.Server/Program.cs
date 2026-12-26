@@ -82,6 +82,7 @@ builder.Services.ConfigureHttpJsonOptions(opt =>
 
 builder.Services.AddDomainGateServices(builder.Configuration, builder.Environment.ContentRootPath);
 builder.Services.AddSingleton<AdminSessionStore>();
+builder.Services.AddHostedService<DatabaseInitializationHostedService>();
 builder.Services.AddHostedService<DataRetentionHostedService>();
 // Register Negotiate strictly when machine auto-enrollment is explicitly enabled, with a non-Negotiate default
 // so Kerberos/Negotiate is ONLY invoked on POST /api/v1/machines/auto-enroll (never on admin/auth/mobile routes).
@@ -117,8 +118,6 @@ app.UseMiddleware<MachineAuthMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 
-await DatabaseInitializer.InitializeAsync(app.Services, app.Configuration, app.Logger);
-
 app.MapEndpointAuthRoutes();
 app.MapMobilePushRoutes();
 app.MapSelfServiceRoutes();
@@ -127,6 +126,27 @@ app.MapAdminRoutes();
 app.Run();
 
 public partial class Program { }
+
+/// <summary>
+/// Runs DatabaseInitializer.InitializeAsync during IHostedLifecycleService.StartingAsync,
+/// which executes AFTER WindowsServiceLifetime connects to the Service Control Manager
+/// (preventing Event ID 7009 boot timeouts on busy Domain Controllers) and strictly BEFORE
+/// Kestrel opens its listening socket or any other IHostedService starts.
+/// </summary>
+internal sealed class DatabaseInitializationHostedService(
+    IServiceProvider services,
+    IConfiguration configuration,
+    ILogger<DatabaseInitializationHostedService> logger) : IHostedLifecycleService
+{
+    public Task StartingAsync(CancellationToken cancellationToken) =>
+        DatabaseInitializer.InitializeAsync(services, configuration, logger, cancellationToken);
+
+    public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
 
 internal sealed class NoOpAuthenticationHandler(
     Microsoft.Extensions.Options.IOptionsMonitor<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions> options,

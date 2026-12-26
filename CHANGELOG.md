@@ -2,6 +2,13 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.8] - 2026-12-26
+
+### Fixed
+- **Fast Windows Service Boot Handshake (`Program.cs`):**
+  - Moved `DatabaseInitializer.InitializeAsync(...)` out of top-level `Program.cs` (which ran before `app.Run()` / `StartServiceCtrlDispatcher`) into `DatabaseInitializationHostedService : IHostedLifecycleService` (`StartingAsync`).
+  - `WindowsServiceLifetime` now connects to Windows Service Control Manager immediately at process start while still guaranteeing schema initialization completes strictly before Kestrel opens port 8443 — allowing immediate `Automatic` startup without Event ID 7009 timeouts or `delayed-auto` 2-minute login delays.
+
 ## [2.3.7] - 2026-12-26
 
 ### Changed

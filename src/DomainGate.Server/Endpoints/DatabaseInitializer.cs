@@ -10,7 +10,11 @@ namespace DomainGate.Server.Endpoints;
 
 public static class DatabaseInitializer
 {
-    public static async Task InitializeAsync(IServiceProvider services, IConfiguration configuration, ILogger logger)
+    public static async Task InitializeAsync(
+        IServiceProvider services,
+        IConfiguration configuration,
+        ILogger logger,
+        CancellationToken ct = default)
     {
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
@@ -18,10 +22,10 @@ public static class DatabaseInitializer
         var adOptions = scope.ServiceProvider.GetService<ActiveDirectoryOptions>();
 
         // Run EnsureCreatedAsync + idempotent multi-provider schema upgrades under a single DB lock BEFORE any query.
-        await DatabaseSchemaUpgrader.EnsureCreatedAndUpgradeAsync(db, logger);
+        await DatabaseSchemaUpgrader.EnsureCreatedAndUpgradeAsync(db, logger, ct);
 
         // Startup schema guard: probe every DbSet so missing tables/columns fail fast at startup.
-        await DatabaseSchemaUpgrader.VerifyAllDbSetsAsync(db, logger);
+        await DatabaseSchemaUpgrader.VerifyAllDbSetsAsync(db, logger, ct);
 
         if (adOptions is not null)
         {

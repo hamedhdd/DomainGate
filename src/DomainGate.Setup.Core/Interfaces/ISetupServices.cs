@@ -51,7 +51,7 @@ public interface IWindowsServiceLifecycle
 {
     bool ServiceExists(string serviceName);
     bool IsServiceRunning(string serviceName);
-    bool IsServiceStopped(string serviceName) => ServiceExists(serviceName) && !IsServiceRunning(serviceName);
+    bool IsServiceStopped(string serviceName);
     ServiceConfigSnapshot? CaptureSnapshot(string serviceName);
     Task<bool> StopAndWaitAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default);
     Task<bool> StartAndVerifyRunningAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default);

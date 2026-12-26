@@ -1337,7 +1337,7 @@ public sealed class StageEndpointMsiStep : ISetupStep
 
 /// <summary>
 /// Step 9: Verifies live HTTPS health endpoint using strict TLS certificate validation.
-/// Polls until HealthCheckTimeoutSeconds (default 120s) with a 2s interval after every
+/// Polls until HealthCheckTimeoutSeconds (default 240s) with a 2s interval after every
 /// non-healthy or failed attempt, and fails immediately if the Windows service stops.
 /// </summary>
 public sealed class PostInstallHealthCheckStep(

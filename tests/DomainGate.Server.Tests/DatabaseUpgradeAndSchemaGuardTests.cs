@@ -1086,6 +1086,25 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
                 maxWindow: TimeSpan.FromSeconds(10),
                 backoffSchedule: [TimeSpan.FromMilliseconds(10)]));
         Assert.Equal(1, schemaAttempts);
+
+        // Wrapped transient errors (e.g. VerifyAllDbSetsAsync wrapping a transient DB failure in InvalidOperationException)
+        // MUST still be recognized as transient, whereas InvalidOperationException wrapping a permission error MUST fail fast.
+        var wrappedTransientPg = new InvalidOperationException("Database schema probe interrupted",
+            new PostgresException("the database system is starting up", "FATAL", "FATAL", "57P03"));
+        Assert.True(DatabaseStartupRetry.IsTransientConnectionFailure(wrappedTransientPg));
+
+        var wrappedTransientDb = new InvalidOperationException("Database schema probe interrupted",
+            new TransientTestDbException("Database is not currently available (simulated 40613)"));
+        Assert.True(DatabaseStartupRetry.IsTransientConnectionFailure(wrappedTransientDb));
+
+        var wrappedPermPg = new InvalidOperationException("Permission denied",
+            new PostgresException("permission denied for table Users", "ERROR", "ERROR", "42501"));
+        Assert.False(DatabaseStartupRetry.IsTransientConnectionFailure(wrappedPermPg));
+    }
+
+    private sealed class TransientTestDbException(string message) : System.Data.Common.DbException(message)
+    {
+        public override bool IsTransient => true;
     }
 
     [Fact]

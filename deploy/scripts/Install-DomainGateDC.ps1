@@ -44,7 +44,7 @@ param(
     [switch]$SkipAdGroups,
     [switch]$SkipFirewall,
     [switch]$SkipHealthCheck,
-    [int]$HealthCheckTimeoutSeconds = 120
+    [int]$HealthCheckTimeoutSeconds = 240
 )
 
 Set-StrictMode -Version Latest

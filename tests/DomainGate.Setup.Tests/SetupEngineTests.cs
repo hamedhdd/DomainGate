@@ -90,6 +90,7 @@ public sealed class SetupEngineTests : IDisposable
     {
         public bool Exists { get; set; } = exists;
         public bool Running { get; set; } = running;
+        public bool StartPending { get; set; }
         public int StopCalls { get; private set; }
         public int StartCalls { get; private set; }
         public List<bool> StartTokenCancelledStates { get; } = [];
@@ -97,6 +98,7 @@ public sealed class SetupEngineTests : IDisposable
 
         public bool ServiceExists(string serviceName) => Exists;
         public bool IsServiceRunning(string serviceName) => Running;
+        public bool IsServiceStopped(string serviceName) => Exists && !Running && !StartPending;
         public ServiceConfigSnapshot? CaptureSnapshot(string serviceName) => snapshot;
 
         public Task<bool> StopAndWaitAsync(string serviceName, TimeSpan timeout, CancellationToken ct = default)

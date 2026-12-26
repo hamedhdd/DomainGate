@@ -2,6 +2,13 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.3.10] - 2026-12-26
+
+### Fixed & Changed
+- **Post-Install Health Check Deadline Alignment (`WizardModels.cs`, `Install-DomainGateDC.ps1`):** Raised default `HealthCheckTimeoutSeconds` from `120s` to `240s` so the wizard never rolls back ahead of the server's `180s` boot-time DB retry window plus up to `60s` distributed schema lock wait.
+- **Strict `IsServiceStopped` Contract (`ISetupServices.cs`):** Removed the default interface implementation (`ServiceExists && !IsServiceRunning`) that could treat `StartPending` as stopped, requiring every implementation to explicitly inspect `Stopped`.
+- **Wrapped Transient DB Error Classification (`DatabaseStartupRetry.cs`):** Removed the early `InvalidOperationException` short-circuit so transient `SqlException` (e.g., `40613`), `PostgresException` (`57P03`/`08*`), `NpgsqlException`, and transient `DbException` errors wrapped inside `InvalidOperationException` (such as from `VerifyAllDbSetsAsync`) are properly retried while bare/permission errors still fail immediately.
+
 ## [2.3.9] - 2026-12-26
 
 ### Fixed & Changed

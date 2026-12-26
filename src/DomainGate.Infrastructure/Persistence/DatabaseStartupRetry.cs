@@ -62,10 +62,9 @@ public static class DatabaseStartupRetry
         if (ex is OperationCanceledException)
             return false;
 
-        // Actionable schema/permission/missing-DB diagnostics wrap into InvalidOperationException -> fail fast.
-        if (ex is InvalidOperationException && !HasNetworkCauseInChain(ex))
-            return false;
-
+        // Walk the entire exception chain (including wrappers like InvalidOperationException from
+        // VerifyAllDbSetsAsync) so transient SqlException/PostgresException/NpgsqlException/DbException
+        // inner errors are retried, while bare InvalidOperationException or permanent SQLSTATE/error numbers return false.
         for (Exception? cur = ex; cur is not null; cur = cur.InnerException)
         {
             switch (cur)

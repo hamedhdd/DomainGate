@@ -128,10 +128,10 @@ public sealed class WizardInstallOptions
     public bool RunPostInstallHealthCheck { get; set; } = true;
     /// <summary>
     /// Total seconds the post-install health check polls /api/v1/health before failing and triggering rollback.
-    /// Allows time for initial database creation, schema upgrades, or boot-time DB retries while still
-    /// failing immediately if the Windows service transitions to Stopped.
+    /// Defaults to 240s to cover the server's 180s boot-time DB retry window plus up to 60s distributed
+    /// schema lock wait, while still failing immediately if the Windows service transitions to Stopped.
     /// </summary>
-    public int HealthCheckTimeoutSeconds { get; set; } = 120;
+    public int HealthCheckTimeoutSeconds { get; set; } = 240;
     public bool DryRun { get; set; }
 }
 

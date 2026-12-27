@@ -74,27 +74,78 @@ public static class RelayCrypto
     }
 
     /// <summary>
-    /// Deterministically derives 2 distinct 2-digit decoy numbers (10-99) from challengeId + challengeNonce
-    /// and returns all 3 options sorted ascending so repeated polls return identical choices without leaking
-    /// which number is the real matchNumber.
+    /// Generates cryptographically random distinct 2-digit decoy numbers (10-99) alongside the real
+    /// <paramref name="matchNumber"/> and returns all options sorted ascending.
+    /// The caller MUST persist these choices on the PushChallenge row at creation time so repeated
+    /// polls return identical options without any public-seed derivation oracle.
     /// </summary>
-    public static IReadOnlyList<string> BuildMatchNumberChoices(Guid challengeId, string challengeNonce, string matchNumber)
+    public static IReadOnlyList<string> GenerateRandomMatchNumberChoices(string matchNumber, int choiceCount = 3)
     {
         if (!int.TryParse(matchNumber?.Trim(), out int realNum) || realNum is < 10 or > 99)
             return [];
 
-        byte[] seed = SHA256.HashData(Encoding.UTF8.GetBytes($"DGv2|CHOICES|{challengeId:N}|{challengeNonce.Trim()}"));
-        int d1 = 10 + (BinaryPrimitives.ReadUInt16BigEndian(seed.AsSpan(0, 2)) % 90);
-        if (d1 == realNum)
-            d1 = realNum == 99 ? 10 : realNum + 1;
+        int targetCount = Math.Clamp(choiceCount, 3, 6);
+        var numbers = new HashSet<int> { realNum };
+        while (numbers.Count < targetCount)
+        {
+            numbers.Add(RandomNumberGenerator.GetInt32(10, 100));
+        }
 
-        int d2 = 10 + (BinaryPrimitives.ReadUInt16BigEndian(seed.AsSpan(2, 2)) % 90);
-        while (d2 == realNum || d2 == d1)
-            d2 = d2 == 99 ? 10 : d2 + 1;
-
-        int[] sorted = [realNum, d1, d2];
+        int[] sorted = [.. numbers];
         Array.Sort(sorted);
-        return [sorted[0].ToString("D2"), sorted[1].ToString("D2"), sorted[2].ToString("D2")];
+        return sorted.Select(n => n.ToString("D2")).ToArray();
+    }
+
+    /// <summary>
+    /// Parses a persisted comma-separated list of 2-digit match choices (e.g. "14,47,82").
+    /// </summary>
+    public static IReadOnlyList<string> ParseMatchNumberChoicesCsv(string? csv)
+    {
+        if (string.IsNullOrWhiteSpace(csv))
+            return [];
+
+        var parsed = new List<string>(6);
+        foreach (string part in csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (part.Length == 2 && int.TryParse(part, out int n) && n is >= 10 and <= 99)
+                parsed.Add(n.ToString("D2"));
+        }
+        return parsed.Count >= 3 ? parsed : [];
+    }
+
+    /// <summary>
+    /// Server-secret-keyed HMAC fallback for legacy in-flight PushChallenge rows that predate
+    /// persisted <c>MatchNumberChoicesCsv</c>. Uses a secret known ONLY to DomainGate.Server so
+    /// neither the Relay nor a modified mobile client can compute which options are decoys.
+    /// </summary>
+    public static IReadOnlyList<string> BuildMatchNumberChoicesFromServerSecret(
+        ReadOnlySpan<byte> serverSecret,
+        Guid challengeId,
+        string matchNumber,
+        int choiceCount = 3)
+    {
+        if (serverSecret.Length < 16)
+            throw new ArgumentException("Server secret must be at least 16 bytes.", nameof(serverSecret));
+        if (!int.TryParse(matchNumber?.Trim(), out int realNum) || realNum is < 10 or > 99)
+            return [];
+
+        int targetCount = Math.Clamp(choiceCount, 3, 6);
+        byte[] seed = HMACSHA256.HashData(serverSecret, Encoding.UTF8.GetBytes($"DGv2|CHOICES|{challengeId:N}"));
+        var numbers = new HashSet<int> { realNum };
+        int offset = 0;
+        while (numbers.Count < targetCount && offset + 2 <= seed.Length)
+        {
+            int candidate = 10 + (BinaryPrimitives.ReadUInt16BigEndian(seed.AsSpan(offset, 2)) % 90);
+            offset += 2;
+            while (!numbers.Add(candidate))
+            {
+                candidate = candidate == 99 ? 10 : candidate + 1;
+            }
+        }
+
+        int[] sorted = [.. numbers];
+        Array.Sort(sorted);
+        return sorted.Select(n => n.ToString("D2")).ToArray();
     }
 
     public static string ComputeSha256Hex(string utf8Text) =>

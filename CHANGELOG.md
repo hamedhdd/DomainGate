@@ -2,6 +2,24 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.5.2] - 2026-12-27
+
+### Security & Fixed (Single-Try Number Match, Random Decoys, Android 15 FGS & Strict Relay Binding)
+- **Single-Try Number Matching & Anti-Fatigue Alerting (`MfaOrchestrator.cs`, `ApprovalActivity.kt`, `RelayApiClient.kt`):**
+  - Failing a 2-digit number match now immediately transitions the `PushChallenge` to `FailedMatch` on the **first** wrong tap (removing the 3-tries-on-3-choices bypass where a user under push fatigue could tap every choice to accidentally approve an attacker).
+  - Wrong-number taps now count toward the shared `"3 denies in 10 minutes"` 5-minute cooldown bucket (`push-deny:{domain}\{user}`) and emit dedicated `SecurityAlert_PushWrongMatchNumber` (and `SecurityAlert_PushFatigueDetected` on repeat) SIEM audit events.
+  - `ApprovalActivity` now clears `activeChallengeState` immediately upon any signed rejection and displays `"Wrong number — sign-in blocked. Try again on Windows."` instead of leaving the challenge tappable.
+- **Unpredictable Server-Side CSPRNG Decoys (`Entities.cs`, `DatabaseSchemaUpgrader.cs`, `RelayCrypto.cs`, `MfaOrchestrator.cs`, `RelayKeyStore.cs`, `RelayRpcDispatcher.cs`):**
+  - Eliminated the public-seed (`challengeId + challengeNonce`) decoy derivation oracle. `MfaOrchestrator.InitiatePushAsync` now generates two cryptographically random distinct decoys (`RandomNumberGenerator.GetInt32`) and persists the sorted choices on `PushChallenges.MatchNumberChoicesCsv` (auto-migrated on SQLite, SQL Server, and PostgreSQL).
+  - For legacy in-flight rows predating the column, `RelayKeyStore.DeriveFallbackMatchNumberChoices` uses an HMAC-SHA256 secret derived strictly from the cluster-private server-signing key so neither the Relay nor a modified mobile client can determine which options are decoys.
+- **Android 15 Foreground Service Compliance & FCM-Primary Wake (`RelayWakeService.kt`, `BootCompletedReceiver.kt`, `DomainGateMessagingService.kt`, `AndroidManifest.xml`, `MainActivity.kt`, `AccountsAndStatusScreens.kt`, `NotificationHelper.kt`):**
+  - Made FCM the primary wake delivery mechanism whenever Firebase is bundled and registered with the Relay, stopping `RelayWakeService` automatically when FCM is active.
+  - Migrated the non-FCM fallback wake listener from `dataSync` (subject to Android 15's 6-hour limit and `BOOT_COMPLETED` block) to `foregroundServiceType="specialUse"` with `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`, overrode `onTimeout(startId, fgsType)` to call `stopSelf()` cleanly, surfaced a `"Background listener stopped — open app"` warning banner + quiet reminder notification if paused/restricted after reboot, and automatically reconnected on `MainActivity.onResume()`.
+- **Strict Notification Challenge Matching (`ApprovalActivity.kt`):** When opened for a specific notification's `challengeId` that is no longer pending, `ApprovalActivity` now displays `"This sign-in request has expired or was already handled."` instead of falling back to another pending sign-in request.
+- **Auto-Logon 60-Second TTL (`DomainGateCredential.h`):** Stamped `PendingAutoLogonData` with `steady_clock::now()` and discarded/scrubbed entries older than 60 seconds inside `ProviderAutoLogonBridge::TakePending` so staged credentials and decision tokens never linger in memory.
+- **Strict Relay `Urls` Validation (`RelayListenEndpointParser.cs`, `DomainGate.Relay/Program.cs`):** Refuses to start if an `https://` URL is configured alongside `InternalStatusPort` (preventing silent downgrade to plaintext HTTP), if an unrecognized hostname would be silently dropped, or if a public listen port collides with `InternalStatusPort`.
+- **Android App Version Alignment (`mobile/android/app/build.gradle.kts`):** Updated Android `versionName` to `2.5.2` (`versionCode = 252`) to match the unified solution version.
+
 ## [2.5.1] - 2026-12-27
 
 ### Changed (Windows LogonUI Automatic Sign-In on Push Approval)

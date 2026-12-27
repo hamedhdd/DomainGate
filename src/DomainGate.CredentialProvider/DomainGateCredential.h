@@ -92,6 +92,7 @@ struct ApprovedPushState {
 
 struct PendingAutoLogonData {
     bool active = false;
+    std::chrono::steady_clock::time_point createdAt{};
     std::wstring userSid;
     std::wstring rawUsername;
     SecureWString password;
@@ -101,6 +102,7 @@ struct PendingAutoLogonData {
 
     void Clear() noexcept {
         active = false;
+        createdAt = {};
         userSid.clear();
         rawUsername.clear();
         password.scrub();
@@ -155,6 +157,7 @@ struct ProviderAutoLogonBridge {
             pending.Clear();
             pending = std::move(data);
             pending.active = true;
+            pending.createdAt = std::chrono::steady_clock::now();
             ev = events;
             ctx = adviseContext;
             if (ev) ev->AddRef();
@@ -176,6 +179,16 @@ struct ProviderAutoLogonBridge {
         out.Clear();
         std::lock_guard<std::mutex> lock(mutex);
         if (!pending.active) return false;
+
+        // Enforce a 60-second TTL so staged password & decision token never linger in memory
+        // if LogonUI does not re-enumerate tiles promptly.
+        constexpr auto kAutoLogonTtl = std::chrono::seconds(60);
+        if (pending.createdAt == std::chrono::steady_clock::time_point{} ||
+            (std::chrono::steady_clock::now() - pending.createdAt) > kAutoLogonTtl) {
+            pending.Clear();
+            return false;
+        }
+
         out = std::move(pending);
         pending.Clear();
         return out.active;

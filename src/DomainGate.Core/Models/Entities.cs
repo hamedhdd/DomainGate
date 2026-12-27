@@ -108,11 +108,16 @@ public sealed class PushChallenge
     public LogonScenario Scenario { get; set; }
     public bool IsSelfService { get; set; }
     /// <summary>
-    /// When false (default), mobile approval uses One-Tap Approve + Biometric without typing a 2-digit number.
-    /// When true (policy opt-in or self-service factor-change step-up), the 2-digit MatchNumber is verified.
+    /// Safe-by-default anti-MFA-fatigue: true requires 2-digit number matching; false (One-Tap Approve + Biometric)
+    /// is only allowed when an explicit policy rule opts out for local console WorkstationUnlock.
     /// </summary>
-    public bool RequireNumberMatch { get; set; }
+    public bool RequireNumberMatch { get; set; } = true;
     public string MatchNumber { get; set; } = string.Empty;
+    /// <summary>
+    /// Server-generated CSPRNG sorted CSV of 2-digit choices (real number + random decoys, e.g. "14,47,82")
+    /// persisted once at challenge creation so polls are identical without any client-computable decoy seed.
+    /// </summary>
+    public string? MatchNumberChoicesCsv { get; set; }
     public string ChallengeNonce { get; set; } = string.Empty;
     public PushChallengeStatus Status { get; set; } = PushChallengeStatus.Pending;
     public int MatchFailures { get; set; }

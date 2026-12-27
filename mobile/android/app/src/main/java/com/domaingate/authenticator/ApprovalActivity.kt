@@ -230,9 +230,21 @@ class ApprovalActivity : FragmentActivity() {
                     }.onFailure { lastErr = it.message }
                 }
 
-                activeChallengeState = matched ?: fallbackFirst
-                if (activeChallengeState == null && lastErr != null) {
-                    errorMessageState = lastErr
+                if (!targetId.isNullOrBlank()) {
+                    // Never substitute a different sign-in request when launched for a specific notification.
+                    activeChallengeState = matched
+                    if (matched == null) {
+                        if (lastErr != null) {
+                            errorMessageState = lastErr
+                        } else {
+                            completedMessageState = "This sign-in request has expired or was already handled."
+                        }
+                    }
+                } else {
+                    activeChallengeState = fallbackFirst
+                    if (activeChallengeState == null && lastErr != null) {
+                        errorMessageState = lastErr
+                    }
                 }
             } catch (ex: Exception) {
                 errorMessageState = ex.message ?: "Unable to load sign-in request."
@@ -294,8 +306,14 @@ class ApprovalActivity : FragmentActivity() {
                             ).getOrThrow()
                             NotificationHelper.cancelNotification(applicationContext, d.challengeId)
                             activeChallengeState = null
-                            completedMessageState = resp.message.ifBlank {
-                                if (approved) "Sign-in approved." else "Sign-in denied."
+                            completedMessageState = if (resp.accepted) {
+                                resp.message.ifBlank {
+                                    if (approved) "Sign-in approved." else "Sign-in denied."
+                                }
+                            } else {
+                                resp.message.ifBlank {
+                                    "Wrong number — sign-in blocked. Try again on Windows."
+                                }
                             }
                         } catch (ex: Exception) {
                             errorMessageState = ex.message ?: "Failed to submit signed decision."

@@ -27,16 +27,20 @@ builder.WebHost.ConfigureKestrel(k =>
     // can never forward external traffic to the diagnostics endpoint even if it strips X-Forwarded-For.
     if (internalStatusPort > 0)
     {
-        foreach (string rawUrl in capturedConfiguredUrls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        var endpoints = RelayListenEndpointParser.ParsePublicHttpUrls(capturedConfiguredUrls, internalStatusPort);
+        foreach (var ep in endpoints)
         {
-            if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var u))
+            switch (ep.Kind)
             {
-                if (u.Host is "0.0.0.0" or "*" or "+")
-                    k.ListenAnyIP(u.Port);
-                else if (IPAddress.TryParse(u.Host, out var ip))
-                    k.Listen(ip, u.Port);
-                else if (u.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-                    k.ListenLocalhost(u.Port);
+                case RelayBindKind.AnyIp:
+                    k.ListenAnyIP(ep.Port);
+                    break;
+                case RelayBindKind.Localhost:
+                    k.ListenLocalhost(ep.Port);
+                    break;
+                case RelayBindKind.SpecificIp:
+                    k.Listen(ep.Address!, ep.Port);
+                    break;
             }
         }
         k.Listen(IPAddress.Loopback, internalStatusPort);

@@ -74,6 +74,7 @@ public static class DatabaseSchemaUpgrader
         new("PushChallenges", "DecisionTokenIssuedAtUtc", SchemaColumnType.DateTimeOffset, true),
         new("PushChallenges", "IsSelfService", SchemaColumnType.Boolean, false, "0"),
         new("PushChallenges", "RequireNumberMatch", SchemaColumnType.Boolean, false, "0"),
+        new("PushChallenges", "MatchNumberChoicesCsv", SchemaColumnType.Text, true, null, 32),
 
         // RegisteredMachines
         new("RegisteredMachines", "ApprovalStatus", SchemaColumnType.Text, false, "'Approved'"),

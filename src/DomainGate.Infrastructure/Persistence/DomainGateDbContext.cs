@@ -72,6 +72,7 @@ public sealed class DomainGateDbContext : DbContext
             e.Property(x => x.MachineName).HasMaxLength(128).IsRequired();
             e.Property(x => x.ClientIp).HasMaxLength(64);
             e.Property(x => x.MatchNumber).HasMaxLength(8).IsRequired();
+            e.Property(x => x.MatchNumberChoicesCsv).HasMaxLength(32);
             e.Property(x => x.ChallengeNonce).HasMaxLength(128).IsRequired();
             e.Property(x => x.CorrelationId).HasMaxLength(64);
             e.HasIndex(x => new { x.UserId, x.Status, x.ExpiresAtUtc });

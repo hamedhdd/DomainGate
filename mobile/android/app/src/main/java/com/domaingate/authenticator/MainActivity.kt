@@ -91,6 +91,7 @@ class MainActivity : FragmentActivity() {
         }
 
         setContent {
+            val wakeStatus by RelayWakeService.statusFlow.collectAsState()
             DomainGateTheme {
                 // Lightweight foreground check complements instant background RelayWakeService & FCM
                 LaunchedEffect(accountsState.size, showPairScreenState) {
@@ -140,9 +141,14 @@ class MainActivity : FragmentActivity() {
                             if (selectedTabState == 0) {
                                 AccountsScreen(
                                     accounts = accountsState,
+                                    wakeStatus = wakeStatus,
                                     isRefreshing = isRefreshingState,
                                     statusMessage = statusMessageState,
                                     onRefreshNow = { pollAllAccountsInteractive() },
+                                    onReconnectListener = {
+                                        RelayWakeService.syncServiceState(this@MainActivity)
+                                        syncFcmTokensForAllAccounts()
+                                    },
                                     onAddAccount = {
                                         if (vaultLockedErrorState != null) {
                                             statusMessageState = vaultLockedErrorState
@@ -167,8 +173,13 @@ class MainActivity : FragmentActivity() {
                             } else {
                                 StatusDiagnosticsScreen(
                                     accounts = accountsState,
+                                    wakeStatus = wakeStatus,
                                     healthByRelay = relayHealthMap,
                                     isChecking = isRefreshingState,
+                                    onReconnectListener = {
+                                        RelayWakeService.syncServiceState(this@MainActivity)
+                                        syncFcmTokensForAllAccounts()
+                                    },
                                     onRunDiagnostics = { runRelayDiagnostics() }
                                 )
                             }
@@ -176,6 +187,14 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (accountsState.isNotEmpty()) {
+            // Returning to foreground always allows reconnecting the fallback wake listener if Android 15 paused it.
+            RelayWakeService.syncServiceState(this)
         }
     }
 
@@ -229,13 +248,14 @@ class MainActivity : FragmentActivity() {
                 accountsState.clear()
                 accountsState.addAll(accountStore.listAccounts())
 
-                // Start instant background push listener + register FCM token if bundled
-                RelayWakeService.syncServiceState(this@MainActivity)
+                // Register FCM as primary wake path when available; fall back to Relay wake-stream otherwise.
                 val fcmRegistered = registerCurrentFcmTokenForAccount(paired)
+                accountStore.markFcmRegisteredForRelay(fcmRegistered)
+                RelayWakeService.syncServiceState(this@MainActivity)
 
                 showPairScreenState = false
                 incomingPairUriState = null
-                val pushNote = if (fcmRegistered) "FCM + Relay push active" else "Instant Relay push active"
+                val pushNote = if (fcmRegistered) "FCM push active" else "Relay wake-stream active"
                 statusMessageState = "Paired ${paired.userDisplay} (${if (strongBox) "StrongBox" else "Keystore TEE"} · $pushNote)."
             } catch (ex: Exception) {
                 keyManager.deleteAccountKeys(accountId)
@@ -267,10 +287,22 @@ class MainActivity : FragmentActivity() {
 
     private fun syncFcmTokensForAllAccounts() {
         lifecycleScope.launch {
-            val token = fetchCurrentFcmToken() ?: return@launch
-            for (acct in accountsState.toList()) {
-                runCatching { relayApi.registerPushToken(acct, token) }
+            val token = fetchCurrentFcmToken()
+            if (token == null) {
+                accountStore.markFcmRegisteredForRelay(false)
+                RelayWakeService.syncServiceState(this@MainActivity)
+                return@launch
             }
+            val currentAccounts = accountsState.toList()
+            if (currentAccounts.isEmpty()) return@launch
+            var allOk = true
+            for (acct in currentAccounts) {
+                if (relayApi.registerPushToken(acct, token).isFailure) {
+                    allOk = false
+                }
+            }
+            accountStore.markFcmRegisteredForRelay(allOk)
+            RelayWakeService.syncServiceState(this@MainActivity)
         }
     }
 

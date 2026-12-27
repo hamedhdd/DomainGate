@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
@@ -62,11 +62,16 @@
             </intent-filter>
         </service>
 
-        <!-- Lightweight zero-Firebase background wake-up listener (WSS:443 to Relay /wake-stream) -->
+        <!-- Fallback zero-Firebase background wake-up listener (WSS:443 to Relay /wake-stream).
+             Only started on devices/deployments where Firebase Cloud Messaging (FCM) is unavailable. -->
         <service
             android:name=".push.RelayWakeService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintains an encrypted zero-knowledge WebSocket wake listener for on-premises enterprise 2FA sign-in approvals on devices without Google Play or Firebase Cloud Messaging." />
+        </service>
 
         <receiver
             android:name=".push.BootCompletedReceiver"

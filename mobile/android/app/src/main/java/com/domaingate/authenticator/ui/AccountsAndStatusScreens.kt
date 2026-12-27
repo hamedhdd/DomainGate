@@ -27,14 +27,17 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.domaingate.authenticator.data.PairedAccount
 import com.domaingate.authenticator.data.RelayHealthResponse
-import com.domaingate.authenticator.push.RelayWakeService
+import com.domaingate.authenticator.push.WakeListenerMode
+import com.domaingate.authenticator.push.WakeListenerStatus
 
 @Composable
 fun AccountsScreen(
     accounts: List<PairedAccount>,
+    wakeStatus: WakeListenerStatus,
     isRefreshing: Boolean,
     statusMessage: String?,
     onRefreshNow: () -> Unit,
+    onReconnectListener: () -> Unit,
     onAddAccount: () -> Unit,
     onRemoveAccount: (PairedAccount) -> Unit
 ) {
@@ -42,6 +45,7 @@ fun AccountsScreen(
     val dark = isSystemInDarkTheme()
     val approveColor = if (dark) ApproveGreenDark else ApproveGreen
     val denyColor = if (dark) DenyRedDark else DenyRed
+    val warnColor = if (dark) WarnAmberDark else WarnAmber
     var confirmRemove by remember { mutableStateOf<PairedAccount?>(null) }
 
     Column(
@@ -72,6 +76,39 @@ fun AccountsScreen(
                     imageVector = Icons.Rounded.Add,
                     contentDescription = "Add account"
                 )
+            }
+        }
+
+        if (wakeStatus.isStoppedNeedingAttention) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = warnColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, warnColor),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "Background listener stopped",
+                            color = cs.onSurface,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            wakeStatus.message.ifBlank { "Open app or tap Reconnect to resume push alerts." },
+                            color = cs.onSurfaceVariant,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = onReconnectListener) {
+                        Text("Reconnect", color = warnColor, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
 
@@ -191,8 +228,10 @@ fun AccountsScreen(
 @Composable
 fun StatusDiagnosticsScreen(
     accounts: List<PairedAccount>,
+    wakeStatus: WakeListenerStatus,
     healthByRelay: Map<String, Result<RelayHealthResponse>>,
     isChecking: Boolean,
+    onReconnectListener: () -> Unit,
     onRunDiagnostics: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
@@ -207,7 +246,6 @@ fun StatusDiagnosticsScreen(
     } else true
     val pm = context.getSystemService(PowerManager::class.java)
     val batteryUnrestricted = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
-    val liveStreams = RelayWakeService.connectedStreamCount
 
     Column(
         modifier = Modifier
@@ -228,16 +266,30 @@ fun StatusDiagnosticsScreen(
                 Text("Device readiness", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = cs.onSurface)
                 DetailRow("Notifications permission", if (notifGranted) "Granted" else "Disabled (enable in Android Settings)")
                 DetailRow(
-                    "Instant push wake stream",
+                    "Push wake delivery",
                     when {
                         accounts.isEmpty() -> "Idle (pair an account first)"
-                        liveStreams > 0 -> "Connected ($liveStreams/${accounts.size} live stream active)"
-                        else -> "Connecting to Relay…"
+                        wakeStatus.mode == WakeListenerMode.FCM_PRIMARY -> "FCM active (primary)"
+                        wakeStatus.mode == WakeListenerMode.STREAM_CONNECTED ->
+                            "Relay wake-stream (${wakeStatus.connectedStreams}/${accounts.size} connected)"
+                        wakeStatus.mode == WakeListenerMode.STREAM_CONNECTING -> "Connecting to Relay wake-stream…"
+                        wakeStatus.isStoppedNeedingAttention -> "Background listener stopped — open app / tap Reconnect"
+                        else -> "Initializing…"
                     }
                 )
+                if (wakeStatus.isStoppedNeedingAttention) {
+                    OutlinedButton(
+                        onClick = onReconnectListener,
+                        border = BorderStroke(1.dp, warnColor),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Reconnect background listener", color = warnColor)
+                    }
+                }
                 DetailRow(
                     "Battery optimization",
-                    if (batteryUnrestricted) "Unrestricted (recommended)" else "Optimized — disable for instant background notifications"
+                    if (batteryUnrestricted) "Unrestricted (recommended)" else "Optimized — disable for reliable background delivery"
                 )
             }
         }

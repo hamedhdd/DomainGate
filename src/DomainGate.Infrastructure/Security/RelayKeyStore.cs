@@ -36,6 +36,7 @@ public sealed class RelayKeyStore : IDisposable
     private readonly object _sync = new();
     private ECDsa? _relayClientKey;
     private ECDsa? _serverSigningKey;
+    private byte[] _choiceFallbackSecret = [];
 
     private string _relayClientPublicKeyPem = string.Empty;
     private string _serverSigningPublicKeyPem = string.Empty;
@@ -111,6 +112,18 @@ public sealed class RelayKeyStore : IDisposable
             return RelayCrypto.SignUtf8DerBase64(
                 _serverSigningKey!,
                 RelayCrypto.BuildServerResponseCanonical(tenantId, clientNonce, action, deviceId, statusCode, bodyJson));
+    }
+
+    /// <summary>
+    /// Server-secret-keyed fallback for legacy in-flight PushChallenges created before persisted
+    /// MatchNumberChoicesCsv existed. Uses a 32-byte HKDF secret derived strictly from the cluster-shared
+    /// private server-signing key so neither the Relay nor a phone can derive which numbers are decoys.
+    /// </summary>
+    public IReadOnlyList<string> DeriveFallbackMatchNumberChoices(Guid challengeId, string matchNumber)
+    {
+        EnsureLoaded();
+        lock (_sync)
+            return RelayCrypto.BuildMatchNumberChoicesFromServerSecret(_choiceFallbackSecret, challengeId, matchNumber);
     }
 
     private async Task<ECDsa> LoadOrCreateDbKeyAsync(
@@ -270,6 +283,24 @@ public sealed class RelayKeyStore : IDisposable
         _serverSigningPublicKeySpkiDer = _serverSigningKey.ExportSubjectPublicKeyInfo();
         _serverSigningPublicKeyB64 = Convert.ToBase64String(_serverSigningPublicKeySpkiDer);
         _serverSigningKeyFingerprint = RelayCrypto.ComputePublicKeyFingerprint(_serverSigningPublicKeySpkiDer);
+
+        if (_choiceFallbackSecret.Length > 0)
+            CryptographicOperations.ZeroMemory(_choiceFallbackSecret);
+        byte[] pkcs8 = _serverSigningKey.ExportPkcs8PrivateKey();
+        try
+        {
+            _choiceFallbackSecret = HKDF.DeriveKey(
+                HashAlgorithmName.SHA256,
+                pkcs8,
+                32,
+                salt: null,
+                info: Encoding.UTF8.GetBytes("DomainGate-MatchChoicesFallback-v2"));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pkcs8);
+        }
+
         IsInitialized = true;
     }
 
@@ -285,6 +316,11 @@ public sealed class RelayKeyStore : IDisposable
             _serverSigningKey?.Dispose();
             _relayClientKey = null;
             _serverSigningKey = null;
+            if (_choiceFallbackSecret.Length > 0)
+            {
+                CryptographicOperations.ZeroMemory(_choiceFallbackSecret);
+                _choiceFallbackSecret = [];
+            }
             IsInitialized = false;
         }
     }

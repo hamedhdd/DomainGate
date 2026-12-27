@@ -93,24 +93,186 @@ public sealed class RelayEndToEndTests
     }
 
     [Fact]
-    public void BuildMatchNumberChoices_IsDeterministicPerChallenge_SortedAndContainsRealNumber()
+    public void MatchNumberChoices_RandomGeneratorAndServerSecretFallback_PreventPublicSeedOracle()
     {
-        Guid id = Guid.NewGuid();
-        string nonce1 = NewNonce();
-        string nonce2 = NewNonce();
+        // 1. CSPRNG generator produces 3 sorted distinct 2-digit numbers containing the real number
+        var gen1 = RelayCrypto.GenerateRandomMatchNumberChoices("47");
+        Assert.Equal(3, gen1.Count);
+        Assert.Contains("47", gen1);
+        Assert.Equal(3, gen1.Distinct().Count());
+        Assert.True(string.CompareOrdinal(gen1[0], gen1[1]) < 0 && string.CompareOrdinal(gen1[1], gen1[2]) < 0);
 
-        var first = RelayCrypto.BuildMatchNumberChoices(id, nonce1, "47");
-        var second = RelayCrypto.BuildMatchNumberChoices(id, nonce1, "47");
+        // Parse CSV round-trip
+        var parsed = RelayCrypto.ParseMatchNumberChoicesCsv(string.Join(',', gen1));
+        Assert.Equal(gen1, parsed);
+
+        // 2. Server-secret fallback is deterministic for the same server secret, but changes with a different secret
+        Guid id = Guid.NewGuid();
+        byte[] secretA = RandomNumberGenerator.GetBytes(32);
+        byte[] secretB = RandomNumberGenerator.GetBytes(32);
+
+        var first = RelayCrypto.BuildMatchNumberChoicesFromServerSecret(secretA, id, "47");
+        var second = RelayCrypto.BuildMatchNumberChoicesFromServerSecret(secretA, id, "47");
         Assert.Equal(3, first.Count);
-        Assert.Equal(first, second); // Repeated polls return identical 3 numbers (zero oracle leak)
+        Assert.Equal(first, second);
         Assert.Contains("47", first);
         Assert.Equal(3, first.Distinct().Count());
         Assert.True(string.CompareOrdinal(first[0], first[1]) < 0 && string.CompareOrdinal(first[1], first[2]) < 0);
 
-        // A new challenge gets fresh choices
-        var other = RelayCrypto.BuildMatchNumberChoices(Guid.NewGuid(), nonce2, "47");
-        Assert.Equal(3, other.Count);
-        Assert.Contains("47", other);
+        // Verify a phone without the server secret cannot reproduce decoys from public fields alone
+        Assert.Throws<ArgumentException>(() => RelayCrypto.BuildMatchNumberChoicesFromServerSecret(new byte[4], id, "47"));
+        bool differsAcrossDifferentSecret = Enumerable.Range(0, 10).Any(_ =>
+        {
+            var gid = Guid.NewGuid();
+            var a = RelayCrypto.BuildMatchNumberChoicesFromServerSecret(secretA, gid, "47");
+            var b = RelayCrypto.BuildMatchNumberChoicesFromServerSecret(secretB, gid, "47");
+            return !a.SequenceEqual(b);
+        });
+        Assert.True(differsAcrossDifferentSecret);
+    }
+
+    [Fact]
+    public void RelayListenEndpointParser_RefusesHttpsDowngrade_UnsupportedHostnames_AndPortCollisions()
+    {
+        // Refuses https:// (never silently downgrades to plaintext HTTP)
+        Assert.Throws<InvalidOperationException>(() =>
+            RelayListenEndpointParser.ParsePublicHttpUrls("https://0.0.0.0:8488", internalStatusPort: 8489));
+        Assert.Throws<InvalidOperationException>(() =>
+            RelayListenEndpointParser.ParsePublicHttpUrls("https://*:8488", internalStatusPort: 8489));
+
+        // Refuses unrecognized hostnames (never silently drops them)
+        Assert.Throws<InvalidOperationException>(() =>
+            RelayListenEndpointParser.ParsePublicHttpUrls("http://relay.corp.internal:8488", internalStatusPort: 8489));
+
+        // Refuses empty URLs and port collisions with loopback InternalStatusPort
+        Assert.Throws<InvalidOperationException>(() =>
+            RelayListenEndpointParser.ParsePublicHttpUrls("", internalStatusPort: 8489));
+        Assert.Throws<InvalidOperationException>(() =>
+            RelayListenEndpointParser.ParsePublicHttpUrls("http://127.0.0.1:8489", internalStatusPort: 8489));
+        Assert.Throws<InvalidOperationException>(() =>
+            RelayListenEndpointParser.ParsePublicHttpUrls("http://0.0.0.0:8489", internalStatusPort: 8489));
+
+        // Valid multi-endpoint HTTP list parses cleanly
+        var eps = RelayListenEndpointParser.ParsePublicHttpUrls(
+            "http://127.0.0.1:8488;http://172.23.0.1:8488;http://localhost:8080;http://*:8081",
+            internalStatusPort: 8489);
+        Assert.Equal(4, eps.Count);
+        Assert.Equal(RelayBindKind.SpecificIp, eps[0].Kind);
+        Assert.Equal(IPAddress.Loopback, eps[0].Address);
+        Assert.Equal(8488, eps[0].Port);
+        Assert.Equal(RelayBindKind.SpecificIp, eps[1].Kind);
+        Assert.Equal(IPAddress.Parse("172.23.0.1"), eps[1].Address);
+        Assert.Equal(RelayBindKind.Localhost, eps[2].Kind);
+        Assert.Equal(8080, eps[2].Port);
+        Assert.Equal(RelayBindKind.AnyIp, eps[3].Kind);
+        Assert.Equal(8081, eps[3].Port);
+    }
+
+    [Fact]
+    public async Task WrongMatchNumber_FailsOnFirstAttempt_CountsTowardDenyCooldown_AndWritesSecurityAlert()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-wrong-match-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "wm.db");
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddDbContext<DomainGateDbContext>(opt => opt.UseSqlite($"Data Source={dbPath}"));
+            services.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
+            services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
+            services.AddSingleton<ITokenHasher>(new HmacTokenHasher(masterKey));
+            services.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
+            services.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
+            services.AddSingleton<IDecisionTokenService>(new HmacDecisionTokenService(masterKey));
+            services.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
+            services.AddSingleton<IDomainCanonicalizer>(IdentityDomainCanonicalizer.Instance);
+            services.AddScoped<IUserRepository, UserRepository>();
+            services.AddScoped<IPushChallengeRepository, PushChallengeRepository>();
+            services.AddScoped<IMachineRepository, MachineRepository>();
+            services.AddScoped<IAuditRepository, AuditRepository>();
+            services.AddScoped<IAuditLogger, CompositeAuditLogger>();
+            services.AddScoped<IMfaFactorProvider, TotpFactorProvider>();
+            services.AddScoped<IMfaFactorProvider, RecoveryCodeFactorProvider>();
+            services.AddScoped<MfaOrchestrator>();
+            services.AddLogging();
+            await using var sp = services.BuildServiceProvider();
+            using var scope = sp.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            var user = new UserAccount { Domain = "ABR", SamAccountName = "bob", DisplayName = "Bob" };
+            using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var device = new PushDevice
+            {
+                User = user,
+                UserId = user.Id,
+                DeviceName = "Test Phone",
+                PublicKeySpkiPem = phoneKey.ExportSubjectPublicKeyInfoPem(),
+                RelayRoutingId = "route-bob",
+                DeviceTokenHash = "hash",
+                IsActive = true
+            };
+            db.Users.Add(user);
+            db.PushDevices.Add(device);
+            await db.SaveChangesAsync();
+
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+
+            // Attempt 1: initiate push and tap ONE wrong number -> challenge MUST fail immediately!
+            var init1 = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "ABR", "bob", "WS01", "10.0.0.5", LogonScenario.RemoteDesktop, "corr-wm-1", ForceNumberMatch: true));
+            Assert.True(init1.Succeeded);
+            var row1 = await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == init1.ChallengeId);
+            var choices1 = RelayCrypto.ParseMatchNumberChoicesCsv(row1.MatchNumberChoicesCsv);
+            Assert.Equal(3, choices1.Count);
+            Assert.Contains(init1.MatchNumber, choices1);
+            string wrongChoice1 = choices1.First(c => c != init1.MatchNumber);
+
+            string wrongSig1 = RelayCrypto.SignUtf8DerBase64(phoneKey,
+                RelayCrypto.BuildApprovalPayloadV2("corp", row1.Id, row1.ChallengeNonce, wrongChoice1, approved: true));
+            var (acc1, msg1) = await orch.RespondToPushAsync(new PushResponseRequest(
+                row1.Id, device.Id, true, wrongChoice1, wrongSig1, "10.0.0.5", "corr-wm-1", false, "corp"));
+            Assert.False(acc1);
+            Assert.Contains("Wrong number", msg1);
+
+            var statusAfterFirstWrong = await orch.GetPushStatusAsync(row1.Id, "WS01");
+            Assert.Equal(PushChallengeStatus.FailedMatch, statusAfterFirstWrong.Status);
+
+            // Trying the REAL number immediately afterwards on the same challenge MUST fail (no 2nd try!)
+            string realSig1 = RelayCrypto.SignUtf8DerBase64(phoneKey,
+                RelayCrypto.BuildApprovalPayloadV2("corp", row1.Id, row1.ChallengeNonce, init1.MatchNumber, approved: true));
+            var (acc1Retry, _) = await orch.RespondToPushAsync(new PushResponseRequest(
+                row1.Id, device.Id, true, init1.MatchNumber, realSig1, "10.0.0.5", "corr-wm-1b", false, "corp"));
+            Assert.False(acc1Retry);
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PushWrongMatchNumber"));
+
+            // Attempts 2 & 3 within 10 minutes -> 3rd wrong tap triggers 5-minute fatigue cooldown + alert!
+            for (int i = 2; i <= 3; i++)
+            {
+                var init = await orch.InitiatePushAsync(new PushInitiationRequest(
+                    "ABR", "bob", "WS01", "10.0.0.5", LogonScenario.RemoteDesktop, $"corr-wm-{i}", ForceNumberMatch: true));
+                Assert.True(init.Succeeded);
+                var row = await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == init.ChallengeId);
+                string wrong = RelayCrypto.ParseMatchNumberChoicesCsv(row.MatchNumberChoicesCsv).First(c => c != init.MatchNumber);
+                string sig = RelayCrypto.SignUtf8DerBase64(phoneKey,
+                    RelayCrypto.BuildApprovalPayloadV2("corp", row.Id, row.ChallengeNonce, wrong, approved: true));
+                var (acc, _) = await orch.RespondToPushAsync(new PushResponseRequest(
+                    row.Id, device.Id, true, wrong, sig, "10.0.0.5", $"corr-wm-{i}", false, "corp"));
+                Assert.False(acc);
+            }
+
+            var updatedBob = await db.Users.AsNoTracking().FirstAsync(u => u.Id == user.Id);
+            Assert.NotNull(updatedBob.LockoutUntilUtc);
+            Assert.True(updatedBob.LockoutUntilUtc!.Value > DateTimeOffset.UtcNow.AddMinutes(4));
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PushFatigueDetected"));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
     }
 
     [Fact]
@@ -504,6 +666,15 @@ public sealed class RelayEndToEndTests
         Assert.NotNull(details.MatchNumberChoices);
         Assert.Equal(3, details.MatchNumberChoices!.Count);
         Assert.Contains(rdpInit.MatchNumber, details.MatchNumberChoices);
+
+        // Polling /pending a second time for the same challenge MUST return the exact persisted CSPRNG choices
+        var pendEnvRepeat = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", pendRpc with { ClientNonce = NewNonce() }, RelayJson.Options))
+            .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
+        var itemRepeat = Assert.Single(JsonSerializer.Deserialize<RelayPendingResponse>(pendEnvRepeat!.BodyJson, RelayJson.Options)!.Challenges);
+        var detailsRepeat = JsonSerializer.Deserialize<DecryptedChallengeDetails>(
+            RelayCrypto.EciesDecrypt(phoneEncKey, itemRepeat.EncryptedDetails, Encoding.UTF8.GetBytes($"{tenantId}|{itemRepeat.ChallengeId:N}")),
+            RelayJson.Options)!;
+        Assert.Equal(details.MatchNumberChoices, detailsRepeat.MatchNumberChoices);
 
         // Approve RDP with the 2-digit match number
         string rdpApproveSig = RelayCrypto.SignUtf8DerBase64(phoneSignKey,

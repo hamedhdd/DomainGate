@@ -25,6 +25,7 @@ object NotificationHelper {
     const val CHANNEL_ID = "dg_signin_requests"
     const val RELAY_SERVICE_CHANNEL_ID = "dg_relay_listener"
     const val RELAY_SERVICE_NOTIFICATION_ID = 41001
+    const val LISTENER_STOPPED_NOTIFICATION_ID = 41002
 
     private val recentlyNotified = ConcurrentHashMap<String, Long>()
 
@@ -139,5 +140,34 @@ object NotificationHelper {
         if (normId.isEmpty()) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(normId.hashCode())
+    }
+
+    fun showListenerStoppedNotification(context: Context, reason: String) {
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            LISTENER_STOPPED_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(context, RELAY_SERVICE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_shield)
+            .setContentTitle("Background listener stopped — open app")
+            .setContentText(reason)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setContentIntent(pi)
+            .build()
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(LISTENER_STOPPED_NOTIFICATION_ID, notif)
+    }
+
+    fun cancelListenerStoppedNotification(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(LISTENER_STOPPED_NOTIFICATION_ID)
     }
 }

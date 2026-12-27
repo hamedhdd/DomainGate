@@ -180,9 +180,14 @@ public sealed class RelayRpcDispatcher(
 
         foreach (var c in pending)
         {
-            var choices = c.RequireNumberMatch
-                ? RelayCrypto.BuildMatchNumberChoices(c.Id, c.ChallengeNonce, c.MatchNumber)
-                : null;
+            IReadOnlyList<string>? choices = null;
+            if (c.RequireNumberMatch)
+            {
+                var storedChoices = RelayCrypto.ParseMatchNumberChoicesCsv(c.MatchNumberChoicesCsv);
+                choices = storedChoices.Count >= 3
+                    ? storedChoices
+                    : relayKeys.DeriveFallbackMatchNumberChoices(c.Id, c.MatchNumber);
+            }
 
             var details = new DecryptedChallengeDetails(
                 c.Id,

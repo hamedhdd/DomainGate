@@ -27,6 +27,7 @@ class SecureAccountStore(context: Context) {
     private val keyAlias = "dg_accounts_vault_aes256_v1"
     private val storeFile = File(context.noBackupFilesDir, "paired_accounts.vault")
     private val fcmTokenFile = File(context.noBackupFilesDir, "last_fcm_token.txt")
+    private val fcmRegisteredFile = File(context.noBackupFilesDir, "fcm_registered.flag")
     private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
     @Synchronized
@@ -67,8 +68,27 @@ class SecureAccountStore(context: Context) {
 
     @Synchronized
     fun removeAccount(accountId: String) {
-        saveAll(listAccounts().filterNot { it.id == accountId })
+        val remaining = listAccounts().filterNot { it.id == accountId }
+        saveAll(remaining)
+        if (remaining.isEmpty()) {
+            markFcmRegisteredForRelay(false)
+        }
     }
+
+    @Synchronized
+    fun markFcmRegisteredForRelay(registered: Boolean) {
+        runCatching {
+            if (registered) {
+                fcmRegisteredFile.writeText("1", Charsets.UTF_8)
+            } else if (fcmRegisteredFile.exists()) {
+                fcmRegisteredFile.delete()
+            }
+        }
+    }
+
+    @Synchronized
+    fun isFcmRegisteredForRelay(): Boolean =
+        runCatching { fcmRegisteredFile.exists() && loadLastFcmToken() != null }.getOrDefault(false)
 
     @Synchronized
     fun saveLastFcmToken(token: String) {

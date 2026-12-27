@@ -140,7 +140,9 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
                 pinnedServerSignSpkiDer = pinnedSpkiDer
             )
             val parsed = RelayCrypto.json.decodeFromString<RelayRespondResponse>(rpcResp.bodyJson)
-            if (rpcResp.statusCode != 200 || !parsed.accepted) {
+            // Return both accepted (200) and server-signed terminal rejections (400, e.g., wrong match number)
+            // so ApprovalActivity immediately clears the challenge and informs the user.
+            if (rpcResp.statusCode != 200 && rpcResp.statusCode != 400) {
                 error(parsed.message.ifBlank { "Approval rejected (HTTP ${rpcResp.statusCode})" })
             }
             parsed

@@ -304,6 +304,9 @@ public sealed class MfaOrchestrator
             ?? (request.IsSelfService || _policyEngine is null || await _policyEngine.ShouldRequirePushNumberMatchingAsync(domain, username, request.Scenario, request.ClientIp, ct));
 
         string matchNumber = requireMatch ? RandomNumberGenerator.GetInt32(10, 100).ToString() : string.Empty;
+        string? matchNumberChoicesCsv = requireMatch
+            ? string.Join(',', DomainGate.Relay.Protocol.RelayCrypto.GenerateRandomMatchNumberChoices(matchNumber))
+            : null;
         string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
         var challenge = new PushChallenge
@@ -316,6 +319,7 @@ public sealed class MfaOrchestrator
             IsSelfService = request.IsSelfService,
             RequireNumberMatch = requireMatch,
             MatchNumber = matchNumber,
+            MatchNumberChoicesCsv = matchNumberChoicesCsv,
             ChallengeNonce = nonce,
             Status = PushChallengeStatus.Pending,
             CreatedAtUtc = now,
@@ -543,19 +547,34 @@ public sealed class MfaOrchestrator
 
             if (!matchOk)
             {
+                // Fail immediately on the FIRST wrong number so a user under push fatigue can never
+                // exhaust all choices on the same challenge to accidentally approve an attacker.
                 challenge.MatchFailures++;
-                if (challenge.MatchFailures >= 3)
-                {
-                    challenge.Status = PushChallengeStatus.FailedMatch;
-                    challenge.ResolvedAtUtc = now;
-                }
+                challenge.Status = PushChallengeStatus.FailedMatch;
+                challenge.ResolvedAtUtc = now;
+                challenge.ResolvedByDeviceId = device.Id;
                 await _pushChallenges.SaveChangesAsync(ct);
 
+                // Count wrong taps toward the same "3 denies in 10 minutes" anti-fatigue cooldown as explicit Denies.
+                var denyBurst = await _rateLimiter.CheckAndConsumeAsync(
+                    $"push-deny:{challenge.User.Domain}\\{challenge.User.SamAccountName}", 2, TimeSpan.FromMinutes(10), ct);
+                if (!denyBurst.Allowed)
+                {
+                    var cooldownUntil = now.AddMinutes(5);
+                    if (!challenge.User.LockoutUntilUtc.HasValue || challenge.User.LockoutUntilUtc.Value < cooldownUntil)
+                        challenge.User.LockoutUntilUtc = cooldownUntil;
+                    await _pushChallenges.SaveChangesAsync(ct);
+                    await _audit.WriteAsync(new AuditEventEntry(
+                        request.CorrelationId, "SecurityAlert_PushFatigueDetected", "WrongMatchRepeatedly", challenge.User.Domain, challenge.User.SamAccountName,
+                        challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                        $"3+ denied or wrong-number push responses within 10 minutes on {challenge.MachineName}; possible MFA fatigue attack. 5-minute cooldown applied."), ct);
+                }
+
                 await _audit.WriteAsync(new AuditEventEntry(
-                    request.CorrelationId, "PushRespond", "WrongMatchNumber", challenge.User.Domain, challenge.User.SamAccountName,
+                    request.CorrelationId, "SecurityAlert_PushWrongMatchNumber", "FailedMatch", challenge.User.Domain, challenge.User.SamAccountName,
                     challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
-                    $"Incorrect matching number attempt {challenge.MatchFailures}/3."), ct);
-                return (false, "Matching number did not match.");
+                    $"Incorrect matching number submitted via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'; sign-in immediately blocked."), ct);
+                return (false, "Wrong number — sign-in blocked. Try again on Windows.");
             }
         }
 

@@ -424,10 +424,10 @@ a {
   border-radius: 6px;
 }
 
-/* Unified Instrument Telemetry Strip (replaces 4 separate boxes) */
+/* Unified Instrument Telemetry Strip */
 .health-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   background-color: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);

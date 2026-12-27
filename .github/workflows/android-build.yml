@@ -1,0 +1,46 @@
+name: Android Authenticator Build & Crypto Parity Tests
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'mobile/android/**'
+      - 'docs/relay-test-vectors.json'
+      - '.github/workflows/android-build.yml'
+  pull_request:
+    paths:
+      - 'mobile/android/**'
+      - 'docs/relay-test-vectors.json'
+  workflow_dispatch:
+
+jobs:
+  android-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile/android
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Run Cross-Platform .NET <-> Kotlin Crypto Vector Tests
+        run: gradle :crypto-core:test --no-daemon --info
+
+      - name: Assemble Android Debug APK
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DomainGateAuthenticator-debug-apk
+          path: mobile/android/app/build/outputs/apk/debug/*.apk

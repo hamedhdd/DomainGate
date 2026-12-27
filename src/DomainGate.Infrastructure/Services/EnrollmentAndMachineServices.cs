@@ -457,11 +457,13 @@ public sealed class EnrollmentService
         }
 
         string bearer = "dgd_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        string routingId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var device = new PushDevice
         {
             UserId = user.Id,
             DeviceName = LogSanitizer.Sanitize(string.IsNullOrWhiteSpace(deviceName) ? "Companion Device" : deviceName, 128),
             PublicKeySpkiPem = publicKeySpkiPem.Trim(),
+            RelayRoutingId = routingId,
             DeviceTokenHash = _tokenHasher.Hash(bearer),
             IsActive = true
         };
@@ -533,7 +535,8 @@ public sealed class EnrollmentService
         string publicKeySpkiPem,
         string clientIp,
         string correlationId,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? encryptionPublicKeySpkiB64 = null)
     {
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(username);
@@ -569,12 +572,32 @@ public sealed class EnrollmentService
             throw new UnauthorizedAccessException("Invalid or expired pairing code.");
         }
 
-        // Validate PEM key before burning the pairing code (must be ECDSA >= 256-bit)
+        // Validate signing PEM key before burning the pairing code (must be ECDSA >= 256-bit)
         using (var ecdsa = ECDsa.Create())
         {
             ecdsa.ImportFromPem(publicKeySpkiPem);
             if (ecdsa.KeySize < 256)
                 throw new ArgumentException("Push device ECDSA key must be at least 256-bit (P-256 or stronger).");
+        }
+
+        // Validate optional P-256 ECDH encryption key (used for E2EE challenge envelopes over the untrusted Relay)
+        string? validatedEncKeyPem = null;
+        if (!string.IsNullOrWhiteSpace(encryptionPublicKeySpkiB64))
+        {
+            string trimmedEnc = encryptionPublicKeySpkiB64.Trim();
+            using var ecdh = ECDiffieHellman.Create();
+            if (trimmedEnc.StartsWith("-----BEGIN", StringComparison.Ordinal))
+            {
+                ecdh.ImportFromPem(trimmedEnc);
+            }
+            else
+            {
+                byte[] der = Convert.FromBase64String(trimmedEnc);
+                ecdh.ImportSubjectPublicKeyInfo(der, out _);
+            }
+            if (ecdh.KeySize != 256)
+                throw new ArgumentException("Push device encryption key must be NIST P-256.");
+            validatedEncKeyPem = ecdh.ExportSubjectPublicKeyInfoPem();
         }
 
         // Burn pairing code immediately on valid redemption (single-use)
@@ -583,11 +606,14 @@ public sealed class EnrollmentService
         user.PushPairingCodeFailedAttempts = 0;
 
         string bearer = "dgd_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        string routingId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         var device = new PushDevice
         {
             UserId = user.Id,
             DeviceName = LogSanitizer.Sanitize(string.IsNullOrWhiteSpace(deviceName) ? "Companion Device" : deviceName, 128),
             PublicKeySpkiPem = publicKeySpkiPem.Trim(),
+            EncryptionPublicKeySpkiPem = validatedEncKeyPem,
+            RelayRoutingId = routingId,
             DeviceTokenHash = _tokenHasher.Hash(bearer),
             IsActive = true
         };

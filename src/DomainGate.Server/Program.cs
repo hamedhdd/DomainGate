@@ -1,8 +1,10 @@
 using System.Security.Authentication;
 using System.Text.Json.Serialization;
+using DomainGate.Core.Interfaces;
 using DomainGate.Infrastructure;
 using DomainGate.Infrastructure.Persistence;
 using DomainGate.Server.Endpoints;
+using DomainGate.Server.Relay;
 using DomainGate.Server.Security;
 using Microsoft.AspNetCore.Authentication.Negotiate;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
@@ -82,7 +84,16 @@ builder.Services.ConfigureHttpJsonOptions(opt =>
 
 builder.Services.AddDomainGateServices(builder.Configuration, builder.Environment.ContentRootPath);
 builder.Services.AddSingleton<AdminSessionStore>();
+
+var relayOptions = builder.Configuration.GetSection(RelayClientOptions.SectionName).Get<RelayClientOptions>() ?? new RelayClientOptions();
+if (string.IsNullOrWhiteSpace(relayOptions.TenantId))
+    relayOptions.TenantId = "default";
+builder.Services.AddSingleton(relayOptions);
+builder.Services.AddSingleton<RelayRpcDispatcher>();
+builder.Services.AddSingleton<RelayConnectorHostedService>();
+builder.Services.AddSingleton<IPushWakeupNotifier>(sp => sp.GetRequiredService<RelayConnectorHostedService>());
 builder.Services.AddHostedService<DatabaseInitializationHostedService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<RelayConnectorHostedService>());
 builder.Services.AddHostedService<DataRetentionHostedService>();
 // Register Negotiate strictly when machine auto-enrollment is explicitly enabled, with a non-Negotiate default
 // so Kerberos/Negotiate is ONLY invoked on POST /api/v1/machines/auto-enroll (never on admin/auth/mobile routes).
@@ -119,7 +130,10 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 
 app.MapEndpointAuthRoutes();
-app.MapMobilePushRoutes();
+if (!relayOptions.EffectiveDisableDirectMobileRoutes)
+{
+    app.MapMobilePushRoutes();
+}
 app.MapSelfServiceRoutes();
 app.MapAdminRoutes();
 

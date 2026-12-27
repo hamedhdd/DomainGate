@@ -50,6 +50,7 @@ public static class DatabaseSchemaUpgrader
         new("PolicyRules", "AllowLoginScreenEnrollment", SchemaColumnType.Boolean, false, "0"),
         new("PolicyRules", "TrustedMachineWindowMinutes", SchemaColumnType.Int32, false, "0"),
         new("PolicyRules", "TrustedWindowIncludeLogon", SchemaColumnType.Boolean, false, "0"),
+        new("PolicyRules", "RequirePushNumberMatching", SchemaColumnType.Boolean, false, "0"),
 
         // Users
         new("Users", "LoginEnrollmentCodeHash", SchemaColumnType.Text, true),
@@ -64,10 +65,15 @@ public static class DatabaseSchemaUpgrader
         new("Users", "TemporaryBypassGrantedBy", SchemaColumnType.Text, true),
         new("Users", "LockoutCount", SchemaColumnType.Int32, false, "0"),
 
+        // PushDevices
+        new("PushDevices", "EncryptionPublicKeySpkiPem", SchemaColumnType.Text, true, null, 2048),
+        new("PushDevices", "RelayRoutingId", SchemaColumnType.Text, false, "''", 64),
+
         // PushChallenges
         new("PushChallenges", "DecisionTokenIssued", SchemaColumnType.Boolean, false, "0"),
         new("PushChallenges", "DecisionTokenIssuedAtUtc", SchemaColumnType.DateTimeOffset, true),
         new("PushChallenges", "IsSelfService", SchemaColumnType.Boolean, false, "0"),
+        new("PushChallenges", "RequireNumberMatch", SchemaColumnType.Boolean, false, "0"),
 
         // RegisteredMachines
         new("RegisteredMachines", "ApprovalStatus", SchemaColumnType.Text, false, "'Approved'"),

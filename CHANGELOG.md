@@ -2,6 +2,26 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.4.0] - 2026-12-27
+
+### Added (Zero-Knowledge Outbound Push Relay & Native Kotlin Android Authenticator)
+- **Shared Relay Protocol & ECIES Crypto (`src/DomainGate.Relay.Protocol`, `docs/RELAY_PROTOCOL_SPEC.md`, `docs/relay-test-vectors.json`):**
+  - Defined `DGv2` wire contracts (`RelayFrame`, `RelayRpcRequest`, `RelayRpcResponse`, `PushWakeMessage`, `PairingQrPayload`, `EncryptedChallengeEnvelope`, `DecryptedChallengeDetails`) and pure standard-library NIST P-256 cryptography: domain-separated `DGv2|{tenant}|{challengeId}|{nonce}|{match}|{APPROVE|DENY|FRAUD}` approvals, server-signed RPC responses (`DGv2|RES`), and ECIES (`P-256 ECDH + HKDF-SHA256 + AES-256-GCM`) end-to-end challenge encryption.
+- **Standalone Dedicated Single-Tenant Relay (`src/DomainGate.Relay`, `Dockerfile`, `docs/RELAY_DEPLOYMENT_GUIDE.md`):**
+  - Built an isolated, zero-knowledge ASP.NET Core Relay (`GET /health`, `GET /v1/connect`, `POST /v1/t/{tenant}/rpc`, `POST /v1/t/{tenant}/push-token`) designed to be deployed separately per organization/customer.
+  - Supports multiple concurrent HA Auth Server nodes over outbound `WSS:443`, anti-replay WebSocket connect handshakes, stateless DC-signed push-token registration proofs, strict 64 KB payload caps, per-IP rate limits, and a pure `.NET 9` Google **FCM HTTP v1** high-priority data-only wake-up sender (`FcmHttpV1PushSender` + `NoOpPushSender` fallback via `IPushNotificationSender`).
+- **Outbound-Only `RelayConnector` & Relay-Only Mode (`src/DomainGate.Server/Relay/`, `RelayKeyStore.cs`, `AdminRoutes.cs`):**
+  - Added `RelayKeyStore` storing DPAPI-sealed `data\relay-client.key.dpapi` and `data\server-signing.key.dpapi` inside `<InstallDir>\data\`.
+  - Added `RelayConnectorHostedService` (outbound `WSS:443` with optional HTTP `CONNECT` proxy, exponential backoff reconnect, keepalive pings, and `IPushWakeupNotifier`) + in-process `RelayRpcDispatcher` (ECIES-encrypted challenge delivery + server-signed responses).
+  - Configuring `DomainGate:Relay:Url` automatically enforces **Relay-Only mode** (disabling direct `/api/v1/mobile/*` routes), surfaces live Relay status on the Admin Console Overview strip, and emits scannable `domaingate://pair?d=...` QR codes with server key fingerprints.
+- **One-Tap Biometric Push Approval & Anti-MFA-Fatigue (`MfaOrchestrator.cs`, `DomainGateCredential.cpp`, `DatabaseSchemaUpgrader.cs`, `index.html`, `admin.js`):**
+  - Defaulted everyday push approvals to **One-Tap Approve + Biometric** (`DomainPolicyRule.RequirePushNumberMatching = false`, configurable per policy for Tier-0/admin opt-in; self-service factor changes keep number matching).
+  - Enforced single active pending push per user, 3-deny fatigue detection (`SecurityAlert_PushFatigueDetected`), and **"This wasn't me"** fraud reporting (`SecurityAlert_PushFraudReported` + 5-minute push cooldown).
+  - Added automatic multi-provider DB column migrations for `PushDevices.EncryptionPublicKeySpkiPem`, `PushDevices.RelayRoutingId`, `PushChallenges.RequireNumberMatch`, and `PolicyRules.RequirePushNumberMatching`.
+- **Native Kotlin Android Authenticator App (`mobile/android/`):**
+  - Built a 4-screen Jetpack Compose Material 3 app (Pair with CameraX+ZXing offline QR scanner + manual URI, `FLAG_SECURE` full-screen Approval prompt with One-Tap `BiometricPrompt.CryptoObject(Signature)` + Deny + "This wasn't me", Multi-Account vault encrypted with AndroidKeyStore AES-256-GCM, and Relay Diagnostics).
+  - Uses StrongBox/Keystore non-exportable P-256 signing & ECDH keys, verifies every server response signature against the QR-pinned server key, decrypts ECIES challenge details locally, supports per-customer white-label `-PappId`, and passes cross-platform JUnit parity tests against `.NET`-generated `docs/relay-test-vectors.json`.
+
 ## [2.3.11] - 2026-12-26
 
 ### Fixed

@@ -56,6 +56,22 @@ public sealed class PolicyEngine : IPolicyEngine
             : 0;
     }
 
+    public async Task<bool> ShouldRequirePushNumberMatchingAsync(string domain, string username, CancellationToken ct = default)
+    {
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normUser = LogSanitizer.NormalizeUsername(username);
+        if (string.IsNullOrWhiteSpace(normDomain) || string.IsNullOrWhiteSpace(normUser))
+            return false;
+
+        var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
+        if (adUser is null || !adUser.IsEnabled)
+            return false;
+
+        var rules = await _policies.ListEnabledOrderedAsync(ct);
+        var matched = FindMatchingRule(rules, adUser);
+        return matched is not null && matched.RequirePushNumberMatching;
+    }
+
     public async Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default)
     {
         var domain = _domainCanonicalizer.Canonicalize(request.Domain);

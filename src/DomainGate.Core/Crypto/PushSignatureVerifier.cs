@@ -1,12 +1,13 @@
 using System.Security.Cryptography;
 using System.Text;
 using DomainGate.Core.Interfaces;
+using DomainGate.Relay.Protocol;
 
 namespace DomainGate.Core.Crypto;
 
 /// <summary>
-/// Verifies device-bound ECDSA P-256/P-384 signatures from the Companion Push PWA / mobile app.
-/// Rejects weak curves (&lt; 256-bit) per cryptographic policy.
+/// Verifies device-bound ECDSA P-256/P-384 signatures from the native mobile apps (DGv2)
+/// and legacy Companion Push PWA (v1). Rejects weak curves (&lt; 256-bit) per cryptographic policy.
 /// </summary>
 public sealed class PushSignatureVerifier : IPushSignatureVerifier
 {
@@ -16,13 +17,37 @@ public sealed class PushSignatureVerifier : IPushSignatureVerifier
         return $"DomainGate:PushApproval:v1|{challengeId:N}|{challengeNonce}|{matchNumber.Trim()}|{decision}";
     }
 
+    public static string BuildCanonicalPayloadV2(
+        string tenantId,
+        Guid challengeId,
+        string challengeNonce,
+        string? matchNumber,
+        bool approved,
+        bool fraudReported = false) =>
+        RelayCrypto.BuildApprovalPayloadV2(tenantId, challengeId, challengeNonce, matchNumber, approved, fraudReported);
+
     public bool VerifyApprovalSignature(
         string publicKeySpkiPem,
         Guid challengeId,
         string challengeNonce,
         string matchNumber,
         bool approved,
-        string signatureBase64)
+        string signatureBase64) =>
+        VerifyCanonical(publicKeySpkiPem, BuildCanonicalPayload(challengeId, challengeNonce, matchNumber, approved), signatureBase64);
+
+    public bool VerifyApprovalSignatureV2(
+        string publicKeySpkiPem,
+        string tenantId,
+        Guid challengeId,
+        string challengeNonce,
+        string matchNumber,
+        bool approved,
+        bool fraudReported,
+        string signatureBase64) =>
+        !string.IsNullOrWhiteSpace(tenantId) &&
+        VerifyCanonical(publicKeySpkiPem, BuildCanonicalPayloadV2(tenantId, challengeId, challengeNonce, matchNumber, approved, fraudReported), signatureBase64);
+
+    private static bool VerifyCanonical(string publicKeySpkiPem, string canonicalPayload, string signatureBase64)
     {
         if (string.IsNullOrWhiteSpace(publicKeySpkiPem) || string.IsNullOrWhiteSpace(signatureBase64))
             return false;
@@ -49,10 +74,9 @@ public sealed class PushSignatureVerifier : IPushSignatureVerifier
             if (ecdsa.KeySize < 256)
                 return false;
 
-            byte[] payloadBytes = Encoding.UTF8.GetBytes(
-                BuildCanonicalPayload(challengeId, challengeNonce, matchNumber, approved));
+            byte[] payloadBytes = Encoding.UTF8.GetBytes(canonicalPayload);
 
-            // Web Crypto API produces IEEE P1363 (raw r||s), whereas native mobile SDKs often emit ASN.1 DER.
+            // Web Crypto API produces IEEE P1363 (raw r||s), whereas native Android/iOS Keystore emits ASN.1 DER.
             if (ecdsa.VerifyData(payloadBytes, signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
                 return true;
 

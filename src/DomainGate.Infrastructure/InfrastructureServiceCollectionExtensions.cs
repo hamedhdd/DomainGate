@@ -5,6 +5,7 @@ using DomainGate.Infrastructure.ActiveDirectory;
 using DomainGate.Infrastructure.Crypto;
 using DomainGate.Infrastructure.Logging;
 using DomainGate.Infrastructure.Persistence;
+using DomainGate.Infrastructure.Security;
 using DomainGate.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -128,6 +129,7 @@ public static class InfrastructureServiceCollectionExtensions
 
         services.AddSingleton(adOptions);
         services.AddSingleton(adAdminOpts);
+        services.AddSingleton(new RelayKeyStore(dataDir));
         services.AddSingleton<IDomainCanonicalizer, ActiveDirectoryDomainCanonicalizer>();
 
         if (adOptions.Mode.Equals("Ldaps", StringComparison.OrdinalIgnoreCase)

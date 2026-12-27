@@ -52,6 +52,25 @@ public interface IPushSignatureVerifier
         string matchNumber,
         bool approved,
         string signatureBase64);
+
+    bool VerifyApprovalSignatureV2(
+        string publicKeySpkiPem,
+        string tenantId,
+        Guid challengeId,
+        string challengeNonce,
+        string matchNumber,
+        bool approved,
+        bool fraudReported,
+        string signatureBase64) => false;
+}
+
+/// <summary>
+/// Outbound wake-up seam invoked when a PushChallenge is created. Implemented by RelayConnectorHostedService
+/// to send an opaque wake-up frame over the persistent outbound WSS:443 Relay connection.
+/// </summary>
+public interface IPushWakeupNotifier
+{
+    Task NotifyChallengeCreatedAsync(PushChallenge challenge, IReadOnlyList<PushDevice> activeDevices, CancellationToken ct = default);
 }
 
 public interface IMfaFactorProvider
@@ -87,6 +106,8 @@ public interface IPolicyEngine
     Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default);
     Task<int> GetTrustedMachineWindowMinutesAsync(string domain, string username, CancellationToken ct = default)
         => Task.FromResult(0);
+    Task<bool> ShouldRequirePushNumberMatchingAsync(string domain, string username, CancellationToken ct = default)
+        => Task.FromResult(false);
 }
 
 public interface IRateLimiter

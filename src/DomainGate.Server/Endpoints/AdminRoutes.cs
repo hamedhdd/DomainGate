@@ -4,7 +4,10 @@ using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Core.Services;
 using DomainGate.Infrastructure.Persistence;
+using DomainGate.Infrastructure.Security;
 using DomainGate.Infrastructure.Services;
+using DomainGate.Relay.Protocol;
+using DomainGate.Server.Relay;
 using DomainGate.Server.Security;
 using Microsoft.EntityFrameworkCore;
 using QRCoder;
@@ -42,7 +45,8 @@ public static class AdminRoutes
         bool IsEnabled,
         bool AllowLoginScreenEnrollment = false,
         int TrustedMachineWindowMinutes = 0,
-        bool TrustedWindowIncludeLogon = false);
+        bool TrustedWindowIncludeLogon = false,
+        bool RequirePushNumberMatching = false);
     public sealed record IssueLoginInviteRequest(int TtlHours = 24);
     public sealed record IssuePushPairingCodeRequest(int ValidMinutes = 15);
     public sealed record TemporaryBypassRequest(int DurationMinutes = 30, int? MaxUses = 1, string Reason = "");
@@ -384,6 +388,7 @@ public static class AdminRoutes
             DomainGateDbContext db,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             IConfiguration config,
+            RelayConnectorHostedService relayConnector,
             CancellationToken ct) =>
         {
             var now = DateTimeOffset.UtcNow;
@@ -446,6 +451,7 @@ public static class AdminRoutes
                     expectedAgentVersion = expectedAgentVer,
                     outdatedMachinesCount
                 },
+                relay = relayConnector.GetStatusSnapshot(),
                 directory = new
                 {
                     defaultDomain = LogSanitizer.NormalizeDomain(adOptions.DefaultDomain),
@@ -1092,6 +1098,8 @@ public static class AdminRoutes
             IActiveDirectoryService adService,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             EnrollmentService enrollment,
+            RelayClientOptions relayOptions,
+            RelayKeyStore relayKeys,
             CancellationToken ct) =>
         {
             var session = (AdminSessionInfo)http.Items["AdminSession"]!;
@@ -1104,12 +1112,32 @@ public static class AdminRoutes
             try
             {
                 var result = await enrollment.IssuePushPairingCodeAsync(id, body?.ValidMinutes ?? 15, session.Username, ct);
+                var qrPayload = new PairingQrPayload(
+                    V: 2,
+                    RelayUrl: relayOptions.NormalizedHttpBaseUrl,
+                    TenantId: relayOptions.TenantId,
+                    Domain: user.Domain,
+                    Username: user.SamAccountName,
+                    PairingCode: result.PairingCode,
+                    ServerSignPubKeyB64: relayKeys.ServerSigningPublicKeyB64,
+                    ServerKeyFingerprint: relayKeys.ServerSigningKeyFingerprint);
+                string qrUri = RelayCrypto.EncodePairingQrUri(qrPayload);
+
+                using var qrGen = new QRCodeGenerator();
+                using var qrData = qrGen.CreateQrCode(qrUri, QRCodeGenerator.ECCLevel.M);
+                var qrPng = new PngByteQRCode(qrData).GetGraphic(6);
+
                 return Results.Ok(new
                 {
                     pairingCode = result.PairingCode,
                     expiresAtUtc = result.ExpiresAtUtc,
                     domain = user.Domain,
-                    username = user.SamAccountName
+                    username = user.SamAccountName,
+                    relayUrl = relayOptions.NormalizedHttpBaseUrl,
+                    tenantId = relayOptions.TenantId,
+                    serverKeyFingerprint = relayKeys.ServerSigningKeyFingerprint,
+                    pairingQrUri = qrUri,
+                    pairingQrDataUri = $"data:image/png;base64,{Convert.ToBase64String(qrPng)}"
                 });
             }
             catch (KeyNotFoundException) { return Results.NotFound(); }
@@ -1363,6 +1391,7 @@ public static class AdminRoutes
                 AllowLoginScreenEnrollment = body.AllowLoginScreenEnrollment,
                 TrustedMachineWindowMinutes = Math.Clamp(body.TrustedMachineWindowMinutes, 0, 1440),
                 TrustedWindowIncludeLogon = body.TrustedWindowIncludeLogon,
+                RequirePushNumberMatching = body.RequirePushNumberMatching,
                 BypassBreakGlass = body.BypassBreakGlass,
                 FailBehavior = body.FailBehavior,
                 IsEnabled = body.IsEnabled,
@@ -1408,6 +1437,7 @@ public static class AdminRoutes
             rule.AllowLoginScreenEnrollment = body.AllowLoginScreenEnrollment;
             rule.TrustedMachineWindowMinutes = Math.Clamp(body.TrustedMachineWindowMinutes, 0, 1440);
             rule.TrustedWindowIncludeLogon = body.TrustedWindowIncludeLogon;
+            rule.RequirePushNumberMatching = body.RequirePushNumberMatching;
             rule.BypassBreakGlass = body.BypassBreakGlass;
             rule.FailBehavior = body.FailBehavior;
             rule.IsEnabled = body.IsEnabled;

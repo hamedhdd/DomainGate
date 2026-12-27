@@ -73,14 +73,16 @@ public sealed record PushInitiationRequest(
     LogonScenario Scenario,
     string CorrelationId,
     bool SkipMachineRateLimit = false,
-    bool IsSelfService = false);
+    bool IsSelfService = false,
+    bool? ForceNumberMatch = null);
 
 public sealed record PushInitiationResult(
     bool Succeeded,
     Guid ChallengeId,
     string MatchNumber,
     DateTimeOffset ExpiresAtUtc,
-    string Message);
+    string Message,
+    bool RequireNumberMatch = false);
 
 public sealed record PushResponseRequest(
     Guid ChallengeId,
@@ -89,7 +91,9 @@ public sealed record PushResponseRequest(
     string MatchNumber,
     string SignatureBase64,
     string ClientIp,
-    string CorrelationId);
+    string CorrelationId,
+    bool FraudReported = false,
+    string? TenantId = null);
 
 public sealed record PushStatusResult(
     Guid ChallengeId,

@@ -56,6 +56,8 @@ public sealed class DomainGateDbContext : DbContext
             e.Property(x => x.Id).ValueGeneratedNever();
             e.Property(x => x.DeviceName).HasMaxLength(128).IsRequired();
             e.Property(x => x.PublicKeySpkiPem).HasMaxLength(2048).IsRequired();
+            e.Property(x => x.EncryptionPublicKeySpkiPem).HasMaxLength(2048);
+            e.Property(x => x.RelayRoutingId).HasMaxLength(64).IsRequired();
             e.HasOne(x => x.User)
                 .WithMany(u => u.PushDevices)
                 .HasForeignKey(x => x.UserId)

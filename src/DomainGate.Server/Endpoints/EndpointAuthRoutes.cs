@@ -156,6 +156,7 @@ public static class EndpointAuthRoutes
                 succeeded = true,
                 challengeId = result.ChallengeId,
                 matchNumber = result.MatchNumber,
+                requireNumberMatch = result.RequireNumberMatch,
                 expiresAtUtc = result.ExpiresAtUtc,
                 message = result.Message,
                 correlationId

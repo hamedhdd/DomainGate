@@ -83,6 +83,15 @@ public sealed class PushDevice
     public UserAccount? User { get; set; }
     public string DeviceName { get; set; } = "Companion Device";
     public string PublicKeySpkiPem { get; set; } = string.Empty;
+    /// <summary>
+    /// Optional P-256 ECDH SPKI public key (PEM or Base64 DER) registered by native mobile apps for
+    /// ECIES end-to-end encryption of challenge details across an untrusted Relay.
+    /// </summary>
+    public string? EncryptionPublicKeySpkiPem { get; set; }
+    /// <summary>
+    /// Opaque random routing ID registered on DomainGate.Relay for zero-knowledge FCM/APNs wakeups.
+    /// </summary>
+    public string RelayRoutingId { get; set; } = string.Empty;
     public string DeviceTokenHash { get; set; } = string.Empty;
     public bool IsActive { get; set; } = true;
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
@@ -98,6 +107,11 @@ public sealed class PushChallenge
     public string ClientIp { get; set; } = string.Empty;
     public LogonScenario Scenario { get; set; }
     public bool IsSelfService { get; set; }
+    /// <summary>
+    /// When false (default), mobile approval uses One-Tap Approve + Biometric without typing a 2-digit number.
+    /// When true (policy opt-in or self-service factor-change step-up), the 2-digit MatchNumber is verified.
+    /// </summary>
+    public bool RequireNumberMatch { get; set; }
     public string MatchNumber { get; set; } = string.Empty;
     public string ChallengeNonce { get; set; } = string.Empty;
     public PushChallengeStatus Status { get; set; } = PushChallengeStatus.Pending;
@@ -176,6 +190,11 @@ public sealed class DomainPolicyRule
     /// When true, the trusted-machine window also applies to fresh Interactive Logon (still never UAC).
     /// </summary>
     public bool TrustedWindowIncludeLogon { get; set; }
+    /// <summary>
+    /// When true, push notifications require typing a 2-digit number shown on the Windows screen.
+    /// When false (default), mobile users approve with One-Tap + hardware biometric verification.
+    /// </summary>
+    public bool RequirePushNumberMatching { get; set; }
     public bool BypassBreakGlass { get; set; } = true;
     public FailBehavior FailBehavior { get; set; } = FailBehavior.FailClosed;
     public bool IsEnabled { get; set; } = true;

@@ -23,6 +23,7 @@
     <ProjectReference Include="..\..\src\DomainGate.Core\DomainGate.Core.csproj" />
     <ProjectReference Include="..\..\src\DomainGate.Infrastructure\DomainGate.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\DomainGate.Server\DomainGate.Server.csproj" />
+    <ProjectReference Include="..\..\src\DomainGate.Relay\DomainGate.Relay.csproj" />
   </ItemGroup>
 
 </Project>

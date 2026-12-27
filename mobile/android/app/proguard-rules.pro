@@ -1,0 +1,2 @@
+-keepattributes *Annotation*, Signature
+-keep class com.domaingate.authenticator.data.** { *; }

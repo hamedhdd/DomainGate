@@ -10,8 +10,21 @@ DomainGate/
 ├── PROJECT_MAP.md                                  # Living architecture & codebase reference (this file)
 ├── docs/
 │   ├── DEPLOYMENT_GUIDE.md                         # Complete step-by-step lab, setup wizard & production AD GPO/MSI rollout guide
+│   ├── RELAY_PROTOCOL_SPEC.md                      # Frozen DGv2 zero-knowledge outbound Relay & ECIES wire protocol specification
+│   ├── RELAY_DEPLOYMENT_GUIDE.md                   # Dedicated single-tenant DomainGate.Relay Docker/Linux/Windows & Android APK build guide
+│   ├── relay-test-vectors.json                     # Deterministic .NET <-> Kotlin/Swift byte-for-byte crypto test vectors
 │   └── screenshots/                                # Visual previews & live wizard capture (windows11-logon, companion-push-pwa, admin-console-overview, dc-setup-wizard)
+├── mobile/
+│   └── android/                                    # Native Kotlin Jetpack Compose Android Authenticator app (StrongBox/Keystore BiometricPrompt CryptoObject, ECIES, offline CameraX+ZXing QR scanner, FLAG_SECURE, white-label -PappId)
 ├── src/
+│   ├── DomainGate.Relay.Protocol/
+│   │   ├── RelayModels.cs                          # Shared DGv2 Relay frame, RPC, ECIES envelope, PairingQrPayload, and opaque PushWakeMessage contracts
+│   │   └── RelayCrypto.cs                          # NIST P-256 ECIES (ECDH+HKDF-SHA256+AES-256-GCM), DGv2 approval/response/handshake signing & QR URI codec
+│   ├── DomainGate.Relay/
+│   │   ├── Program.cs / Dockerfile                 # Dedicated single-tenant zero-knowledge ASP.NET Core Relay (/health, /v1/connect, /v1/t/{tenant}/rpc, /v1/t/{tenant}/push-token)
+│   │   ├── RelayConnectionPool.cs                  # Concurrent HA Auth Server outbound WSS:443 pool, anti-replay handshake & 10s RPC correlation
+│   │   ├── RelayTokenStore.cs                      # Zero-PII deviceRoutingId -> pushToken store
+│   │   └── PushNotificationSender.cs               # IPushNotificationSender seam + pure .NET 9 Google FCM HTTP v1 data-only wake-up sender + NoOpPushSender
 │   ├── DomainGate.Core/
 │   │   ├── Models/Enums.cs                         # LogonScenario, MfaFactorType, PolicyDecision, AuthCompletionMode, PushChallengeStatus
 │   │   ├── Models/Entities.cs                      # EF domain entities (UserAccount, TotpEnrollment, PushDevice, PushChallenge, RecoveryCode, RegisteredMachine, DomainPolicyRule, AuditEvent, AdminAccount)
@@ -32,6 +45,8 @@ DomainGate/
 │   │   ├── Crypto/AesGcmSecretProtector.cs         # AES-256-GCM envelope vault + Windows DPAPI & HKDF MasterKeyProvider
 │   │   ├── Persistence/DomainGateDbContext.cs      # EF Core 9 DbContext with unique indexes & SQLite UTC ms converters
 │   │   ├── Persistence/DatabaseSchemaUpgrader.cs   # Multi-provider (SQLite/SQL Server/PostgreSQL) idempotent schema upgrader & startup DbSet guard
+│   │   ├── Persistence/DatabaseStartupRetry.cs     # Boot-time exponential-backoff DB connectivity retry (SQL/Postgres/socket transient errors only)
+│   │   ├── Security/RelayKeyStore.cs               # DPAPI-sealed data\relay-client.key.dpapi & data\server-signing.key.dpapi P-256 key manager
 │   │   ├── Persistence/Repositories.cs             # User, PushChallenge, Machine, Policy, and Audit repositories
 │   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS), strict AuthType.Kerberos LdapKerberos (389 Signing+Sealing), tokenGroups nested SIDs & ActiveDirectoryDomainCanonicalizer
 │   │   ├── Logging/CompositeAuditLogger.cs         # Dual DB + structured ILogger/EventLog audit sink
@@ -44,6 +59,9 @@ DomainGate/
 │   │   ├── Security/TlsCertificateLoader.cs        # Exact SHA-1 thumbprint Kestrel HTTPS cert loader + dual-stack ListenAnyIP binding
 │   │   ├── Security/AdminSessionStore.cs           # Opaque SHA-256 session store + CSRF header/origin endpoint filter
 │   │   ├── Security/MachineAuthEndpointFilter.cs   # Endpoint auth filter (mTLS thumbprint or machine key/HMAC)
+│   │   ├── Relay/RelayClientOptions.cs             # DomainGate:Relay outbound WSS:443 & Relay-Only mode configuration
+│   │   ├── Relay/RelayRpcDispatcher.cs             # In-process C# dispatch for pair/pending/respond with ECIES challenge encryption & server-signed responses
+│   │   ├── Relay/RelayConnectorHostedService.cs    # Outbound-only WSS:443 connector (HTTP proxy, backoff reconnect, keepalive, IPushWakeupNotifier)
 │   │   ├── Endpoints/EndpointAuthRoutes.cs         # /api/v1/health & /api/v1/auth/* routes
 │   │   ├── Endpoints/MobilePushRoutes.cs           # /api/v1/mobile/* Companion PWA routes
 │   │   ├── Endpoints/AdminRoutes.cs                # /api/v1/admin/* console management & SVG QR generation routes
@@ -82,6 +100,7 @@ DomainGate/
 ├── tests/
 │   ├── DomainGate.Core.Tests/SecurityCryptoTests.cs # RFC 6238, Argon2id, AES-GCM, ECDSA, HMAC, LDAP escape, log sanitizer tests
 │   ├── DomainGate.Server.Tests/EndToEndAuthApiTests.cs # Full WebApplicationFactory API, CSRF, anti-replay & Push tests
+│   ├── DomainGate.Server.Tests/RelayEndToEndTests.cs # Full outbound WSS Relay + ECIES + DGv2 One-Tap Approve + Fraud Alert integration tests
 │   ├── DomainGate.Server.Tests/KestrelTlsThumbprintTests.cs # Live Kestrel TLS 1.2/1.3 exact thumbprint & strict AllowInvalid=false tests
 │   ├── DomainGate.Setup.Tests/SetupEngineTests.cs  # Real NTFS ACL, DPAPI<->MasterKeyProvider roundtrip, live file-lock upgrade, zero-downtime preflight, rollback restore, EKU/SAN, SYSVOL, Dry-Run, firewall & sc.exe tests
 │   └── DomainGate.CpTestHarness/main.cpp           # User-mode C++ COM test harness for DomainGateCP.dll

@@ -31,6 +31,7 @@ public sealed class MfaOrchestrator
     private readonly IMachineRepository? _machines;
     private readonly IUserMachineFailureTracker _failureTracker;
     private readonly MachineSprayOptions _sprayOptions;
+    private readonly IPushWakeupNotifier? _pushWakeupNotifier;
 
     public MfaOrchestrator(
         IUserRepository users,
@@ -46,7 +47,8 @@ public sealed class MfaOrchestrator
         IPolicyEngine? policyEngine = null,
         IMachineRepository? machines = null,
         IUserMachineFailureTracker? failureTracker = null,
-        MachineSprayOptions? sprayOptions = null)
+        MachineSprayOptions? sprayOptions = null,
+        IPushWakeupNotifier? pushWakeupNotifier = null)
     {
         _users = users;
         _pushChallenges = pushChallenges;
@@ -62,6 +64,7 @@ public sealed class MfaOrchestrator
         _machines = machines;
         _failureTracker = failureTracker ?? new InMemoryUserMachineFailureTracker();
         _sprayOptions = sprayOptions ?? new MachineSprayOptions();
+        _pushWakeupNotifier = pushWakeupNotifier;
     }
 
     private static TimeSpan ComputeEffectiveLockoutDuration(int pairLockoutCount, int userWideLockoutCount)
@@ -287,8 +290,20 @@ public sealed class MfaOrchestrator
             return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Verification temporarily locked.");
         }
 
-        // CSPRNG 2-digit number matching (10..99)
-        string matchNumber = RandomNumberGenerator.GetInt32(10, 100).ToString();
+        // Anti-MFA-fatigue: expire any older pending push for this user so only 1 active push exists at a time.
+        var existingPending = await _pushChallenges.ListPendingForUserAsync(user.Id, now, ct);
+        foreach (var stale in existingPending)
+        {
+            stale.Status = PushChallengeStatus.Expired;
+            stale.ResolvedAtUtc = now;
+        }
+
+        // Everyday logins default to One-Tap Approve + Biometric (requireMatch=false).
+        // Self-service factor changes and policies with RequirePushNumberMatching=true enforce 2-digit matching.
+        bool requireMatch = request.ForceNumberMatch
+            ?? (request.IsSelfService || (_policyEngine is not null && await _policyEngine.ShouldRequirePushNumberMatchingAsync(domain, username, ct)));
+
+        string matchNumber = requireMatch ? RandomNumberGenerator.GetInt32(10, 100).ToString() : string.Empty;
         string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
         var challenge = new PushChallenge
@@ -299,6 +314,7 @@ public sealed class MfaOrchestrator
             ClientIp = LogSanitizer.Sanitize(request.ClientIp, 64),
             Scenario = request.Scenario,
             IsSelfService = request.IsSelfService,
+            RequireNumberMatch = requireMatch,
             MatchNumber = matchNumber,
             ChallengeNonce = nonce,
             Status = PushChallengeStatus.Pending,
@@ -313,9 +329,22 @@ public sealed class MfaOrchestrator
         await _audit.WriteAsync(new AuditEventEntry(
             request.CorrelationId, "PushInitiate", "Pending", domain, username,
             challenge.MachineName, challenge.ClientIp, request.Scenario, nameof(MfaFactorType.Push),
-            $"Challenge {challenge.Id:N} created (expires {challenge.ExpiresAtUtc:O})."), ct);
+            $"Challenge {challenge.Id:N} created (numberMatch={requireMatch}, expires {challenge.ExpiresAtUtc:O})."), ct);
 
-        return new PushInitiationResult(true, challenge.Id, matchNumber, challenge.ExpiresAtUtc, "Push challenge initiated.");
+        if (_pushWakeupNotifier is not null)
+        {
+            try
+            {
+                var activeDevices = user.PushDevices.Where(d => d.IsActive).ToList();
+                await _pushWakeupNotifier.NotifyChallengeCreatedAsync(challenge, activeDevices, ct);
+            }
+            catch
+            {
+                // Wake-up delivery is best-effort; mobile pull-to-refresh / foreground polling remains available.
+            }
+        }
+
+        return new PushInitiationResult(true, challenge.Id, matchNumber, challenge.ExpiresAtUtc, "Push challenge initiated.", requireMatch);
     }
 
     public async Task<PushStatusResult> GetPushStatusAsync(Guid challengeId, string machineName, CancellationToken ct = default)
@@ -421,13 +450,23 @@ public sealed class MfaOrchestrator
         if (device is null)
             return (false, "Unrecognized or revoked device.");
 
-        bool sigOk = _pushSignatureVerifier.VerifyApprovalSignature(
-            device.PublicKeySpkiPem,
-            challenge.Id,
-            challenge.ChallengeNonce,
-            request.MatchNumber,
-            request.Approved,
-            request.SignatureBase64);
+        bool sigOk = !string.IsNullOrWhiteSpace(request.TenantId)
+            ? _pushSignatureVerifier.VerifyApprovalSignatureV2(
+                device.PublicKeySpkiPem,
+                request.TenantId,
+                challenge.Id,
+                challenge.ChallengeNonce,
+                request.MatchNumber ?? string.Empty,
+                request.Approved,
+                request.FraudReported,
+                request.SignatureBase64)
+            : _pushSignatureVerifier.VerifyApprovalSignature(
+                device.PublicKeySpkiPem,
+                challenge.Id,
+                challenge.ChallengeNonce,
+                request.MatchNumber ?? string.Empty,
+                request.Approved,
+                request.SignatureBase64);
 
         if (!sigOk)
         {
@@ -445,35 +484,66 @@ public sealed class MfaOrchestrator
             challenge.Status = PushChallengeStatus.Denied;
             challenge.ResolvedAtUtc = now;
             challenge.ResolvedByDeviceId = device.Id;
+
+            if (request.FraudReported)
+            {
+                // Anti-MFA-fatigue: immediately cool down push initiation for 5 minutes and raise SIEM fraud alert.
+                challenge.User.LockoutUntilUtc = now.AddMinutes(5);
+                await _pushChallenges.SaveChangesAsync(ct);
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "SecurityAlert_PushFraudReported", "FraudReported", challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    $"User reported fraudulent push request on {challenge.MachineName} via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'; 5-minute cooldown applied."), ct);
+                return (true, "Fraud reported and sign-in blocked.");
+            }
+
             await _pushChallenges.SaveChangesAsync(ct);
 
-            await _audit.WriteAsync(new AuditEventEntry(
-                request.CorrelationId, "PushRespond", "DeniedByUser", challenge.User.Domain, challenge.User.SamAccountName,
-                challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
-                "User explicitly denied login push notification."), ct);
+            // Track repeated denies (3 within 10 min -> push-bombing SIEM alert + 5-min cooldown).
+            var denyBurst = await _rateLimiter.CheckAndConsumeAsync(
+                $"push-deny:{challenge.User.Domain}\\{challenge.User.SamAccountName}", 2, TimeSpan.FromMinutes(10), ct);
+            if (!denyBurst.Allowed)
+            {
+                challenge.User.LockoutUntilUtc = now.AddMinutes(5);
+                await _pushChallenges.SaveChangesAsync(ct);
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "SecurityAlert_PushFatigueDetected", "DeniedRepeatedly", challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    "3+ denied push requests within 10 minutes; possible MFA fatigue attack. 5-minute cooldown applied."), ct);
+            }
+            else
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "PushRespond", "DeniedByUser", challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    "User explicitly denied login push notification."), ct);
+            }
             return (true, "Challenge denied.");
         }
 
-        // Constant-time match number check (anti-MFA fatigue)
-        var expectedBytes = System.Text.Encoding.ASCII.GetBytes(challenge.MatchNumber);
-        var actualBytes = System.Text.Encoding.ASCII.GetBytes((request.MatchNumber ?? string.Empty).Trim());
-        bool matchOk = expectedBytes.Length == actualBytes.Length && CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
-
-        if (!matchOk)
+        if (challenge.RequireNumberMatch)
         {
-            challenge.MatchFailures++;
-            if (challenge.MatchFailures >= 3)
-            {
-                challenge.Status = PushChallengeStatus.FailedMatch;
-                challenge.ResolvedAtUtc = now;
-            }
-            await _pushChallenges.SaveChangesAsync(ct);
+            // Constant-time match number check (when required by policy or self-service step-up)
+            var expectedBytes = System.Text.Encoding.ASCII.GetBytes(challenge.MatchNumber);
+            var actualBytes = System.Text.Encoding.ASCII.GetBytes((request.MatchNumber ?? string.Empty).Trim());
+            bool matchOk = expectedBytes.Length == actualBytes.Length && CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
 
-            await _audit.WriteAsync(new AuditEventEntry(
-                request.CorrelationId, "PushRespond", "WrongMatchNumber", challenge.User.Domain, challenge.User.SamAccountName,
-                challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
-                $"Incorrect matching number attempt {challenge.MatchFailures}/3."), ct);
-            return (false, "Matching number did not match.");
+            if (!matchOk)
+            {
+                challenge.MatchFailures++;
+                if (challenge.MatchFailures >= 3)
+                {
+                    challenge.Status = PushChallengeStatus.FailedMatch;
+                    challenge.ResolvedAtUtc = now;
+                }
+                await _pushChallenges.SaveChangesAsync(ct);
+
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "PushRespond", "WrongMatchNumber", challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    $"Incorrect matching number attempt {challenge.MatchFailures}/3."), ct);
+                return (false, "Matching number did not match.");
+            }
         }
 
         challenge.Status = PushChallengeStatus.Approved;
@@ -487,7 +557,9 @@ public sealed class MfaOrchestrator
         await _audit.WriteAsync(new AuditEventEntry(
             request.CorrelationId, "PushRespond", "Approved", challenge.User.Domain, challenge.User.SamAccountName,
             challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
-            $"Approved with number match via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'."), ct);
+            challenge.RequireNumberMatch
+                ? $"Approved with number match via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'."
+                : $"Approved with biometric confirmation via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'."), ct);
         return (true, "Challenge approved.");
     }
 

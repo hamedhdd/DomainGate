@@ -40,7 +40,19 @@ Debug/
 appsettings.Local.json
 appsettings.Production.json
 .env
-data/
+/data/
+src/DomainGate.Server/data/
+src/DomainGate.Relay/data/
 logs/
 artifacts/
 dist/
+
+# Android / Gradle build outputs & secrets
+mobile/android/.gradle/
+mobile/android/local.properties
+mobile/android/**/build/
+*.apk
+*.aab
+*.jks
+*.keystore
+google-services.json

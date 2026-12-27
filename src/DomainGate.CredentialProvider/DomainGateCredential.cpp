@@ -535,7 +535,11 @@ void DomainGateCredential::RunPushInitiateAndPoll(
         return;
     }
 
-    UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your Companion device.", myGen);
+    if (init.matchNumber.empty()) {
+        UpdateStatusText(L"Push sent. Approve the sign-in request with biometrics on your phone.", myGen);
+    } else {
+        UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your phone.", myGen);
+    }
 
     const std::wstring challengeId = init.challengeId;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(62);

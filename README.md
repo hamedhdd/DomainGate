@@ -5,7 +5,10 @@
 - **Phase 1 (Shipped in v1.5.4):** Enterprise **Password + 2FA** across Interactive Windows Logon, Workstation Unlock, **Remote Desktop (RDP with NLA enabled — single-password 2FA-only tile on both fresh `CPUS_LOGON` and session-reconnect `CPUS_UNLOCK_WORKSTATION` via `UpdateRemoteCredential` + `SetSerialization` + `CredProtect` passthrough, as well as non-NLA RDP)**, and UAC Elevation (`CPUS_LOGON`, `CPUS_UNLOCK_WORKSTATION`, `CPUS_CREDUI` covering `CREDUIWIN_ENUMERATE_ADMINS`, `CREDUIWIN_SECURE_PROMPT`, and `consent.exe`) with **TOTP (RFC 6238)**, **First-Time In-Login-Screen QR Code Enrollment** (`CPFT_TILE_IMAGE` + Base32 fallback), **Live Active Directory User Picker & Read-Only Managed Domain**, **Push Approval with 2-Digit Number Matching**, **Single-Use Recovery Codes**, and a self-contained **Domain Controller / Active Directory Setup Wizard** (native WPF GUI + Server Core PowerShell CLI, live-verified on Windows Server 2025 AD DC).
 - **Phase 2 (Architected Upgrade Seam):** Clean `IPkinitCertificateIssuer` and `AuthCompletionMode.PkinitCertificateIssued` interfaces ready for AD CS Enrollment Agent short-lived smartcard certificates (`SMARTCARD_REQUIRED` + Kerberos PKINIT) to transition to true domain-wide passwordless authentication.
 
-> **Step-by-Step Deployment & Operations Guide:** See [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) for the complete walkthrough from a 5-minute local lab setup to a production Active Directory GPO/MSI rollout.
+> **Deployment & Relay Guides:**
+> - [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) — 5-minute lab setup to production Active Directory GPO/MSI rollout
+> - [docs/RELAY_DEPLOYMENT_GUIDE.md](docs/RELAY_DEPLOYMENT_GUIDE.md) — Dedicated single-tenant Push Relay (Docker/Linux/Windows) & native Android APK builds (`v2.4.0+`)
+> - [docs/RELAY_PROTOCOL_SPEC.md](docs/RELAY_PROTOCOL_SPEC.md) — Frozen `DGv2` zero-knowledge Relay, ECIES & biometric approval protocol specification + [docs/relay-test-vectors.json](docs/relay-test-vectors.json)
 
 ---
 
@@ -45,9 +48,12 @@ Windows Endpoint (LogonUI / ConsentUI)
        └─ 4. Packs KERB_INTERACTIVE_UNLOCK_LOGON and scrubs memory (SecureZeroMemory)
 
 DomainGate Central Auth Server (.NET 9 / Windows Service / Kestrel)
-  ├─ DomainGate.Core           (SOLID interfaces, TOTP, Argon2id, ECDSA P-256, Rate Limiter, Policy Engine)
-  ├─ DomainGate.Infrastructure (EF Core SQLite/SQL Server/PostgreSQL, AES-256-GCM+DPAPI vault, LDAPS AD)
-  ├─ DomainGate.Server         (Auth API, Mobile Push API, Admin Console, Web Crypto Companion Push PWA)
+  ├─ DomainGate.Core           (SOLID interfaces, TOTP, Argon2id, ECDSA P-256 DGv2, Rate Limiter, Policy Engine)
+  ├─ DomainGate.Relay.Protocol (Shared DGv2 wire contracts, P-256 ECIES encryption, server-signed responses)
+  ├─ DomainGate.Infrastructure (EF Core SQLite/SQL Server/PostgreSQL, AES-256-GCM+DPAPI vault, RelayKeyStore, LDAPS AD)
+  ├─ DomainGate.Server         (Auth API, Outbound-Only WSS:443 RelayConnector, Admin Console)
+  ├─ DomainGate.Relay          (Standalone single-tenant zero-knowledge public Relay + FCM HTTP v1 wake-up sender)
+  ├─ mobile/android            (Native Kotlin Jetpack Compose Authenticator — StrongBox/Keystore BiometricPrompt CryptoObject, ECIES, offline QR scanner, FLAG_SECURE)
   └─ DomainGate.SetupWizard    (WPF GUI + Server Core PowerShell wizard for DC / AD service, TLS, SYSVOL & GPO)
 ```
 

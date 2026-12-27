@@ -162,6 +162,10 @@
             <div class="health-item-label">Endpoint agents</div>
             <div class="health-item-val" id="healthAgents">-</div>
           </div>
+          <div class="health-item">
+            <div class="health-item-label">Push relay</div>
+            <div class="health-item-val" id="healthRelay">-</div>
+          </div>
         </div>
 
         <div class="metric-grid">
@@ -471,6 +475,9 @@
               </div>
               <div class="field">
                 <label class="checkbox-row"><input id="polLoginEnroll" type="checkbox"><span>Allow login-screen QR enrollment (requires admin invite)</span></label>
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polRequirePushNumberMatch" type="checkbox"><span>Require 2-digit number matching on push (off = One-Tap + Biometric)</span></label>
               </div>
               <div class="field">
                 <label class="checkbox-row"><input id="polEnabled" type="checkbox" checked><span>Rule enabled</span></label>

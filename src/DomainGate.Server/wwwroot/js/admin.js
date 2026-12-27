@@ -496,6 +496,19 @@
             : `All current (v${sh.expectedAgentVersion})`;
         }
       }
+      const rlEl = document.getElementById('healthRelay');
+      if (rlEl && data.relay) {
+        const r = data.relay;
+        if (!r.configured) {
+          rlEl.textContent = 'Not configured';
+        } else if (r.connected) {
+          const hb = r.lastHeartbeatAtUtc ? formatUtc(r.lastHeartbeatAtUtc) : 'live';
+          rlEl.textContent = `Connected · ${hb}`;
+        } else {
+          rlEl.textContent = 'Reconnecting…';
+        }
+        rlEl.title = `Tenant: ${r.tenantId || 'default'} | Fingerprint: ${r.serverSigningKeyFingerprint || '-'}${r.lastError ? ' | Error: ' + r.lastError : ''}`;
+      }
       const m = data.metrics;
       document.getElementById('metricEnrolled').textContent = String(m.enrolledUsers);
       document.getElementById('metricTotalUsers').textContent = `${m.totalUsers} tracked, ${m.breakGlassUsers} break-glass`;
@@ -953,9 +966,10 @@
           body: JSON.stringify({ validMinutes: 15 })
         });
         openSecretModal({
-          title: `Companion push pairing code for ${fullAccount}`,
-          subtitle: `Expires UTC: ${formatUtc(res.expiresAtUtc)}. User enters Domain (${res.domain}), Username (${res.username}), and this code in /companion.html.`,
-          secretText: `Domain: ${res.domain}\nUsername: ${res.username}\nPairing code: ${res.pairingCode}`
+          title: `Mobile Authenticator pairing QR for ${fullAccount}`,
+          subtitle: `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Scan this QR code in the DomainGate Authenticator app (Server key fingerprint: ${res.serverKeyFingerprint || '-'}).`,
+          qrDataUri: res.pairingQrDataUri || null,
+          secretText: `Domain: ${res.domain}\nUsername: ${res.username}\nPairing code: ${res.pairingCode}\nRelay URL: ${res.relayUrl || '(configure DomainGate:Relay:Url)'}\nTenant ID: ${res.tenantId || 'default'}\nServer key fingerprint: ${res.serverKeyFingerprint || '-'}\nPairing URI: ${res.pairingQrUri || ''}`
         });
         await Promise.all([loadUsers(), openUserDrawer(u.id)]);
       } catch (err) { showBanner(err.message, true); }
@@ -1240,6 +1254,7 @@
     document.getElementById('polBypassBreakGlass').checked = !!p.bypassBreakGlass;
     document.getElementById('polTrustedLogon').checked = !!p.trustedWindowIncludeLogon;
     document.getElementById('polLoginEnroll').checked = !!p.allowLoginScreenEnrollment;
+    document.getElementById('polRequirePushNumberMatch').checked = !!p.requirePushNumberMatching;
     document.getElementById('polEnabled').checked = !!p.isEnabled;
     document.getElementById('polName').focus();
   }
@@ -1263,6 +1278,7 @@
     document.getElementById('polBypassBreakGlass').checked = true;
     document.getElementById('polTrustedLogon').checked = false;
     document.getElementById('polLoginEnroll').checked = false;
+    document.getElementById('polRequirePushNumberMatch').checked = false;
     document.getElementById('polEnabled').checked = true;
   }
 
@@ -1280,6 +1296,7 @@
       allowLoginScreenEnrollment: p.allowLoginScreenEnrollment,
       trustedMachineWindowMinutes: p.trustedMachineWindowMinutes || 0,
       trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
+      requirePushNumberMatching: !!p.requirePushNumberMatching,
       bypassBreakGlass: p.bypassBreakGlass,
       failBehavior: p.failBehavior,
       isEnabled: p.isEnabled
@@ -1885,6 +1902,7 @@
         allowLoginScreenEnrollment: document.getElementById('polLoginEnroll').checked,
         trustedMachineWindowMinutes: parseInt(document.getElementById('polTrustedWindow').value, 10) || 0,
         trustedWindowIncludeLogon: document.getElementById('polTrustedLogon').checked,
+        requirePushNumberMatching: document.getElementById('polRequirePushNumberMatch').checked,
         bypassBreakGlass: document.getElementById('polBypassBreakGlass').checked,
         failBehavior: document.getElementById('polFailBehavior').value || 'FailClosed',
         isEnabled: document.getElementById('polEnabled').checked

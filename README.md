@@ -14,9 +14,8 @@
 
 ## Visual Walkthrough (Previews)
 
-### 1. Windows 11 Sign-In Screen (`DomainGateCP.dll`)
 ### 1. Windows 11 / Server 2025 Logon Screen & First-Time Modeless QR Enrollment
-Strict allowlist filtering hides Windows Password, Windows Hello PIN/biometrics, Smartcard, and unapproved third-party tiles. For invited first-time users, `DomainGateCP.dll` launches a non-blocking modeless QR enrollment card beside the focused 6-digit TOTP input box (with manual Base32 fallback and zero nested LogonUI message loops).
+Strict allowlist filtering hides Windows Password, Windows Hello PIN/biometrics, Smartcard, and unapproved third-party tiles. For invited first-time users, `DomainGateCP.dll` launches a non-blocking modeless QR enrollment card beside the focused 6-digit TOTP input box (with manual Base32 fallback and zero nested LogonUI message loops). For Push MFA, approving the 3-number tap prompt on Android automatically submits the Windows sign-in (`ICredentialProviderEvents::CredentialsChanged` one-shot auto-logon) without pressing Enter.
 
 ![Windows 11 LogonUI running DomainGate MFA Credential Provider with modeless QR enrollment](docs/screenshots/windows11-logon.jpg)
 

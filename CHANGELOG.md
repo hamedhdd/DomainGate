@@ -2,6 +2,14 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.5.1] - 2026-12-27
+
+### Changed (Windows LogonUI Automatic Sign-In on Push Approval)
+- **Zero-Click Sign-In After Push Approval (`DomainGateCredential.h/.cpp`, `DomainGateProvider.h/.cpp`):**
+  - Added a thread-safe, zero-circular-ref `ProviderAutoLogonBridge` between `DomainGateProvider` and `DomainGateCredential`. As soon as the mobile device approves a Push request and the server issues the single-use `DecisionToken`, the background poll worker stages a one-shot auto-logon payload and fires `ICredentialProviderEvents::CredentialsChanged`.
+  - LogonUI automatically re-enumerates (`*pbAutoLogonWithDefault = TRUE` in `GetCredentialCount` and one-shot `*pbAutoLogon = TRUE` in `SetSelected`) and calls `GetSerialization` straight away—completing Windows/RDP sign-in immediately without requiring the user to press Enter or click Submit.
+  - Updated the Windows logon prompt wording to `"Push sent. Tap <NN> on your phone to sign in."` to match the 3-number tap selection UI on Android.
+
 ## [2.5.0] - 2026-12-27
 
 ### Added & Changed (Android UX, Instant Push Wake-Stream & Security Hardening)

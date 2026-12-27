@@ -90,6 +90,98 @@ struct ApprovedPushState {
     }
 };
 
+struct PendingAutoLogonData {
+    bool active = false;
+    std::wstring userSid;
+    std::wstring rawUsername;
+    SecureWString password;
+    bool remotePreAuthOnly = false;
+    bool remotePasswordIsCredProtected = false;
+    ApprovedPushState approvedPush;
+
+    void Clear() noexcept {
+        active = false;
+        userSid.clear();
+        rawUsername.clear();
+        password.scrub();
+        remotePreAuthOnly = false;
+        remotePasswordIsCredProtected = false;
+        approvedPush.Clear();
+    }
+};
+
+/// Thread-safe bridge between DomainGateProvider and its DomainGateCredential tiles so an
+/// approved Push challenge from a worker thread can trigger an automatic one-shot Windows
+/// LogonUI submission via ICredentialProviderEvents::CredentialsChanged without circular COM refs.
+struct ProviderAutoLogonBridge {
+    std::mutex mutex;
+    ICredentialProviderEvents* events = nullptr;
+    UINT_PTR adviseContext = 0;
+    PendingAutoLogonData pending;
+
+    ~ProviderAutoLogonBridge() noexcept {
+        Reset();
+    }
+
+    void SetEvents(ICredentialProviderEvents* pcpe, UINT_PTR ctx) noexcept {
+        ICredentialProviderEvents* oldEv = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            oldEv = events;
+            events = pcpe;
+            adviseContext = ctx;
+            if (events) events->AddRef();
+        }
+        if (oldEv) oldEv->Release();
+    }
+
+    void Reset() noexcept {
+        ICredentialProviderEvents* oldEv = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            oldEv = events;
+            events = nullptr;
+            adviseContext = 0;
+            pending.Clear();
+        }
+        if (oldEv) oldEv->Release();
+    }
+
+    bool TriggerAutoLogon(PendingAutoLogonData&& data) noexcept {
+        ICredentialProviderEvents* ev = nullptr;
+        UINT_PTR ctx = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pending.Clear();
+            pending = std::move(data);
+            pending.active = true;
+            ev = events;
+            ctx = adviseContext;
+            if (ev) ev->AddRef();
+        }
+        if (ev) {
+            ev->CredentialsChanged(ctx);
+            ev->Release();
+            return true;
+        }
+        {
+            // No provider advise sink (e.g. standalone tile harness); scrub staged copy so secrets don't linger.
+            std::lock_guard<std::mutex> lock(mutex);
+            pending.Clear();
+        }
+        return false;
+    }
+
+    bool TakePending(PendingAutoLogonData& out) noexcept {
+        out.Clear();
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!pending.active) return false;
+        out = std::move(pending);
+        pending.Clear();
+        return out.active;
+    }
+};
+
 enum class PwdCheck {
     Ok,
     Bad,
@@ -106,9 +198,13 @@ public:
         const std::wstring& displayName,
         const std::wstring& preAuthPassword = L"",
         bool remotePreAuthOnly = false,
-        bool remotePasswordIsCredProtected = false) noexcept;
+        bool remotePasswordIsCredProtected = false,
+        std::shared_ptr<ProviderAutoLogonBridge> autoLogonBridge = nullptr) noexcept;
 
     ~DomainGateCredential() noexcept;
+
+    const std::wstring& UserSidRef() const noexcept { return _userSid; }
+    void ApplyPendingAutoLogon(PendingAutoLogonData& data) noexcept;
 
     // IUnknown
     IFACEMETHODIMP_(ULONG) AddRef() noexcept override;
@@ -177,6 +273,8 @@ private:
     ApprovedPushState _approvedPush;
     PendingEnrollmentState _pendingEnrollment;
     ICredentialProviderCredentialEvents* _events = nullptr;
+    std::shared_ptr<ProviderAutoLogonBridge> _autoLogonBridge;
+    bool _autoLogonOnSelect = false;
 
     mutable std::mutex _upnCacheMutex;
     mutable std::wstring _lastUpnInput;

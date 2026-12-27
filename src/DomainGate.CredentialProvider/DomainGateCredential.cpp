@@ -137,7 +137,8 @@ DomainGateCredential::DomainGateCredential(
     const std::wstring& displayName,
     const std::wstring& preAuthPassword,
     bool remotePreAuthOnly,
-    bool remotePasswordIsCredProtected) noexcept
+    bool remotePasswordIsCredProtected,
+    std::shared_ptr<ProviderAutoLogonBridge> autoLogonBridge) noexcept
     : _cpus(cpus),
       _cfg(cfg.Clone()),
       _userSid(userSid),
@@ -147,7 +148,8 @@ DomainGateCredential::DomainGateCredential(
       _username(qualifiedUserName),
       _statusText(remotePreAuthOnly
           ? L"Signed in via RDP. Enter your 6-digit TOTP code, click Send Push Approval, or press Enter for first-time setup / if exempt."
-          : L"Enter your password and 6-digit TOTP code, or leave code blank for first-time QR setup.")
+          : L"Enter your password and 6-digit TOTP code, or leave code blank for first-time QR setup."),
+      _autoLogonBridge(std::move(autoLogonBridge))
 {
     if (!preAuthPassword.empty()) {
         _password.assign(preAuthPassword);
@@ -220,15 +222,42 @@ IFACEMETHODIMP DomainGateCredential::UnAdvise() noexcept {
     return S_OK;
 }
 
+void DomainGateCredential::ApplyPendingAutoLogon(PendingAutoLogonData& data) noexcept {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!data.rawUsername.empty()) {
+        _username = data.rawUsername;
+    }
+    if (!data.password.empty()) {
+        _password.assign(data.password.str());
+    }
+    _remotePreAuthOnly = data.remotePreAuthOnly;
+    _remotePasswordIsCredProtected = data.remotePreAuthOnly && data.remotePasswordIsCredProtected;
+    _approvedPush.token.assign(data.approvedPush.token.str());
+    _approvedPush.domain = data.approvedPush.domain;
+    _approvedPush.username = data.approvedPush.username;
+    _approvedPush.scenario = data.approvedPush.scenario;
+    _statusText = L"Push approved. Signing in...";
+    _autoLogonOnSelect = !_approvedPush.token.empty();
+}
+
 IFACEMETHODIMP DomainGateCredential::SetSelected(BOOL* pbAutoLogon) noexcept {
     if (!pbAutoLogon) return E_POINTER;
-    *pbAutoLogon = FALSE;
+    bool autoLogon = false;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (_autoLogonOnSelect && !_approvedPush.token.empty()) {
+            autoLogon = true;
+            _autoLogonOnSelect = false; // Strictly one-shot so a failed logon never loops
+        }
+    }
+    *pbAutoLogon = autoLogon ? TRUE : FALSE;
     return S_OK;
 }
 
 IFACEMETHODIMP DomainGateCredential::SetDeselected() noexcept {
     CancelActivePushNonBlocking();
     std::lock_guard<std::mutex> lock(_mutex);
+    _autoLogonOnSelect = false;
     _approvedPush.Clear();
     _pendingEnrollment.Clear();
     return S_OK;
@@ -538,7 +567,7 @@ void DomainGateCredential::RunPushInitiateAndPoll(
     if (init.matchNumber.empty()) {
         UpdateStatusText(L"Push sent. Approve the sign-in request with biometrics on your phone.", myGen);
     } else {
-        UpdateStatusText(L"Push sent. Enter match number " + init.matchNumber + L" on your phone.", myGen);
+        UpdateStatusText(L"Push sent. Tap " + init.matchNumber + L" on your phone to sign in.", myGen);
     }
 
     const std::wstring challengeId = init.challengeId;
@@ -563,6 +592,8 @@ void DomainGateCredential::RunPushInitiateAndPoll(
             }
 
             bool accepted = false;
+            PendingAutoLogonData autoData;
+            std::shared_ptr<ProviderAutoLogonBridge> bridge;
             {
                 std::lock_guard<std::mutex> lock(_mutex);
                 if (_pushGeneration.load(std::memory_order_acquire) == myGen &&
@@ -572,11 +603,27 @@ void DomainGateCredential::RunPushInitiateAndPoll(
                     _approvedPush.username = user;
                     _approvedPush.scenario = scenario;
                     accepted = true;
+
+                    autoData.userSid = _userSid;
+                    autoData.rawUsername = _username;
+                    autoData.password.assign(_password.str());
+                    autoData.remotePreAuthOnly = _remotePreAuthOnly;
+                    autoData.remotePasswordIsCredProtected = _remotePasswordIsCredProtected;
+                    autoData.approvedPush.token.assign(st.decisionToken);
+                    autoData.approvedPush.domain = domain;
+                    autoData.approvedPush.username = user;
+                    autoData.approvedPush.scenario = scenario;
+                    bridge = _autoLogonBridge;
                 }
             }
             if (accepted) {
-                UpdateStatusText(L"Push approved. Submit to complete Windows sign-in.", myGen);
+                UpdateStatusText(L"Push approved. Signing in...", myGen);
+                bool autoTriggered = bridge && bridge->TriggerAutoLogon(std::move(autoData));
+                if (!autoTriggered) {
+                    UpdateStatusText(L"Push approved. Submit to complete Windows sign-in.", myGen);
+                }
             }
+            autoData.Clear();
             break;
         }
         if (st.status == L"Denied") {

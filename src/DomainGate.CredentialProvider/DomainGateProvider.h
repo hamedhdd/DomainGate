@@ -49,6 +49,7 @@ private:
     ICredentialProviderUserArray* _userArray = nullptr;
     ICredentialProviderEvents* _events = nullptr;
     UINT_PTR _adviseContext = 0;
+    std::shared_ptr<ProviderAutoLogonBridge> _autoLogonBridge = std::make_shared<ProviderAutoLogonBridge>();
     std::vector<DomainGateCredential*> _credentials;
 
     // Remote RDP (NLA / CredSSP or mstsc pre-supplied) credentials unpacked in SetSerialization

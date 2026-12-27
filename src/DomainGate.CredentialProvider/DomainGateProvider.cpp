@@ -257,6 +257,9 @@ DomainGateProvider::DomainGateProvider() noexcept {
 }
 
 DomainGateProvider::~DomainGateProvider() noexcept {
+    if (_autoLogonBridge) {
+        _autoLogonBridge->Reset();
+    }
     ReleaseCredentials();
     ClearRemoteCredentials();
     if (_events) {
@@ -370,10 +373,16 @@ IFACEMETHODIMP DomainGateProvider::Advise(ICredentialProviderEvents* pcpe, UINT_
     if (_events) {
         _events->AddRef();
     }
+    if (_autoLogonBridge) {
+        _autoLogonBridge->SetEvents(_events, _adviseContext);
+    }
     return S_OK;
 }
 
 IFACEMETHODIMP DomainGateProvider::UnAdvise() noexcept {
+    if (_autoLogonBridge) {
+        _autoLogonBridge->Reset();
+    }
     if (_events) {
         _events->Release();
         _events = nullptr;
@@ -487,7 +496,8 @@ void DomainGateProvider::BuildCredentials() noexcept {
                     matchedDisp,
                     _remotePassword.str(),
                     /*remotePreAuthOnly=*/true,
-                    /*remotePasswordIsCredProtected=*/_remotePasswordIsCredProtected));
+                    /*remotePasswordIsCredProtected=*/_remotePasswordIsCredProtected,
+                    _autoLogonBridge));
                 emittedRemoteTile = true;
                 remoteTileHasSid = !matchedSid.empty();
             }
@@ -517,7 +527,8 @@ void DomainGateProvider::BuildCredentials() noexcept {
                         user->Release();
 
                         if (!sSid.empty()) {
-                            _credentials.push_back(new DomainGateCredential(_cpus, _cfg, sSid, sQual, sDisp));
+                            _credentials.push_back(new DomainGateCredential(
+                                _cpus, _cfg, sSid, sQual, sDisp, L"", false, false, _autoLogonBridge));
                         }
                     }
                 }
@@ -531,7 +542,8 @@ void DomainGateProvider::BuildCredentials() noexcept {
             _cpus == CPUS_CREDUI ||
             (_cpus == CPUS_LOGON && (!emittedRemoteTile || remoteTileHasSid));
         if (needOtherUserTile) {
-            _credentials.push_back(new DomainGateCredential(_cpus, _cfg, L"", L"", L"DomainGate MFA"));
+            _credentials.push_back(new DomainGateCredential(
+                _cpus, _cfg, L"", L"", L"DomainGate MFA", L"", false, false, _autoLogonBridge));
         }
     } catch (...) {}
 }
@@ -539,10 +551,36 @@ void DomainGateProvider::BuildCredentials() noexcept {
 IFACEMETHODIMP DomainGateProvider::GetCredentialCount(DWORD* pdwCount, DWORD* pdwDefault, BOOL* pbAutoLogonWithDefault) noexcept {
     if (!pdwCount || !pdwDefault || !pbAutoLogonWithDefault) return E_POINTER;
 
+    PendingAutoLogonData pendingAuto;
+    const bool hasPendingAuto = _autoLogonBridge && _autoLogonBridge->TakePending(pendingAuto);
+
     BuildCredentials();
     *pdwCount = static_cast<DWORD>(_credentials.size());
     *pdwDefault = _credentials.empty() ? CREDENTIAL_PROVIDER_NO_DEFAULT : 0;
     *pbAutoLogonWithDefault = FALSE;
+
+    if (hasPendingAuto && !_credentials.empty()) {
+        DWORD matchedIdx = CREDENTIAL_PROVIDER_NO_DEFAULT;
+        for (DWORD i = 0; i < static_cast<DWORD>(_credentials.size()); ++i) {
+            const auto& tileSid = _credentials[i]->UserSidRef();
+            if (!pendingAuto.userSid.empty()) {
+                if (_wcsicmp(tileSid.c_str(), pendingAuto.userSid.c_str()) == 0) {
+                    matchedIdx = i;
+                    break;
+                }
+            } else if (tileSid.empty()) {
+                matchedIdx = i;
+                break;
+            }
+        }
+
+        if (matchedIdx != CREDENTIAL_PROVIDER_NO_DEFAULT) {
+            _credentials[matchedIdx]->ApplyPendingAutoLogon(pendingAuto);
+            *pdwDefault = matchedIdx;
+            *pbAutoLogonWithDefault = TRUE;
+        }
+        pendingAuto.Clear();
+    }
     return S_OK;
 }
 

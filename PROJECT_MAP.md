@@ -80,8 +80,8 @@ DomainGate/
 │   │   ├── AuthHttpClient.h / AuthHttpClient.cpp   # Hardened WinHTTP TLS 1.2/1.3 + optional mTLS + CNG HMAC JSON client (policy, verify, push, decision consume, first-login QR enroll)
 │   │   ├── QrModalWindow.h / QrModalWindow.cpp     # Non-blocking modeless DPI-aware Win32 QR window on dedicated detached thread (zero UAF, FreeLibraryAndExitThread, Z-band aware, watchdog & secret scrubbing)
 │   │   ├── DomainGateFilter.h / .cpp               # ICredentialProviderFilter strict allowlist + RDP NLA UpdateRemoteCredential redirector
-│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile (standard + NLA 2FA-only + first-login QR modal enrollment), async Push polling
-│   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + SetSerialization (CPUS_LOGON & CPUS_UNLOCK_WORKSTATION NLA CredUnPack, SID/UPN match, Advise/CredentialsChanged) + SetUserArray
+│   │   ├── DomainGateCredential.h / .cpp           # ICredentialProviderCredential2 tile (standard + NLA 2FA-only + first-login QR modal enrollment), async Push polling + ProviderAutoLogonBridge one-shot auto-submit
+│   │   ├── DomainGateProvider.h / .cpp             # ICredentialProvider + SetSerialization (CPUS_LOGON & CPUS_UNLOCK_WORKSTATION NLA CredUnPack, SID/UPN match, Advise/CredentialsChanged auto-logon) + SetUserArray
 │   │   ├── DllMain.cpp / DomainGateCP.def          # COM class factory & DllRegisterServer / DllUnregisterServer
 │   │   └── build-native.ps1                        # Hardened MSVC x64 build script (/W4 /WX /GS /guard:cf /sdl)
 │   ├── DomainGate.Setup.Core/
@@ -121,7 +121,7 @@ DomainGate/
 3. **Policy Evaluation (`POST /api/v1/auth/policy`)**: `DomainGate.Server` authenticates the workstation (mTLS / machine key), resolves AD group/OU membership via `IActiveDirectoryService` (LDAPS), and returns `RequireMfa | Bypass | EnrollRequired | Deny`.
 4. **MFA Challenge & Verification**:
    - **TOTP / Recovery**: `POST /api/v1/auth/verify` verifies TOTP against decrypted AES-256-GCM seed (updating `LastUsedTimeStep` atomically) or consumes an Argon2id-hashed recovery code.
-   - **Push + Number Matching**: `POST /api/v1/auth/push/initiate` issues a 2-digit CSPRNG `matchNumber` displayed in `LogonUI`; the Companion PWA signs `(challengeId|nonce|matchNumber|APPROVE)` with its non-extractable ECDSA P-256 key (`POST /api/v1/mobile/challenges/{id}/respond`); the Credential Provider polls `/status` until `Approved`.
+   - **Push + Number Matching (Auto-Submit)**: `POST /api/v1/auth/push/initiate` issues a 2-digit CSPRNG `matchNumber` displayed in `LogonUI` (and 3 deterministic sorted tap choices inside ECIES to Android); the Authenticator signs `(challengeId|nonce|matchNumber|APPROVE)` with its hardware-backed ECDSA P-256 key; the Credential Provider polls `/status` until `Approved` and fires `ICredentialProviderEvents::CredentialsChanged` via `ProviderAutoLogonBridge` to auto-submit Windows logon immediately without pressing Enter.
 5. **Kerberos Logon & Audit**: `SerializeKerberosLogon` packs `KERB_INTERACTIVE_UNLOCK_LOGON` using checked arithmetic, scrubs memory via `SecureZeroMemory`, and returns `CPGSR_RETURN_CREDENTIAL_FINISHED` to `LogonUI`/`LSASS`. Every step writes sanitized telemetry to `AuditEvents` and Windows Event Log.
 
 ---

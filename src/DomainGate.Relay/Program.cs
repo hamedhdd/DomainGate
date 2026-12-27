@@ -13,6 +13,11 @@ if (string.IsNullOrWhiteSpace(relayOptions.TenantId))
 
 int internalStatusPort = relayOptions.InternalStatusPort is > 0 and <= 65535 ? relayOptions.InternalStatusPort : 0;
 
+// Capture configured Urls BEFORE UseUrls() clears Configuration["urls"]
+string capturedConfiguredUrls = builder.Configuration["Urls"]
+    ?? Environment.GetEnvironmentVariable("ASPNETCORE_URLS")
+    ?? "http://0.0.0.0:8080";
+
 builder.WebHost.ConfigureKestrel(k =>
 {
     k.AddServerHeader = false;
@@ -22,10 +27,7 @@ builder.WebHost.ConfigureKestrel(k =>
     // can never forward external traffic to the diagnostics endpoint even if it strips X-Forwarded-For.
     if (internalStatusPort > 0)
     {
-        string configuredUrls = builder.Configuration["Urls"]
-            ?? Environment.GetEnvironmentVariable("ASPNETCORE_URLS")
-            ?? "http://0.0.0.0:8080";
-        foreach (string rawUrl in configuredUrls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (string rawUrl in capturedConfiguredUrls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var u))
             {

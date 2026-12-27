@@ -95,7 +95,8 @@ data class DecryptedChallengeDetails(
     val requireNumberMatch: Boolean = true,
     val challengeNonce: String,
     val createdAtUtc: String,
-    val expiresAtUtc: String
+    val expiresAtUtc: String,
+    val matchNumberChoices: List<String> = emptyList()
 )
 
 /**

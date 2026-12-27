@@ -32,6 +32,7 @@ public sealed class RelayKeyStore : IDisposable
     private static readonly byte[] LegacyServerSigningEntropy = Encoding.UTF8.GetBytes("DomainGate.ServerSigningKey.v2");
 
     private readonly string? _legacyDataDirectory;
+    private readonly bool _allowEphemeralFallbackForTests;
     private readonly object _sync = new();
     private ECDsa? _relayClientKey;
     private ECDsa? _serverSigningKey;
@@ -50,9 +51,10 @@ public sealed class RelayKeyStore : IDisposable
     public string ServerSigningPublicKeyB64 { get { EnsureLoaded(); return _serverSigningPublicKeyB64; } }
     public string ServerSigningKeyFingerprint { get { EnsureLoaded(); return _serverSigningKeyFingerprint; } }
 
-    public RelayKeyStore(string? legacyDataDirectory = null)
+    public RelayKeyStore(string? legacyDataDirectory = null, bool allowEphemeralFallbackForTests = false)
     {
         _legacyDataDirectory = string.IsNullOrWhiteSpace(legacyDataDirectory) ? null : legacyDataDirectory;
+        _allowEphemeralFallbackForTests = allowEphemeralFallbackForTests;
     }
 
     /// <summary>
@@ -236,8 +238,10 @@ public sealed class RelayKeyStore : IDisposable
     }
 
     /// <summary>
-    /// Fallback lazy initialization strictly for isolated unit tests that construct RelayKeyStore
-    /// without running DatabaseInitializer.InitializeAsync.
+    /// Ensures keys were loaded from the shared database before use.
+    /// In production, accessing keys before InitializeFromDatabaseAsync throws immediately so a node
+    /// can never silently invent divergent random keys. Ephemeral keys are permitted ONLY when
+    /// constructed explicitly with allowEphemeralFallbackForTests: true.
     /// </summary>
     private void EnsureLoaded()
     {
@@ -245,6 +249,12 @@ public sealed class RelayKeyStore : IDisposable
         lock (_sync)
         {
             if (IsInitialized) return;
+            if (!_allowEphemeralFallbackForTests)
+            {
+                throw new InvalidOperationException(
+                    "RelayKeyStore has not been initialized from the database. Ensure DatabaseInitializer.InitializeAsync " +
+                    "completes and ISecretProtector is registered before using Relay keys.");
+            }
             var rc = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             var ss = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             SetKeysLocked(rc, ss);

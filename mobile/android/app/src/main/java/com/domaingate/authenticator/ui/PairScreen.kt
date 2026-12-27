@@ -11,6 +11,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,7 +21,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -43,6 +43,8 @@ fun PairScreen(
     onConfirmPair: (PairingQrPayload, String) -> Unit,
     onCancel: () -> Unit
 ) {
+    val cs = MaterialTheme.colorScheme
+    val denyColor = if (isSystemInDarkTheme()) DenyRedDark else DenyRed
     val context = LocalContext.current
     var hasCameraPerm by remember {
         mutableStateOf(
@@ -62,16 +64,16 @@ fun PairScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AlabasterBg)
+            .background(cs.background)
             .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text("Pair organization account", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = GraphiteInk)
+        Text("Pair organization account", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = cs.onBackground)
         Text(
             "Scan the QR code from your DomainGate Admin Console or Self-Service Portal. Your phone will generate non-exportable hardware keys and pin the server's cryptographic fingerprint.",
             fontSize = 14.sp,
-            color = GraphiteMuted
+            color = cs.onSurfaceVariant
         )
 
         if (parsedQr == null) {
@@ -84,11 +86,11 @@ fun PairScreen(
                 if (!hasCameraPerm) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = CardWhite,
-                        border = BorderStroke(1.dp, HairlineBorder)
+                        color = cs.surface,
+                        border = BorderStroke(1.dp, cs.outline)
                     ) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("Camera permission is needed to scan your pairing QR code.", color = GraphiteInk, fontSize = 14.sp)
+                            Text("Camera permission is needed to scan your pairing QR code.", color = cs.onSurface, fontSize = 14.sp)
                             Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) {
                                 Text("Grant camera access")
                             }
@@ -132,18 +134,18 @@ fun PairScreen(
             }
 
             if (parseError != null) {
-                Text(parseError!!, color = DenyRed, fontSize = 13.sp)
+                Text(parseError!!, color = denyColor, fontSize = 13.sp)
             }
         } else {
             val qr = parsedQr!!
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = CardWhite,
-                border = BorderStroke(1.dp, HairlineBorder),
+                color = cs.surface,
+                border = BorderStroke(1.dp, cs.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Verify organization & pinned server key", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = GraphiteInk)
+                    Text("Verify organization & pinned server key", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = cs.onSurface)
                     DetailRow("Account", "${qr.domain}\\${qr.username}")
                     DetailRow("Tenant", qr.tenantId)
                     DetailRow("Relay", qr.relayUrl)
@@ -159,16 +161,17 @@ fun PairScreen(
             }
 
             if (errorMessage != null) {
-                Text(errorMessage, color = DenyRed, fontSize = 13.sp)
+                Text(errorMessage, color = denyColor, fontSize = 13.sp)
             }
 
             Button(
                 onClick = { onConfirmPair(qr, deviceName.ifBlank { "Android Phone" }) },
                 enabled = !isBusy,
+                shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth().height(48.dp)
             ) {
                 if (isBusy) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = cs.onPrimary, strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
                 }
                 Text("Generate hardware keys & pair")
@@ -177,6 +180,7 @@ fun PairScreen(
             OutlinedButton(
                 onClick = { parsedQr = null },
                 enabled = !isBusy,
+                shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Scan a different code")
@@ -255,13 +259,14 @@ private fun QrCameraPreview(onQrDetected: (String) -> Unit) {
 
 @Composable
 fun DetailRow(label: String, value: String, mono: Boolean = false) {
+    val cs = MaterialTheme.colorScheme
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(label, fontSize = 12.sp, color = GraphiteMuted)
+        Text(label, fontSize = 12.sp, color = cs.onSurfaceVariant)
         Text(
             value,
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
-            color = GraphiteInk,
+            color = cs.onSurface,
             fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default
         )
     }

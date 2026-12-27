@@ -82,6 +82,38 @@ public sealed class RelayEndToEndTests
     }
 
     [Fact]
+    public void RelayKeyStore_ThrowsInProductionMode_WhenAccessedBeforeDbInitialization()
+    {
+        using var prodStore = new RelayKeyStore();
+        Assert.Throws<InvalidOperationException>(() => _ = prodStore.RelayClientPublicKeyPem);
+        Assert.Throws<InvalidOperationException>(() => _ = prodStore.ServerSigningKeyFingerprint);
+
+        using var testStore = new RelayKeyStore(allowEphemeralFallbackForTests: true);
+        Assert.StartsWith("SHA256:", testStore.ServerSigningKeyFingerprint);
+    }
+
+    [Fact]
+    public void BuildMatchNumberChoices_IsDeterministicPerChallenge_SortedAndContainsRealNumber()
+    {
+        Guid id = Guid.NewGuid();
+        string nonce1 = NewNonce();
+        string nonce2 = NewNonce();
+
+        var first = RelayCrypto.BuildMatchNumberChoices(id, nonce1, "47");
+        var second = RelayCrypto.BuildMatchNumberChoices(id, nonce1, "47");
+        Assert.Equal(3, first.Count);
+        Assert.Equal(first, second); // Repeated polls return identical 3 numbers (zero oracle leak)
+        Assert.Contains("47", first);
+        Assert.Equal(3, first.Distinct().Count());
+        Assert.True(string.CompareOrdinal(first[0], first[1]) < 0 && string.CompareOrdinal(first[1], first[2]) < 0);
+
+        // A new challenge gets fresh choices
+        var other = RelayCrypto.BuildMatchNumberChoices(Guid.NewGuid(), nonce2, "47");
+        Assert.Equal(3, other.Count);
+        Assert.Contains("47", other);
+    }
+
+    [Fact]
     public void RelayClientOptions_RefusesInsecureHttpUrl_UnlessExplicitlyAllowedForDev()
     {
         var prodOpts = new RelayClientOptions { Url = "http://relay.example.com", TenantId = "acme" };
@@ -288,6 +320,18 @@ public sealed class RelayEndToEndTests
             ts.Upsert(body.DeviceRoutingId.Trim(), body.Platform, body.PushToken);
             return Results.Ok(new { registered = true });
         });
+        relayApp.MapGet("/v1/t/{tid}/wake-stream", async (string tid, HttpContext ctx, RelayOptions o, RelayConnectionPool pool) =>
+        {
+            if (!ctx.WebSockets.IsWebSocketRequest) return Results.BadRequest();
+            if (!string.Equals(tid, o.TenantId, StringComparison.OrdinalIgnoreCase)) return Results.NotFound();
+            string? rid = ctx.Request.Headers["X-DG-Routing-Id"].FirstOrDefault();
+            string? rsec = ctx.Request.Headers["X-DG-Routing-Secret"].FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(rid) || string.IsNullOrWhiteSpace(rsec)) return Results.Unauthorized();
+            if (!pool.VerifyAgainstAnyAllowedServerKey($"DGv2|PUSHREG|{o.TenantId}|{rid.Trim()}", rsec)) return Results.Unauthorized();
+            using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+            await pool.HandlePhoneWakeStreamAsync(rid.Trim(), ws, ctx.RequestAborted);
+            return Results.Empty;
+        });
 
         await relayApp.StartAsync();
         string relayBaseUrl = relayApp.Services.GetRequiredService<IServer>()
@@ -403,6 +447,13 @@ public sealed class RelayEndToEndTests
             new RegisterPushTokenRequest(pairData.DeviceRoutingId, pairData.RoutingSecret, "android", "fcm-tok-real-123"), RelayJson.Options);
         Assert.Equal(HttpStatusCode.OK, goodTokenReg.StatusCode);
 
+        // 6b. Phone opens zero-knowledge wake-stream WebSocket to receive instant push notifications without Firebase
+        using var phoneWakeWs = new System.Net.WebSockets.ClientWebSocket();
+        phoneWakeWs.Options.SetRequestHeader("X-DG-Routing-Id", pairData.DeviceRoutingId);
+        phoneWakeWs.Options.SetRequestHeader("X-DG-Routing-Secret", pairData.RoutingSecret);
+        string wsWakeUrl = relayBaseUrl.Replace("http://", "ws://") + $"/v1/t/{tenantId}/wake-stream";
+        await phoneWakeWs.ConnectAsync(new Uri(wsWakeUrl), cts.Token);
+
         // 7. RemoteDesktop push ALWAYS requires 2-digit number matching (even though rule has RequirePushNumberMatching=false)
         PushInitiationResult rdpInit;
         using (var scope = dcSp.CreateScope())
@@ -415,7 +466,17 @@ public sealed class RelayEndToEndTests
         Assert.True(rdpInit.RequireNumberMatch);
         Assert.Equal(2, rdpInit.MatchNumber.Length);
 
-        // Confirm non-blocking wakeup arrived at Relay
+        // Confirm opaque wake arrived instantaneously over phone's wake-stream WebSocket (zero PII!)
+        byte[] wakeBuf = new byte[1024];
+        using var wakeRecvCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var wakeRes = await phoneWakeWs.ReceiveAsync(wakeBuf, wakeRecvCts.Token);
+        string wakeMsg = Encoding.UTF8.GetString(wakeBuf, 0, wakeRes.Count);
+        Assert.Contains("dg_wake", wakeMsg);
+        Assert.Contains(rdpInit.ChallengeId.ToString("N"), wakeMsg);
+        Assert.DoesNotContain("RDP-SRV-01", wakeMsg, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("hamed", wakeMsg, StringComparison.OrdinalIgnoreCase);
+
+        // Confirm non-blocking wakeup also arrived at FCM IPushNotificationSender
         for (int i = 0; i < 30 && wakeCapture.Sent.Count == 0; i++) await Task.Delay(50);
         Assert.Single(wakeCapture.Sent);
         Assert.Equal(pairData.DeviceRoutingId, wakeCapture.Sent[0].Target.DeviceRoutingId);
@@ -440,6 +501,9 @@ public sealed class RelayEndToEndTests
             RelayJson.Options)!;
         Assert.Equal("RDP-SRV-01", details.MachineName);
         Assert.True(details.RequireNumberMatch);
+        Assert.NotNull(details.MatchNumberChoices);
+        Assert.Equal(3, details.MatchNumberChoices!.Count);
+        Assert.Contains(rdpInit.MatchNumber, details.MatchNumberChoices);
 
         // Approve RDP with the 2-digit match number
         string rdpApproveSig = RelayCrypto.SignUtf8DerBase64(phoneSignKey,

@@ -11,11 +11,41 @@ var relayOptions = builder.Configuration.GetSection(RelayOptions.SectionName).Ge
 if (string.IsNullOrWhiteSpace(relayOptions.TenantId))
     relayOptions.TenantId = "default";
 
+int internalStatusPort = relayOptions.InternalStatusPort is > 0 and <= 65535 ? relayOptions.InternalStatusPort : 0;
+
 builder.WebHost.ConfigureKestrel(k =>
 {
     k.AddServerHeader = false;
     k.Limits.MaxRequestBodySize = Math.Clamp(relayOptions.MaxPayloadBytes, 4096, 131072);
+
+    // Optional dedicated loopback-only listener for /internal/status so a reverse proxy on the main port
+    // can never forward external traffic to the diagnostics endpoint even if it strips X-Forwarded-For.
+    if (internalStatusPort > 0)
+    {
+        string configuredUrls = builder.Configuration["Urls"]
+            ?? Environment.GetEnvironmentVariable("ASPNETCORE_URLS")
+            ?? "http://0.0.0.0:8080";
+        foreach (string rawUrl in configuredUrls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var u))
+            {
+                if (u.Host is "0.0.0.0" or "*" or "+")
+                    k.ListenAnyIP(u.Port);
+                else if (IPAddress.TryParse(u.Host, out var ip))
+                    k.Listen(ip, u.Port);
+                else if (u.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+                    k.ListenLocalhost(u.Port);
+            }
+        }
+        k.Listen(IPAddress.Loopback, internalStatusPort);
+    }
 });
+
+if (internalStatusPort > 0)
+{
+    // Urls were bound explicitly in ConfigureKestrel alongside the dedicated loopback status port.
+    builder.WebHost.UseUrls();
+}
 
 builder.Services.Configure<ForwardedHeadersOptions>(opt =>
 {
@@ -68,6 +98,16 @@ builder.Services.AddRateLimiter(opt =>
                 QueueLimit = 0,
                 AutoReplenishment = true
             }));
+    opt.AddPolicy("relay-wake-stream", ctx =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 60,
+                Window = TimeSpan.FromMinutes(5),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            }));
 });
 
 builder.Services.AddSingleton(relayOptions);
@@ -108,7 +148,8 @@ app.UseWebSockets(new WebSocketOptions
 // Minimal public liveness probe — intentionally omits tenantId, device counts, and server topology.
 app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
 
-// Loopback-only operator diagnostics (refused for any non-loopback or proxied external request).
+// Operator diagnostics — strictly served ONLY on the dedicated loopback-only InternalStatusPort (when > 0)
+// and rejects any request carrying forwarding headers (X-Forwarded-For, X-Original-For, X-Real-IP, Forwarded).
 app.MapGet("/internal/status", (
     HttpContext ctx,
     RelayOptions opts,
@@ -116,8 +157,11 @@ app.MapGet("/internal/status", (
     IPushNotificationSender push,
     IRelayTokenStore tokens) =>
 {
+    if (internalStatusPort <= 0 || ctx.Connection.LocalPort != internalStatusPort)
+        return Results.NotFound();
+
     var remote = ctx.Connection.RemoteIpAddress;
-    if (remote is null || !IPAddress.IsLoopback(remote) || ctx.Request.Headers.ContainsKey("X-Forwarded-For"))
+    if (remote is null || !IPAddress.IsLoopback(remote) || HasAnyProxyHeader(ctx.Request.Headers))
         return Results.NotFound();
 
     return Results.Ok(new
@@ -126,6 +170,7 @@ app.MapGet("/internal/status", (
         service = "DomainGate.Relay",
         tenantId = opts.TenantId,
         connectedServers = pool.ConnectedServerCount,
+        connectedPhoneWakeStreams = pool.ConnectedPhoneWakeStreamCount,
         registeredDevices = tokens.Count,
         pushProvider = push.ProviderName,
         allowedServerKeys = opts.GetAllAllowedServerPublicKeyPems().Count,
@@ -151,6 +196,35 @@ app.MapGet("/v1/connect", async (HttpContext ctx, RelayConnectionPool pool) =>
     await pool.HandleServerSocketAsync(ws, ctx.RequestAborted);
     return Results.Empty;
 }).RequireRateLimiting("relay-connect");
+
+// Zero-knowledge real-time wake-up WebSocket stream for paired mobile devices (enables instant background push
+// notifications even when Firebase FCM is not configured or unavailable on restricted networks).
+app.MapGet("/v1/t/{tenantId}/wake-stream", async (
+    string tenantId,
+    HttpContext ctx,
+    RelayOptions opts,
+    RelayConnectionPool pool) =>
+{
+    if (!ctx.WebSockets.IsWebSocketRequest)
+        return Results.BadRequest(new { error = "WebSocket upgrade required." });
+
+    if (!string.Equals(tenantId.Trim(), opts.TenantId, StringComparison.OrdinalIgnoreCase))
+        return Results.NotFound(new { error = "Unknown tenant." });
+
+    string? routingId = ctx.Request.Headers["X-DG-Routing-Id"].FirstOrDefault();
+    string? routingSecret = ctx.Request.Headers["X-DG-Routing-Secret"].FirstOrDefault();
+
+    if (string.IsNullOrWhiteSpace(routingId) || routingId.Length > 64 || string.IsNullOrWhiteSpace(routingSecret))
+        return Results.Unauthorized();
+
+    string canonical = $"DGv2|PUSHREG|{opts.TenantId}|{routingId.Trim()}";
+    if (!pool.VerifyAgainstAnyAllowedServerKey(canonical, routingSecret))
+        return Results.Unauthorized();
+
+    using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+    await pool.HandlePhoneWakeStreamAsync(routingId.Trim(), ws, ctx.RequestAborted);
+    return Results.Empty;
+}).RequireRateLimiting("relay-wake-stream");
 
 // Phone -> Relay -> DC opaque RPC endpoint (zero payload logging, strict 10s timeout)
 app.MapPost("/v1/t/{tenantId}/rpc", async (
@@ -235,6 +309,13 @@ app.MapPost("/v1/t/{tenantId}/push-token", async (
 }).RequireRateLimiting("relay-push-token");
 
 app.Run();
+
+static bool HasAnyProxyHeader(IHeaderDictionary headers) =>
+    headers.ContainsKey("X-Forwarded-For") ||
+    headers.ContainsKey("X-Original-For") ||
+    headers.ContainsKey("X-Real-IP") ||
+    headers.ContainsKey("Forwarded") ||
+    headers.ContainsKey("X-Forwarded-Host");
 
 static bool TryParseIpNetwork(string? cidr, out Microsoft.AspNetCore.HttpOverrides.IPNetwork network)
 {

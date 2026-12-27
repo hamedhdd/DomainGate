@@ -20,15 +20,25 @@ public sealed class RelayConnectionPool
         public SemaphoreSlim SendLock { get; } = new(1, 1);
     }
 
+    private sealed class ConnectedPhoneStream(string streamId, WebSocket socket)
+    {
+        public string StreamId { get; } = streamId;
+        public WebSocket Socket { get; } = socket;
+        public SemaphoreSlim SendLock { get; } = new(1, 1);
+    }
+
     private readonly RelayOptions _options;
     private readonly IRelayTokenStore _tokens;
     private readonly IPushNotificationSender _pushSender;
     private readonly ILogger<RelayConnectionPool> _logger;
 
     private readonly ConcurrentDictionary<string, ConnectedServer> _connections = new();
+    private readonly ConcurrentDictionary<string, ConnectedPhoneStream> _phoneWakeStreams = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<RelayRpcResponse>> _pendingRpcs = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _usedConnectNonces = new();
     private long _roundRobinCounter;
+
+    public int ConnectedPhoneWakeStreamCount => _phoneWakeStreams.Count;
 
     public RelayConnectionPool(
         RelayOptions options,
@@ -155,6 +165,14 @@ public sealed class RelayConnectionPool
                                 var wake = JsonSerializer.Deserialize<PushWakeMessage>(frame.PayloadJson, RelayJson.Options);
                                 if (wake is not null)
                                 {
+                                    var wakeJson = JsonSerializer.Serialize(new
+                                    {
+                                        type = "dg_wake",
+                                        challengeId = wake.ChallengeId.ToString("N"),
+                                        expiresAtUtc = wake.ExpiresAtUtc.ToString("O")
+                                    });
+                                    _ = Task.Run(() => TryPushToLiveWakeStreamAsync(wake.DeviceRoutingId, wakeJson));
+
                                     var token = _tokens.Get(wake.DeviceRoutingId);
                                     if (token is not null)
                                     {
@@ -223,6 +241,75 @@ public sealed class RelayConnectionPool
         finally
         {
             _pendingRpcs.TryRemove(requestId, out _);
+        }
+    }
+
+    /// <summary>
+    /// Holds a lightweight zero-knowledge WebSocket wake-up stream for a single paired phone device
+    /// (authenticated by its stateless DC-signed routingSecret). Delivers opaque { type: "dg_wake",
+    /// challengeId, expiresAtUtc } messages instantaneously even when Google FCM is not configured.
+    /// </summary>
+    public async Task HandlePhoneWakeStreamAsync(string deviceRoutingId, WebSocket socket, CancellationToken ct)
+    {
+        string key = deviceRoutingId.Trim();
+        string streamId = Guid.NewGuid().ToString("N")[..12];
+        var stream = new ConnectedPhoneStream(streamId, socket);
+
+        // Replace any stale connection for this routingId (1 active stream per device prevents memory abuse)
+        if (_phoneWakeStreams.TryGetValue(key, out var previous))
+        {
+            _phoneWakeStreams.TryUpdate(key, stream, previous);
+            try { await previous.Socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Replaced", CancellationToken.None); } catch { }
+        }
+        else
+        {
+            _phoneWakeStreams[key] = stream;
+        }
+
+        byte[] buffer = new byte[1024];
+        try
+        {
+            while (socket.State == WebSocketState.Open && !ct.IsCancellationRequested)
+            {
+                var res = await socket.ReceiveAsync(buffer, ct);
+                if (res.MessageType == WebSocketMessageType.Close)
+                    break;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (WebSocketException) { }
+        finally
+        {
+            if (_phoneWakeStreams.TryGetValue(key, out var current) && current.StreamId == streamId)
+            {
+                _phoneWakeStreams.TryRemove(key, out _);
+            }
+            stream.SendLock.Dispose();
+        }
+    }
+
+    private async Task TryPushToLiveWakeStreamAsync(string deviceRoutingId, string opaqueWakeJson)
+    {
+        if (!_phoneWakeStreams.TryGetValue(deviceRoutingId.Trim(), out var stream))
+            return;
+
+        byte[] bytes = Encoding.UTF8.GetBytes(opaqueWakeJson);
+        try
+        {
+            await stream.SendLock.WaitAsync(TimeSpan.FromSeconds(2));
+            try
+            {
+                if (stream.Socket.State == WebSocketState.Open)
+                    await stream.Socket.SendAsync(bytes, WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
+            }
+            finally
+            {
+                stream.SendLock.Release();
+            }
+        }
+        catch
+        {
+            // Best-effort; disconnected phone sockets will be cleaned up on receive failure.
         }
     }
 

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer DomainGate shield -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M54,24L30,33V52C30,68.2 40.3,82.6 54,87C67.7,82.6 78,68.2 78,52V33L54,24Z" />
+    <!-- Inner shield facet -->
+    <path
+        android:fillColor="#1D4ED8"
+        android:pathData="M54,24L54,87C67.7,82.6 78,68.2 78,52V33L54,24Z" />
+    <!-- Clean white gate / keyhole mark -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,40C49.6,40 46,43.6 46,48C46,51.1 47.8,53.8 50.4,55.1L48.5,67H59.5L57.6,55.1C60.2,53.8 62,51.1 62,48C62,43.6 58.4,40 54,40Z" />
+</vector>

@@ -180,6 +180,10 @@ public sealed class RelayRpcDispatcher(
 
         foreach (var c in pending)
         {
+            var choices = c.RequireNumberMatch
+                ? RelayCrypto.BuildMatchNumberChoices(c.Id, c.ChallengeNonce, c.MatchNumber)
+                : null;
+
             var details = new DecryptedChallengeDetails(
                 c.Id,
                 $"{device.User!.Domain}\\{device.User.SamAccountName}",
@@ -190,7 +194,8 @@ public sealed class RelayRpcDispatcher(
                 c.RequireNumberMatch,
                 c.ChallengeNonce,
                 c.CreatedAtUtc,
-                c.ExpiresAtUtc);
+                c.ExpiresAtUtc,
+                choices);
 
             byte[] plaintext = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(details, RelayJson.Options));
             byte[] aad = Encoding.UTF8.GetBytes($"{tenantId}|{c.Id:N}");

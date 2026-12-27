@@ -30,9 +30,9 @@ public static class DatabaseInitializer
 
         // Load or provision cluster-shared P-256 Relay identity keys in DB (encrypted with HA master key).
         var relayKeyStore = scope.ServiceProvider.GetService<RelayKeyStore>();
-        var secretProtector = scope.ServiceProvider.GetService<ISecretProtector>();
-        if (relayKeyStore is not null && secretProtector is not null)
+        if (relayKeyStore is not null)
         {
+            var secretProtector = scope.ServiceProvider.GetRequiredService<ISecretProtector>();
             await relayKeyStore.InitializeFromDatabaseAsync(db, secretProtector, logger, ct);
         }
 

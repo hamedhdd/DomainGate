@@ -2,6 +2,27 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.5.0] - 2026-12-27
+
+### Added & Changed (Android UX, Instant Push Wake-Stream & Security Hardening)
+- **3-Number Tap Selection UX (`RelayCrypto.BuildMatchNumberChoices`, `RelayRpcDispatcher.cs`, `ApprovalScreen.kt`):**
+  - Instead of manually typing a 2-digit code, ECIES-encrypted challenge details now include 3 deterministically derived, sorted 2-digit options (`matchNumberChoices`) — the real number plus 2 decoys (identical across repeated polls to prevent oracle leaks). Tapping the number displayed on Windows immediately triggers hardware `BiometricPrompt` (`CryptoObject`) and signs `DGv2`.
+- **Zero-Firebase Real-Time Push Notifications (`RelayConnectionPool.cs`, `DomainGate.Relay/Program.cs`, `RelayWakeService.kt`, `BootCompletedReceiver.kt`):**
+  - Added zero-knowledge `GET /v1/t/{tenantId}/wake-stream` WebSocket endpoint on `DomainGate.Relay` (authenticated by the device's stateless DC-signed `routingSecret`) and lightweight Android background `RelayWakeService` so real high-priority Android push notifications appear instantaneously even when the app is closed, the screen is locked, or Google Firebase is not configured (while continuing to support FCM HTTP v1 in parallel when configured).
+- **Android UI & Visual Polish (`Theme.kt`, `AccountsAndStatusScreens.kt`, `PairScreen.kt`, `ApprovalScreen.kt`, `res/mipmap-anydpi-v26/`):**
+  - Added adaptive vector app launcher icon (`ic_launcher` / `ic_launcher_round`) and monochrome shield notification icon (`ic_notification_shield`).
+  - Replaced the `"Add account"` text button with a clean `FilledTonalIconButton` (`+` icon) and added bottom-bar Material icons.
+  - Added full device-following Light & Dark Material 3 theme (`isSystemInDarkTheme()`) across every screen.
+
+### Security & Fixed
+- **Lock-Screen Privacy Isolation (`ApprovalActivity.kt`, `MainActivity.kt`, `AndroidManifest.xml`, `NotificationHelper.kt`):**
+  - Removed `showWhenLocked` and `turnScreenOn` from `MainActivity` so Accounts, Diagnostics, and Pairing can never be opened over a locked phone.
+  - Moved sign-in approvals into an isolated, `excludeFromRecents` `ApprovalActivity` that checks `KeyguardManager.isKeyguardLocked` and displays only `"Sign-in request — unlock to review"` while calling `requestDismissKeyguard()` — fetching and decrypting challenge details strictly after the device is unlocked.
+- **Google Play Policy Compliance (`NotificationHelper.kt`):** Changed notification category from `CATEGORY_CALL` to `CATEGORY_MESSAGE` and gated `setFullScreenIntent` behind `NotificationManager.canUseFullScreenIntent()` on Android 14+, falling back cleanly to heads-up notifications.
+- **Fail-Fast `RelayKeyStore` (`RelayKeyStore.cs`, `DatabaseInitializer.cs`):** Removed the silent random key fallback in production (`EnsureLoaded()` now throws `InvalidOperationException` unless `InitializeFromDatabaseAsync` ran or `allowEphemeralFallbackForTests: true` was explicitly passed); `DatabaseInitializer` now requires `ISecretProtector` whenever `RelayKeyStore` is registered.
+- **Locked RDP Session Policy Classification (`DomainGateCredential.cpp`):** `ScenarioToApiString()` now returns `RemoteDesktop` whenever `GetSystemMetrics(SM_REMOTESESSION) != 0` across both `CPUS_LOGON` and `CPUS_UNLOCK_WORKSTATION` (including locked non-NLA RDP unlocks), ensuring RDP policies and number matching are never skipped.
+- **Isolated `/internal/status` Port (`DomainGate.Relay/Program.cs`, `RelayOptions.cs`):** Disabled `/internal/status` by default (`InternalStatusPort = 0`); when enabled, it binds strictly to a separate loopback-only `127.0.0.1:<InternalStatusPort>` listener and rejects `X-Forwarded-For`, `X-Original-For`, `X-Real-IP`, `Forwarded`, and `X-Forwarded-Host` so no same-host reverse proxy can ever expose it.
+
 ## [2.4.1] - 2026-12-27
 
 ### Security & Fixed (Push Relay, HA Key Sharing, Number Matching & Android FCM)

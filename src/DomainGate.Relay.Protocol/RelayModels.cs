@@ -93,7 +93,8 @@ public sealed record EncryptedChallengeEnvelope(
 
 /// <summary>
 /// Cleartext challenge payload encrypted inside <see cref="EncryptedChallengeEnvelope"/>.
-/// Never includes the 2-digit MatchNumber when number matching is enabled.
+/// Never identifies which number is correct; when number matching is enabled, MatchNumberChoices
+/// contains 3 sorted 2-digit options (the real number plus 2 deterministic decoys) for 1-tap selection.
 /// </summary>
 public sealed record DecryptedChallengeDetails(
     Guid ChallengeId,
@@ -105,7 +106,8 @@ public sealed record DecryptedChallengeDetails(
     bool RequireNumberMatch,
     string ChallengeNonce,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset ExpiresAtUtc);
+    DateTimeOffset ExpiresAtUtc,
+    IReadOnlyList<string>? MatchNumberChoices = null);
 
 /// <summary>
 /// Pairing QR payload encoded into `domaingate://pair?d=<base64url-json>`.

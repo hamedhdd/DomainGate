@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -70,6 +71,30 @@ public static class RelayCrypto
                 return false;
         }
         return true;
+    }
+
+    /// <summary>
+    /// Deterministically derives 2 distinct 2-digit decoy numbers (10-99) from challengeId + challengeNonce
+    /// and returns all 3 options sorted ascending so repeated polls return identical choices without leaking
+    /// which number is the real matchNumber.
+    /// </summary>
+    public static IReadOnlyList<string> BuildMatchNumberChoices(Guid challengeId, string challengeNonce, string matchNumber)
+    {
+        if (!int.TryParse(matchNumber?.Trim(), out int realNum) || realNum is < 10 or > 99)
+            return [];
+
+        byte[] seed = SHA256.HashData(Encoding.UTF8.GetBytes($"DGv2|CHOICES|{challengeId:N}|{challengeNonce.Trim()}"));
+        int d1 = 10 + (BinaryPrimitives.ReadUInt16BigEndian(seed.AsSpan(0, 2)) % 90);
+        if (d1 == realNum)
+            d1 = realNum == 99 ? 10 : realNum + 1;
+
+        int d2 = 10 + (BinaryPrimitives.ReadUInt16BigEndian(seed.AsSpan(2, 2)) % 90);
+        while (d2 == realNum || d2 == d1)
+            d2 = d2 == 99 ? 10 : d2 + 1;
+
+        int[] sorted = [realNum, d1, d2];
+        Array.Sort(sorted);
+        return [sorted[0].ToString("D2"), sorted[1].ToString("D2"), sorted[2].ToString("D2")];
     }
 
     public static string ComputeSha256Hex(string utf8Text) =>

@@ -63,6 +63,12 @@ public sealed class RelayOptions
     public int RpcRateLimitPerIpPerMinute { get; set; } = 120;
 
     /// <summary>
+    /// Optional dedicated loopback-only port (127.0.0.1) for operator diagnostics at GET /internal/status.
+    /// When 0 (default), /internal/status is disabled completely so no same-host reverse proxy can ever expose it.
+    /// </summary>
+    public int InternalStatusPort { get; set; } = 0;
+
+    /// <summary>
     /// Returns all unique configured non-empty server public key PEMs.
     /// </summary>
     public IReadOnlyList<string> GetAllAllowedServerPublicKeyPems()

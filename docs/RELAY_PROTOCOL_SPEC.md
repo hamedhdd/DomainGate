@@ -55,8 +55,9 @@ Fingerprint format: `SHA256:XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (first 16 b
 
 ## 3. Relay Endpoints (Single-Tenant per Deployment)
 - `GET /health` — Minimal unauthenticated liveness check (`{"status":"healthy"}`; omits tenant ID and device counts).
-- `GET /internal/status` — Loopback-only (`127.0.0.1` / `::1`) operator diagnostics (tenant, connected server count, push provider, uptime).
+- `GET /internal/status` — Disabled by default (`InternalStatusPort = 0`); when enabled, served strictly on a separate loopback-only `127.0.0.1:<InternalStatusPort>` listener and refuses any forwarding headers (`X-Forwarded-For`, `X-Original-For`, `X-Real-IP`, `Forwarded`, `X-Forwarded-Host`).
 - `GET /v1/connect` — Outbound WebSocket from `DomainGate.Server` (supports multiple concurrent HA server nodes and multiple allowed public keys via `Relay:AllowedServerPublicKeyPems`).
+- `GET /v1/t/{tenantId}/wake-stream` — Lightweight zero-knowledge WebSocket stream for paired mobile devices (`X-DG-Routing-Id` + DC-signed `X-DG-Routing-Secret`), delivering opaque `dg_wake` messages instantaneously even without Firebase FCM.
 - `POST /v1/t/{tenantId}/rpc` — Opaque phone RPC (`pair` | `pending` | `respond`), forwarded over a live WebSocket with a 10s timeout.
 - `POST /v1/t/{tenantId}/push-token` — Registers/rotates the phone's FCM/APNs token keyed by `deviceRoutingId` + `routingSecret`.
 

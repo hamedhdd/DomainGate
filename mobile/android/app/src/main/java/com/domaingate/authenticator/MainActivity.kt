@@ -8,10 +8,11 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.biometric.BiometricManager
-import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -19,25 +20,28 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.domaingate.authenticator.crypto.HardwareKeyManager
-import com.domaingate.authenticator.crypto.RelayCrypto
 import com.domaingate.authenticator.data.*
 import com.domaingate.authenticator.network.RelayApiClient
 import com.domaingate.authenticator.push.NotificationHelper
+import com.domaingate.authenticator.push.RelayWakeService
 import com.domaingate.authenticator.ui.*
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
-import java.util.Base64
 import java.util.UUID
 
+/**
+ * Account management & diagnostics activity.
+ * NEVER shown over the lock screen (no showWhenLocked / turnScreenOn).
+ * All sign-in approvals open in isolated ApprovalActivity.
+ */
 class MainActivity : FragmentActivity() {
     private lateinit var keyManager: HardwareKeyManager
     private lateinit var accountStore: SecureAccountStore
     private lateinit var relayApi: RelayApiClient
 
     private val accountsState = mutableStateListOf<PairedAccount>()
-    private var activeChallengeState by mutableStateOf<PendingChallengeUi?>(null)
     private var incomingPairUriState by mutableStateOf<String?>(null)
     private var showPairScreenState by mutableStateOf(false)
     private var selectedTabState by mutableIntStateOf(0)
@@ -46,10 +50,11 @@ class MainActivity : FragmentActivity() {
     private var statusMessageState by mutableStateOf<String?>(null)
     private var errorMessageState by mutableStateOf<String?>(null)
     private var vaultLockedErrorState by mutableStateOf<String?>(null)
+    private var lastLaunchedChallengeId: String? = null
     private val relayHealthMap = mutableStateMapOf<String, Result<RelayHealthResponse>>()
 
     private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        // User choice recorded; diagnostics view reflects current permission state.
+        // User permission choice recorded; diagnostics view reflects current state.
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -60,12 +65,8 @@ class MainActivity : FragmentActivity() {
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        }
 
-        NotificationHelper.ensureChannel(this)
+        NotificationHelper.ensureChannels(this)
         keyManager = HardwareKeyManager(this)
         accountStore = SecureAccountStore(this)
         relayApi = RelayApiClient(keyManager)
@@ -85,104 +86,91 @@ class MainActivity : FragmentActivity() {
 
         handleIncomingIntent(intent)
         if (accountsState.isNotEmpty()) {
+            RelayWakeService.syncServiceState(this)
             syncFcmTokensForAllAccounts()
         }
 
         setContent {
             DomainGateTheme {
-                // Foreground 4-second poll complements FCM push wakeups on restricted networks.
+                // Lightweight foreground check complements instant background RelayWakeService & FCM
                 LaunchedEffect(accountsState.size, showPairScreenState) {
                     while (!showPairScreenState && accountsState.isNotEmpty()) {
-                        if (activeChallengeState == null && !isSubmittingState) {
+                        if (!isSubmittingState) {
                             pollAllAccountsQuietly()
                         }
                         delay(4000)
                     }
                 }
 
-                val challenge = activeChallengeState
-                when {
-                    challenge != null -> {
-                        ApprovalScreen(
-                            challengeUi = challenge,
-                            isSubmitting = isSubmittingState,
-                            errorMessage = errorMessageState,
-                            onApprove = { matchNum -> triggerBiometricAndSubmit(challenge, approved = true, matchNumber = matchNum, fraudReported = false) },
-                            onDeny = { fraud -> triggerBiometricAndSubmit(challenge, approved = false, matchNumber = "", fraudReported = fraud) }
-                        )
-                    }
-
-                    showPairScreenState -> {
-                        PairScreen(
-                            initialQrUri = incomingPairUriState,
-                            isBusy = isSubmittingState,
-                            errorMessage = errorMessageState,
-                            onConfirmPair = { qr, devName -> performPairing(qr, devName) },
-                            onCancel = {
-                                showPairScreenState = false
-                                incomingPairUriState = null
-                                errorMessageState = null
+                if (showPairScreenState) {
+                    PairScreen(
+                        initialQrUri = incomingPairUriState,
+                        isBusy = isSubmittingState,
+                        errorMessage = errorMessageState,
+                        onConfirmPair = { qr, devName -> performPairing(qr, devName) },
+                        onCancel = {
+                            showPairScreenState = false
+                            incomingPairUriState = null
+                            errorMessageState = null
+                        }
+                    )
+                } else {
+                    Scaffold(
+                        bottomBar = {
+                            NavigationBar {
+                                NavigationBarItem(
+                                    selected = selectedTabState == 0,
+                                    onClick = { selectedTabState = 0 },
+                                    icon = { Icon(Icons.Rounded.AccountCircle, contentDescription = "Accounts") },
+                                    label = { Text("Accounts") }
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTabState == 1,
+                                    onClick = {
+                                        selectedTabState = 1
+                                        runRelayDiagnostics()
+                                    },
+                                    icon = { Icon(Icons.Rounded.MonitorHeart, contentDescription = "Diagnostics") },
+                                    label = { Text("Diagnostics") }
+                                )
                             }
-                        )
-                    }
-
-                    else -> {
-                        Scaffold(
-                            bottomBar = {
-                                NavigationBar {
-                                    NavigationBarItem(
-                                        selected = selectedTabState == 0,
-                                        onClick = { selectedTabState = 0 },
-                                        icon = {},
-                                        label = { Text("Accounts") }
-                                    )
-                                    NavigationBarItem(
-                                        selected = selectedTabState == 1,
-                                        onClick = {
-                                            selectedTabState = 1
-                                            runRelayDiagnostics()
-                                        },
-                                        icon = {},
-                                        label = { Text("Diagnostics") }
-                                    )
-                                }
-                            }
-                        ) { pad ->
-                            Box(Modifier.padding(pad)) {
-                                if (selectedTabState == 0) {
-                                    AccountsScreen(
-                                        accounts = accountsState,
-                                        isRefreshing = isRefreshingState,
-                                        statusMessage = statusMessageState,
-                                        onRefreshNow = { pollAllAccountsInteractive() },
-                                        onAddAccount = {
-                                            if (vaultLockedErrorState != null) {
-                                                statusMessageState = vaultLockedErrorState
-                                            } else {
-                                                errorMessageState = null
-                                                incomingPairUriState = null
-                                                showPairScreenState = true
-                                            }
-                                        },
-                                        onRemoveAccount = { acct ->
-                                            try {
-                                                accountStore.removeAccount(acct.id)
-                                                keyManager.deleteAccountKeys(acct.id)
-                                                accountsState.removeAll { it.id == acct.id }
-                                                statusMessageState = "Removed ${acct.userDisplay}."
-                                            } catch (ex: AccountVaultException) {
-                                                statusMessageState = ex.message
-                                            }
+                        }
+                    ) { pad ->
+                        Box(Modifier.padding(pad)) {
+                            if (selectedTabState == 0) {
+                                AccountsScreen(
+                                    accounts = accountsState,
+                                    isRefreshing = isRefreshingState,
+                                    statusMessage = statusMessageState,
+                                    onRefreshNow = { pollAllAccountsInteractive() },
+                                    onAddAccount = {
+                                        if (vaultLockedErrorState != null) {
+                                            statusMessageState = vaultLockedErrorState
+                                        } else {
+                                            errorMessageState = null
+                                            incomingPairUriState = null
+                                            showPairScreenState = true
                                         }
-                                    )
-                                } else {
-                                    StatusDiagnosticsScreen(
-                                        accounts = accountsState,
-                                        healthByRelay = relayHealthMap,
-                                        isChecking = isRefreshingState,
-                                        onRunDiagnostics = { runRelayDiagnostics() }
-                                    )
-                                }
+                                    },
+                                    onRemoveAccount = { acct ->
+                                        try {
+                                            accountStore.removeAccount(acct.id)
+                                            keyManager.deleteAccountKeys(acct.id)
+                                            accountsState.removeAll { it.id == acct.id }
+                                            RelayWakeService.syncServiceState(this@MainActivity)
+                                            statusMessageState = "Removed ${acct.userDisplay}."
+                                        } catch (ex: AccountVaultException) {
+                                            statusMessageState = ex.message
+                                        }
+                                    }
+                                )
+                            } else {
+                                StatusDiagnosticsScreen(
+                                    accounts = accountsState,
+                                    healthByRelay = relayHealthMap,
+                                    isChecking = isRefreshingState,
+                                    onRunDiagnostics = { runRelayDiagnostics() }
+                                )
                             }
                         }
                     }
@@ -201,9 +189,15 @@ class MainActivity : FragmentActivity() {
         if (!dataUri.isNullOrBlank() && dataUri.startsWith("domaingate://pair", ignoreCase = true)) {
             incomingPairUriState = dataUri
             showPairScreenState = true
-        } else if (intent?.hasExtra("challengeId") == true) {
-            pollAllAccountsInteractive()
         }
+    }
+
+    private fun openApprovalActivity(challengeId: String) {
+        val intent = Intent(this, ApprovalActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(ApprovalActivity.EXTRA_CHALLENGE_ID, challengeId)
+        }
+        startActivity(intent)
     }
 
     private fun performPairing(qr: PairingQrPayload, deviceName: String) {
@@ -235,12 +229,13 @@ class MainActivity : FragmentActivity() {
                 accountsState.clear()
                 accountsState.addAll(accountStore.listAccounts())
 
-                // Register FCM push token immediately after pairing so background wakeups work right away.
+                // Start instant background push listener + register FCM token if bundled
+                RelayWakeService.syncServiceState(this@MainActivity)
                 val fcmRegistered = registerCurrentFcmTokenForAccount(paired)
 
                 showPairScreenState = false
                 incomingPairUriState = null
-                val pushNote = if (fcmRegistered) "Push notifications active" else "Polling mode (FCM not configured in build)"
+                val pushNote = if (fcmRegistered) "FCM + Relay push active" else "Instant Relay push active"
                 statusMessageState = "Paired ${paired.userDisplay} (${if (strongBox) "StrongBox" else "Keystore TEE"} · $pushNote)."
             } catch (ex: Exception) {
                 keyManager.deleteAccountKeys(accountId)
@@ -261,7 +256,6 @@ class MainActivity : FragmentActivity() {
                 accountStore.loadLastFcmToken()
             }
         } catch (_: Exception) {
-            // Occurs cleanly when built without google-services.json; fall back to cached token or polling mode.
             accountStore.loadLastFcmToken()
         }
     }
@@ -280,110 +274,13 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    /**
-     * Prompts the user for biometric / device credential unlock bound directly to the hardware
-     * AndroidKeyStore ECDSA Signature via BiometricPrompt.CryptoObject, then signs DGv2 and submits via Relay.
-     */
-    private fun triggerBiometricAndSubmit(
-        challengeUi: PendingChallengeUi,
-        approved: Boolean,
-        matchNumber: String,
-        fraudReported: Boolean
-    ) {
-        errorMessageState = null
-        val d = challengeUi.details
-        val acct = challengeUi.account
-
-        val signatureObj = try {
-            keyManager.createBiometricSignatureObject(acct.id)
-        } catch (ex: Exception) {
-            errorMessageState = "Hardware key unavailable (biometrics changed? Re-pair account): ${ex.message}"
-            return
-        }
-
-        val canonical = RelayCrypto.buildApprovalPayloadV2(
-            tenantId = acct.tenantId,
-            challengeId = d.challengeId,
-            challengeNonce = d.challengeNonce,
-            matchNumber = matchNumber,
-            approved = approved,
-            fraudReported = fraudReported
-        )
-
-        val executor = ContextCompat.getMainExecutor(this)
-        val prompt = BiometricPrompt(
-            this,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    val unlockedSig = result.cryptoObject?.signature
-                    if (unlockedSig == null) {
-                        errorMessageState = "Biometric verification did not unlock hardware signing key."
-                        return
-                    }
-                    lifecycleScope.launch {
-                        isSubmittingState = true
-                        try {
-                            unlockedSig.update(canonical.toByteArray(Charsets.UTF_8))
-                            val sigB64 = Base64.getEncoder().encodeToString(unlockedSig.sign())
-                            val resp = relayApi.submitDecision(
-                                account = acct,
-                                challengeId = d.challengeId,
-                                approved = approved,
-                                matchNumber = matchNumber,
-                                signatureDerB64 = sigB64,
-                                fraudReported = fraudReported
-                            ).getOrThrow()
-                            activeChallengeState = null
-                            statusMessageState = resp.message
-                        } catch (ex: Exception) {
-                            errorMessageState = ex.message ?: "Failed to submit signed decision."
-                        } finally {
-                            isSubmittingState = false
-                        }
-                    }
-                }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
-                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON
-                    ) {
-                        errorMessageState = "Biometric error: $errString"
-                    }
-                }
-            }
-        )
-
-        val promptTitle = when {
-            approved -> "Approve sign-in to ${d.machineName}"
-            fraudReported -> "Confirm fraud report"
-            else -> "Confirm sign-in denial"
-        }
-
-        val infoBuilder = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(promptTitle)
-            .setSubtitle("${d.user} · ${d.scenario}")
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            infoBuilder.setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-            )
-        } else {
-            infoBuilder
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                .setNegativeButtonText("Cancel")
-        }
-
-        prompt.authenticate(infoBuilder.build(), BiometricPrompt.CryptoObject(signatureObj))
-    }
-
     private suspend fun pollAllAccountsQuietly() {
         for (acct in accountsState.toList()) {
             val res = relayApi.fetchPendingChallenges(acct)
             val first = res.getOrNull()?.firstOrNull()
-            if (first != null) {
-                activeChallengeState = first
+            if (first != null && first.details.challengeId != lastLaunchedChallengeId) {
+                lastLaunchedChallengeId = first.details.challengeId
+                openApprovalActivity(first.details.challengeId)
                 return
             }
         }
@@ -393,18 +290,20 @@ class MainActivity : FragmentActivity() {
         lifecycleScope.launch {
             isRefreshingState = true
             statusMessageState = null
-            var found = false
+            var foundId: String? = null
             var lastErr: String? = null
             for (acct in accountsState.toList()) {
                 val res = relayApi.fetchPendingChallenges(acct)
                 res.onSuccess { list ->
-                    if (list.isNotEmpty() && !found) {
-                        activeChallengeState = list.first()
-                        found = true
+                    if (list.isNotEmpty() && foundId == null) {
+                        foundId = list.first().details.challengeId
                     }
                 }.onFailure { lastErr = it.message }
             }
-            if (!found) {
+            if (foundId != null) {
+                lastLaunchedChallengeId = foundId
+                openApprovalActivity(foundId!!)
+            } else {
                 statusMessageState = lastErr ?: "No pending sign-in requests right now."
             }
             isRefreshingState = false

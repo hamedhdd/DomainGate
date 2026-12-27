@@ -1100,20 +1100,12 @@ void DomainGateCredential::ParseDomainAndUser(const std::wstring& input, std::ws
 
 std::wstring DomainGateCredential::ScenarioToApiString() const {
     if (_cpus == CPUS_CREDUI) return L"UacElevation";
-    if (_cpus == CPUS_UNLOCK_WORKSTATION) {
-        bool remotePreAuthOnly = false;
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            remotePreAuthOnly = _remotePreAuthOnly;
-        }
-        // Incoming RDP NLA reconnect (UpdateRemoteCredential -> SetSerialization over remote session)
-        // is evaluated as RemoteDesktop so RDP MFA policies apply consistently to both fresh logons and reconnects.
-        return (remotePreAuthOnly && GetSystemMetrics(SM_REMOTESESSION) != 0)
-            ? L"RemoteDesktop"
-            : L"WorkstationUnlock";
-    }
-    if (_cpus == CPUS_LOGON) {
-        return (GetSystemMetrics(SM_REMOTESESSION) != 0) ? L"RemoteDesktop" : L"InteractiveLogon";
+    if (_cpus == CPUS_UNLOCK_WORKSTATION || _cpus == CPUS_LOGON) {
+        // Any remote session (fresh RDP logon, NLA reconnect, or unlocking a locked RDP session)
+        // is ALWAYS evaluated as RemoteDesktop so RDP policies and number matching are never bypassed.
+        if (GetSystemMetrics(SM_REMOTESESSION) != 0)
+            return L"RemoteDesktop";
+        return (_cpus == CPUS_UNLOCK_WORKSTATION) ? L"WorkstationUnlock" : L"InteractiveLogon";
     }
     return L"Unknown";
 }

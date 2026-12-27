@@ -6,15 +6,19 @@ import android.os.Build
 import android.os.PowerManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -23,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.domaingate.authenticator.data.PairedAccount
 import com.domaingate.authenticator.data.RelayHealthResponse
+import com.domaingate.authenticator.push.RelayWakeService
 
 @Composable
 fun AccountsScreen(
@@ -33,12 +38,16 @@ fun AccountsScreen(
     onAddAccount: () -> Unit,
     onRemoveAccount: (PairedAccount) -> Unit
 ) {
+    val cs = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val approveColor = if (dark) ApproveGreenDark else ApproveGreen
+    val denyColor = if (dark) DenyRedDark else DenyRed
     var confirmRemove by remember { mutableStateOf<PairedAccount?>(null) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AlabasterBg)
+            .background(cs.background)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -48,38 +57,48 @@ fun AccountsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("DomainGate", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = GraphiteInk)
-                Text("Hardware-backed Active Directory 2FA", fontSize = 13.sp, color = GraphiteMuted)
+                Text("DomainGate", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = cs.onBackground)
+                Text("Hardware-backed Active Directory 2FA", fontSize = 13.sp, color = cs.onSurfaceVariant)
             }
-            Button(onClick = onAddAccount, shape = RoundedCornerShape(8.dp)) {
-                Text("Add account")
+            FilledTonalIconButton(
+                onClick = onAddAccount,
+                modifier = Modifier.size(44.dp),
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = cs.primaryContainer,
+                    contentColor = cs.onPrimaryContainer
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "Add account"
+                )
             }
         }
 
         if (statusMessage != null) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = Color(0xFFEFF6FF),
-                border = BorderStroke(1.dp, Color(0xFFBFDBFE)),
+                shape = RoundedCornerShape(10.dp),
+                color = cs.primaryContainer,
+                border = BorderStroke(1.dp, cs.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(statusMessage, color = SteelCobalt, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                Text(statusMessage, color = cs.onPrimaryContainer, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
             }
         }
 
         if (accounts.isEmpty()) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = CardWhite,
-                border = BorderStroke(1.dp, HairlineBorder),
+                color = cs.surface,
+                border = BorderStroke(1.dp, cs.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("No accounts paired yet", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = GraphiteInk)
+                    Text("No accounts paired yet", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
                     Text(
-                        "Tap \"Add account\" and scan the pairing QR code from your IT Admin Console or Self-Service Portal.",
+                        "Tap the + button above to scan the pairing QR code from your IT Admin Console or Self-Service Portal.",
                         fontSize = 14.sp,
-                        color = GraphiteMuted
+                        color = cs.onSurfaceVariant
                     )
                 }
             }
@@ -87,12 +106,16 @@ fun AccountsScreen(
             OutlinedButton(
                 onClick = onRefreshNow,
                 enabled = !isRefreshing,
+                border = BorderStroke(1.dp, cs.outline),
+                shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 if (isRefreshing) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
+                } else {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 }
+                Spacer(Modifier.width(8.dp))
                 Text(if (isRefreshing) "Checking for sign-in requests…" else "Check for pending sign-in requests")
             }
 
@@ -100,8 +123,8 @@ fun AccountsScreen(
                 items(accounts, key = { it.id }) { acct ->
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = CardWhite,
-                        border = BorderStroke(1.dp, HairlineBorder),
+                        color = cs.surface,
+                        border = BorderStroke(1.dp, cs.outline),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -110,24 +133,34 @@ fun AccountsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(acct.userDisplay, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, fontFamily = FontFamily.Monospace, color = GraphiteInk)
+                                Text(
+                                    acct.userDisplay,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 16.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = cs.onSurface
+                                )
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
-                                    color = if (acct.strongBoxBacked) Color(0xFFECFDF5) else Color(0xFFEFF6FF)
+                                    color = cs.surfaceVariant
                                 ) {
                                     Text(
                                         if (acct.strongBoxBacked) "StrongBox" else "Keystore TEE",
                                         fontSize = 11.sp,
-                                        color = if (acct.strongBoxBacked) ApproveGreen else SteelCobalt,
+                                        color = if (acct.strongBoxBacked) approveColor else cs.primary,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                     )
                                 }
                             }
-                            Text("Relay: ${acct.relayUrl} (${acct.tenantId})", fontSize = 12.sp, color = GraphiteMuted)
-                            Text("Pinned key: ${acct.serverKeyFingerprint}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = GraphiteMuted)
+                            Text("Relay: ${acct.relayUrl} (${acct.tenantId})", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                            Text("Pinned key: ${acct.serverKeyFingerprint}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = cs.onSurfaceVariant)
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                TextButton(onClick = { confirmRemove = acct }) {
-                                    Text("Remove", color = DenyRed)
+                                IconButton(onClick = { confirmRemove = acct }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Remove ${acct.userDisplay}",
+                                        tint = denyColor
+                                    )
                                 }
                             }
                         }
@@ -146,7 +179,7 @@ fun AccountsScreen(
                 TextButton(onClick = {
                     onRemoveAccount(target)
                     confirmRemove = null
-                }) { Text("Remove", color = DenyRed) }
+                }) { Text("Remove", color = denyColor) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmRemove = null }) { Text("Cancel") }
@@ -162,39 +195,59 @@ fun StatusDiagnosticsScreen(
     isChecking: Boolean,
     onRunDiagnostics: () -> Unit
 ) {
+    val cs = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val approveColor = if (dark) ApproveGreenDark else ApproveGreen
+    val denyColor = if (dark) DenyRedDark else DenyRed
+    val warnColor = if (dark) WarnAmberDark else WarnAmber
+
     val context = LocalContext.current
     val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     } else true
     val pm = context.getSystemService(PowerManager::class.java)
     val batteryUnrestricted = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+    val liveStreams = RelayWakeService.connectedStreamCount
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(AlabasterBg)
+            .background(cs.background)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Status & diagnostics", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = GraphiteInk)
+        Text("Status & diagnostics", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = cs.onBackground)
 
         Surface(
             shape = RoundedCornerShape(12.dp),
-            color = CardWhite,
-            border = BorderStroke(1.dp, HairlineBorder),
+            color = cs.surface,
+            border = BorderStroke(1.dp, cs.outline),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Device readiness", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = GraphiteInk)
+                Text("Device readiness", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = cs.onSurface)
                 DetailRow("Notifications permission", if (notifGranted) "Granted" else "Disabled (enable in Android Settings)")
                 DetailRow(
+                    "Instant push wake stream",
+                    when {
+                        accounts.isEmpty() -> "Idle (pair an account first)"
+                        liveStreams > 0 -> "Connected ($liveStreams/${accounts.size} live stream active)"
+                        else -> "Connecting to Relay…"
+                    }
+                )
+                DetailRow(
                     "Battery optimization",
-                    if (batteryUnrestricted) "Unrestricted (recommended)" else "Optimized — may delay background push notifications"
+                    if (batteryUnrestricted) "Unrestricted (recommended)" else "Optimized — disable for instant background notifications"
                 )
             }
         }
 
-        Button(onClick = onRunDiagnostics, enabled = !isChecking, modifier = Modifier.fillMaxWidth()) {
+        Button(
+            onClick = onRunDiagnostics,
+            enabled = !isChecking,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
             Text(if (isChecking) "Testing relay reachability…" else "Test Relay reachability")
         }
 
@@ -203,23 +256,23 @@ fun StatusDiagnosticsScreen(
             val res = healthByRelay[url]
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = CardWhite,
-                border = BorderStroke(1.dp, HairlineBorder),
+                color = cs.surface,
+                border = BorderStroke(1.dp, cs.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(url, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
+                    Text(url, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, fontFamily = FontFamily.Monospace, color = cs.onSurface)
                     when {
-                        res == null -> Text("Not tested yet", fontSize = 13.sp, color = GraphiteMuted)
+                        res == null -> Text("Not tested yet", fontSize = 13.sp, color = cs.onSurfaceVariant)
                         res.isSuccess -> {
                             val h = res.getOrThrow()
                             Text(
                                 "Reachable · Status: ${h.status} (TLS verified)",
                                 fontSize = 13.sp,
-                                color = if (h.status.equals("healthy", ignoreCase = true)) ApproveGreen else WarnAmber
+                                color = if (h.status.equals("healthy", ignoreCase = true)) approveColor else warnColor
                             )
                         }
-                        else -> Text("Unreachable: ${res.exceptionOrNull()?.message}", fontSize = 13.sp, color = DenyRed)
+                        else -> Text("Unreachable: ${res.exceptionOrNull()?.message}", fontSize = 13.sp, color = denyColor)
                     }
                 }
             }

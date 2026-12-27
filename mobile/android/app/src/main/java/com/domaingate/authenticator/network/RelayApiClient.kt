@@ -102,13 +102,15 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
             val encSpkiDer = keyManager.getEncryptionPublicKeySpkiDer(account.id)
 
             pending.challenges.mapNotNull { item ->
+                val enc = item.encryptedDetails
+                val plain = item.plaintextDetails
                 val details = when {
-                    item.encryptedDetails != null -> {
+                    enc != null -> {
                         val aad = "${account.tenantId}|${item.challengeId.replace("-", "").lowercase()}".toByteArray(Charsets.UTF_8)
-                        val plainBytes = RelayCrypto.eciesDecrypt(encPrivKey, encSpkiDer, item.encryptedDetails, aad)
+                        val plainBytes = RelayCrypto.eciesDecrypt(encPrivKey, encSpkiDer, enc, aad)
                         RelayCrypto.json.decodeFromString<DecryptedChallengeDetails>(String(plainBytes, Charsets.UTF_8))
                     }
-                    item.plaintextDetails != null -> item.plaintextDetails
+                    plain != null -> plain
                     else -> null
                 }
                 details?.let { PendingChallengeUi(account, it) }

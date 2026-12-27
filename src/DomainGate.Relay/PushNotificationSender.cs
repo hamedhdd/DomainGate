@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -5,6 +6,8 @@ using System.Text.Json;
 using DomainGate.Relay.Protocol;
 
 namespace DomainGate.Relay;
+
+public sealed record PushWakeupDeliveryResult(bool Sent, bool TokenUnregistered = false);
 
 /// <summary>
 /// Extensible OCP/DIP seam for waking mobile devices with opaque push messages.
@@ -15,7 +18,7 @@ public interface IPushNotificationSender
 {
     bool IsConfigured { get; }
     string ProviderName { get; }
-    Task<bool> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default);
+    Task<PushWakeupDeliveryResult> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default);
 }
 
 public sealed class NoOpPushSender(ILogger<NoOpPushSender> logger) : IPushNotificationSender
@@ -23,10 +26,10 @@ public sealed class NoOpPushSender(ILogger<NoOpPushSender> logger) : IPushNotifi
     public bool IsConfigured => false;
     public string ProviderName => "None (Polling/Pull-to-Refresh)";
 
-    public Task<bool> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default)
+    public Task<PushWakeupDeliveryResult> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default)
     {
         logger.LogDebug("No push provider configured; skipping FCM/APNs wake for routingId {RoutingId}.", target.DeviceRoutingId);
-        return Task.FromResult(false);
+        return Task.FromResult(new PushWakeupDeliveryResult(false));
     }
 }
 
@@ -34,6 +37,7 @@ public sealed class NoOpPushSender(ILogger<NoOpPushSender> logger) : IPushNotifi
 /// Pure .NET 9 Google FCM HTTP v1 sender using a Firebase Service Account JSON file
 /// (RSA-SHA256 OAuth2 JWT assertion, zero external NuGet dependencies).
 /// Sends strictly opaque high-priority data-only messages so Google never sees usernames, machines, or IPs.
+/// Detects HTTP 404 / UNREGISTERED tokens so the Relay evicts stale registrations automatically.
 /// </summary>
 public sealed class FcmHttpV1PushSender : IPushNotificationSender, IDisposable
 {
@@ -68,10 +72,10 @@ public sealed class FcmHttpV1PushSender : IPushNotificationSender, IDisposable
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
     }
 
-    public async Task<bool> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default)
+    public async Task<PushWakeupDeliveryResult> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default)
     {
         if (!string.Equals(target.Platform, "android", StringComparison.OrdinalIgnoreCase))
-            return false;
+            return new PushWakeupDeliveryResult(false);
 
         try
         {
@@ -107,16 +111,21 @@ public sealed class FcmHttpV1PushSender : IPushNotificationSender, IDisposable
             using var resp = await _http.SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode)
             {
-                _logger.LogWarning("FCM HTTP v1 send returned HTTP {StatusCode} for routingId {RoutingId}.",
-                    (int)resp.StatusCode, target.DeviceRoutingId);
-                return false;
+                string errBody = await resp.Content.ReadAsStringAsync(ct);
+                bool unregistered = resp.StatusCode == HttpStatusCode.NotFound
+                    || errBody.Contains("UNREGISTERED", StringComparison.OrdinalIgnoreCase);
+
+                _logger.LogWarning(
+                    "FCM HTTP v1 send returned HTTP {StatusCode} for routingId {RoutingId} (unregistered={Unregistered}).",
+                    (int)resp.StatusCode, target.DeviceRoutingId, unregistered);
+                return new PushWakeupDeliveryResult(false, TokenUnregistered: unregistered);
             }
-            return true;
+            return new PushWakeupDeliveryResult(true);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "FCM HTTP v1 wakeup failed for routingId {RoutingId}.", target.DeviceRoutingId);
-            return false;
+            return new PushWakeupDeliveryResult(false);
         }
     }
 

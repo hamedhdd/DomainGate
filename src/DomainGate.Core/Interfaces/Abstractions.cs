@@ -106,8 +106,13 @@ public interface IPolicyEngine
     Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default);
     Task<int> GetTrustedMachineWindowMinutesAsync(string domain, string username, CancellationToken ct = default)
         => Task.FromResult(0);
-    Task<bool> ShouldRequirePushNumberMatchingAsync(string domain, string username, CancellationToken ct = default)
-        => Task.FromResult(false);
+    Task<bool> ShouldRequirePushNumberMatchingAsync(
+        string domain,
+        string username,
+        LogonScenario scenario = LogonScenario.Unknown,
+        string? clientIp = null,
+        CancellationToken ct = default)
+        => Task.FromResult(true);
 }
 
 public interface IRateLimiter

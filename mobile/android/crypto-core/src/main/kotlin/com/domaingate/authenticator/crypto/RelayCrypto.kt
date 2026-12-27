@@ -53,12 +53,16 @@ object RelayCrypto {
 
     fun buildServerResponseCanonical(
         tenantId: String,
-        requestId: String,
+        clientNonce: String,
+        action: String,
+        deviceId: String?,
         statusCode: Int,
         bodyJson: String
     ): String {
         val bodyHash = sha256Hex(bodyJson.toByteArray(Charsets.UTF_8))
-        return "DGv2|RES|${tenantId.trim()}|${requestId.trim()}|$statusCode|$bodyHash"
+        val normAction = action.trim().lowercase()
+        val normDevice = (deviceId ?: "").trim().lowercase()
+        return "DGv2|RES|${tenantId.trim()}|${clientNonce.trim()}|$normAction|$normDevice|$statusCode|$bodyHash"
     }
 
     fun sha256Hex(bytes: ByteArray): String {

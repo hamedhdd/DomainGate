@@ -50,7 +50,7 @@ public static class DatabaseSchemaUpgrader
         new("PolicyRules", "AllowLoginScreenEnrollment", SchemaColumnType.Boolean, false, "0"),
         new("PolicyRules", "TrustedMachineWindowMinutes", SchemaColumnType.Int32, false, "0"),
         new("PolicyRules", "TrustedWindowIncludeLogon", SchemaColumnType.Boolean, false, "0"),
-        new("PolicyRules", "RequirePushNumberMatching", SchemaColumnType.Boolean, false, "0"),
+        new("PolicyRules", "RequirePushNumberMatching", SchemaColumnType.Boolean, false, "1"),
 
         // Users
         new("Users", "LoginEnrollmentCodeHash", SchemaColumnType.Text, true),
@@ -423,6 +423,7 @@ public static class DatabaseSchemaUpgrader
             (nameof(db.RateLimitEvents), () => db.RateLimitEvents.AsNoTracking().Take(1).ToListAsync(ct)),
             (nameof(db.RateLimitCounters), () => db.RateLimitCounters.AsNoTracking().Take(1).ToListAsync(ct)),
             (nameof(db.UserMachineLockouts), () => db.UserMachineLockouts.AsNoTracking().Take(1).ToListAsync(ct)),
+            (nameof(db.RelayIdentityKeys), () => db.RelayIdentityKeys.AsNoTracking().Take(1).ToListAsync(ct)),
         };
 
         foreach (var (name, probe) in checks)
@@ -617,6 +618,16 @@ public static class DatabaseSchemaUpgrader
             "UpdatedAtUtc" INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS "IX_UserMachineLockouts_UserId_MachineName" ON "UserMachineLockouts" ("UserId", "MachineName");
+
+        CREATE TABLE IF NOT EXISTS "RelayIdentityKeys" (
+            "KeyName" TEXT NOT NULL CONSTRAINT "PK_RelayIdentityKeys" PRIMARY KEY,
+            "EncryptedPkcs8Base64" TEXT NOT NULL,
+            "NonceBase64" TEXT NOT NULL,
+            "TagBase64" TEXT NOT NULL,
+            "KeyVersion" INTEGER NOT NULL DEFAULT 1,
+            "PublicKeySpkiPem" TEXT NOT NULL,
+            "CreatedAtUtc" INTEGER NOT NULL
+        );
         """
     ];
 
@@ -724,6 +735,21 @@ public static class DatabaseSchemaUpgrader
             );
             CREATE UNIQUE INDEX [IX_UserMachineLockouts_UserId_MachineName] ON [dbo].[UserMachineLockouts] ([UserId], [MachineName]);
         END;
+        """,
+        """
+        IF OBJECT_ID(N'[dbo].[RelayIdentityKeys]', N'U') IS NULL
+        BEGIN
+            CREATE TABLE [dbo].[RelayIdentityKeys] (
+                [KeyName] nvarchar(64) NOT NULL,
+                [EncryptedPkcs8Base64] nvarchar(max) NOT NULL,
+                [NonceBase64] nvarchar(64) NOT NULL,
+                [TagBase64] nvarchar(64) NOT NULL,
+                [KeyVersion] int NOT NULL DEFAULT 1,
+                [PublicKeySpkiPem] nvarchar(2048) NOT NULL,
+                [CreatedAtUtc] datetimeoffset NOT NULL,
+                CONSTRAINT [PK_RelayIdentityKeys] PRIMARY KEY ([KeyName])
+            );
+        END;
         """
     ];
 
@@ -804,6 +830,17 @@ public static class DatabaseSchemaUpgrader
             CONSTRAINT "PK_UserMachineLockouts" PRIMARY KEY ("Id")
         );
         CREATE UNIQUE INDEX IF NOT EXISTS "IX_UserMachineLockouts_UserId_MachineName" ON "UserMachineLockouts" ("UserId", "MachineName");
+
+        CREATE TABLE IF NOT EXISTS "RelayIdentityKeys" (
+            "KeyName" character varying(64) NOT NULL,
+            "EncryptedPkcs8Base64" text NOT NULL,
+            "NonceBase64" character varying(64) NOT NULL,
+            "TagBase64" character varying(64) NOT NULL,
+            "KeyVersion" integer NOT NULL DEFAULT 1,
+            "PublicKeySpkiPem" character varying(2048) NOT NULL,
+            "CreatedAtUtc" timestamp with time zone NOT NULL,
+            CONSTRAINT "PK_RelayIdentityKeys" PRIMARY KEY ("KeyName")
+        );
         """
     ];
 }

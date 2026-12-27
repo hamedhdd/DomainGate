@@ -1278,7 +1278,7 @@
     document.getElementById('polBypassBreakGlass').checked = true;
     document.getElementById('polTrustedLogon').checked = false;
     document.getElementById('polLoginEnroll').checked = false;
-    document.getElementById('polRequirePushNumberMatch').checked = false;
+    document.getElementById('polRequirePushNumberMatch').checked = true;
     document.getElementById('polEnabled').checked = true;
   }
 

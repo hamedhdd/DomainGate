@@ -15,7 +15,7 @@ Each DomainGate customer or environment deploys its **own isolated, single-tenan
 ## 2. Step-by-Step Setup (New Dedicated Relay)
 
 ### Step A — Get your Auth Server's Relay Client Public Key
-On the DomainGate Auth Server (after starting `v2.4.0+`), `data\relay-client.key.dpapi` and `data\server-signing.key.dpapi` are provisioned automatically under `<InstallDir>\data\`.
+On `v2.4.1+`, `DomainGate.Server` automatically stores both cluster-shared P-256 identity keys (`relay-client` and `server-signing`) in the shared database (`RelayIdentityKeys` table), encrypted with your cluster master key (`HaMasterKeyBase64` / `master.key.dpapi`). Every HA node automatically shares the exact same keys! (Existing `v2.4.0` installs with local `data\*.key.dpapi` files are migrated seamlessly into the database on first boot.)
 
 Retrieve `relayClientPublicKeyPem` from the authenticated Admin Console dashboard API (`/api/v1/admin/dashboard` → `relay.relayClientPublicKeyPem`).
 
@@ -27,11 +27,16 @@ Create `relay-config.json`:
 {
   "Relay": {
     "TenantId": "acme-prod",
-    "AllowedServerPublicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
+    "AllowedServerPublicKeyPems": [
+      "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
+    ],
+    "KnownProxies": [ "127.0.0.1", "::1" ],
+    "KnownNetworks": [ "172.16.0.0/12" ],
     "FcmServiceAccountJsonPath": "/app/secrets/firebase-admin.json",
     "TokenStorePath": "/app/data/push-tokens.json",
     "MaxPayloadBytes": 65536,
-    "RpcTimeoutSeconds": 10
+    "RpcTimeoutSeconds": 10,
+    "RpcRateLimitPerIpPerMinute": 120
   }
 }
 ```
@@ -50,11 +55,13 @@ docker run -d --name domaingate-relay --restart unless-stopped \
 Verify Relay health:
 ```bash
 curl https://relay.yourdomain.com/health
-# Expected: {"status":"healthy","service":"DomainGate.Relay","tenantId":"acme-prod","connectedServers":0,...}
+# Expected (minimal public liveness): {"status":"healthy"}
+# Loopback-only operator diagnostics on the relay host itself:
+curl http://127.0.0.1:8080/internal/status
 ```
 
 ### Step C — Point `DomainGate.Server` (on your DC) Outbound to the Relay
-In `<InstallDir>\appsettings.Production.json`:
+In `<InstallDir>\appsettings.Production.json` (must use `https://` — plaintext `http://` is strictly refused unless `AllowInsecureHttpForDevelopment` is explicitly set for local tests):
 ```json
 "DomainGate": {
   "Relay": {
@@ -66,8 +73,8 @@ In `<InstallDir>\appsettings.Production.json`:
 ```
 Restart `DomainGateAuthServer`.
 - Setting `DomainGate:Relay:Url` automatically enables **Relay-Only mode** (disabling direct `/api/v1/mobile/*` HTTP routes) and opens one persistent outbound `WSS:443` connection.
-- For HA clusters (2+ Auth Server nodes sharing SQL Server/PostgreSQL), copy `data\relay-client.key.dpapi` and `data\server-signing.key.dpapi` (or configure each node) — the Relay supports multiple simultaneous Auth Server WebSockets with round-robin forwarding.
-- Check `/health` on the Relay (`"connectedServers": 1`) and the **Push relay** indicator in the Admin Console **Overview**.
+- For HA clusters (2+ Auth Server nodes sharing SQL Server/PostgreSQL and `HaMasterKeyBase64`), both `relay-client` and `server-signing` keys are automatically loaded from the shared `RelayIdentityKeys` table — no manual key copying between nodes is required.
+- Check loopback `http://127.0.0.1:<port>/internal/status` on the Relay (`"connectedServers": 1+`) and the **Push relay** indicator in the Admin Console **Overview**.
 
 ---
 
@@ -91,8 +98,9 @@ gradle :crypto-core:test :app:assembleDebug --no-daemon
 ```
 *(GitHub Actions workflow `.github/workflows/android-build.yml` also runs `:crypto-core:test` and builds a downloadable debug APK artifact on every push to `mobile/android/**`.)*
 
-### White-Label / Per-Customer Isolated Build (Model A)
-Pass a unique `-PappId` per customer alongside that customer's own Firebase project (`google-services.json` when using FCM):
+### White-Label / Per-Customer Isolated Build with Firebase FCM (Model A)
+1. Copy your customer Firebase project's `google-services.json` to `mobile/android/app/google-services.json` (see `mobile/android/app/google-services.json.template`; automatically activates `com.google.gms.google-services` and `DomainGateMessagingService`).
+2. Pass a unique `-PappId` matching `package_name` in `google-services.json`:
 ```powershell
 cd mobile\android
 gradle :app:assembleRelease -PappId=com.customername.authenticator --no-daemon

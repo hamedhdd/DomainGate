@@ -10,9 +10,9 @@ import androidx.core.app.NotificationCompat
 import com.domaingate.authenticator.MainActivity
 
 /**
- * Lock-screen-safe notification dispatcher.
- * Never puts username, workstation name, or IP in lock-screen text — only displays "Sign-in request"
- * and opens MainActivity to decrypt and display the E2EE Approval dialog with FLAG_SECURE.
+ * Lock-screen-safe high-priority notification dispatcher.
+ * Never places username, workstation name, or IP in notification text — displays ONLY "Sign-in request"
+ * and attaches a full-screen intent directly into MainActivity's FLAG_SECURE ApprovalScreen.
  */
 object NotificationHelper {
     const val CHANNEL_ID = "dg_signin_requests"
@@ -35,8 +35,9 @@ object NotificationHelper {
     fun showSignInRequestNotification(context: Context, challengeId: String) {
         ensureChannel(context)
         val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra("challengeId", challengeId)
+            putExtra("fromWakeNotification", true)
         }
         val pi = PendingIntent.getActivity(
             context,
@@ -48,12 +49,14 @@ object NotificationHelper {
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle("Sign-in request")
-            .setContentText("Tap to review and approve with biometrics.")
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setContentText("Tap to review and approve.")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
+            .setTimeoutAfter(60_000L)
             .setContentIntent(pi)
+            .setFullScreenIntent(pi, true)
             .build()
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

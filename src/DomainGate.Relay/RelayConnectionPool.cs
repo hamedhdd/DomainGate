@@ -44,9 +44,23 @@ public sealed class RelayConnectionPool
 
     public int ConnectedServerCount => _connections.Count;
 
+    public bool VerifyAgainstAnyAllowedServerKey(string canonicalUtf8, string signatureBase64)
+    {
+        var keys = _options.GetAllAllowedServerPublicKeyPems();
+        if (keys.Count == 0)
+            return false;
+        foreach (var pem in keys)
+        {
+            if (RelayCrypto.VerifyUtf8SignaturePem(pem, canonicalUtf8, signatureBase64))
+                return true;
+        }
+        return false;
+    }
+
     public bool TryValidateConnectHandshake(string? tenant, string? tsHeader, string? nonce, string? signature)
     {
-        if (string.IsNullOrWhiteSpace(_options.AllowedServerPublicKeyPem))
+        var allowedKeys = _options.GetAllAllowedServerPublicKeyPems();
+        if (allowedKeys.Count == 0)
             return false;
 
         if (!string.Equals(tenant?.Trim(), _options.TenantId, StringComparison.OrdinalIgnoreCase))
@@ -72,7 +86,7 @@ public sealed class RelayConnectionPool
             return false;
 
         string canonical = RelayCrypto.BuildConnectAuthCanonical(_options.TenantId, unixSec, nonce.Trim());
-        return RelayCrypto.VerifyUtf8SignaturePem(_options.AllowedServerPublicKeyPem, canonical, signature ?? string.Empty);
+        return VerifyAgainstAnyAllowedServerKey(canonical, signature ?? string.Empty);
     }
 
     public async Task HandleServerSocketAsync(WebSocket socket, CancellationToken ct)
@@ -144,7 +158,15 @@ public sealed class RelayConnectionPool
                                     var token = _tokens.Get(wake.DeviceRoutingId);
                                     if (token is not null)
                                     {
-                                        _ = Task.Run(() => _pushSender.SendWakeupAsync(token, wake, CancellationToken.None));
+                                        _ = Task.Run(async () =>
+                                        {
+                                            var delivery = await _pushSender.SendWakeupAsync(token, wake, CancellationToken.None);
+                                            if (delivery.TokenUnregistered)
+                                            {
+                                                _tokens.Remove(token.DeviceRoutingId);
+                                                _logger.LogInformation("Evicted unregistered push token for routingId {RoutingId}.", token.DeviceRoutingId);
+                                            }
+                                        });
                                     }
                                 }
                             }

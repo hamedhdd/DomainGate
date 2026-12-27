@@ -63,7 +63,9 @@ class RelayCryptoVectorTest {
         )
         val canonicalRes = RelayCrypto.buildServerResponseCanonical(
             tenantId,
-            srvObj["requestId"]!!.jsonPrimitive.content,
+            srvObj["clientNonce"]!!.jsonPrimitive.content,
+            srvObj["action"]!!.jsonPrimitive.content,
+            srvObj["deviceId"]!!.jsonPrimitive.content,
             srvObj["statusCode"]!!.jsonPrimitive.content.toInt(),
             srvObj["bodyJson"]!!.jsonPrimitive.content
         )
@@ -79,7 +81,7 @@ class RelayCryptoVectorTest {
         // 3. Phone DGv2 approval & fraud canonical payload + DER signature parity
         val phoneObj = root["phoneApproval"]!!.jsonObject
         val phoneSpki = Base64.getDecoder().decode(phoneObj["phoneSignSpkiB64"]!!.jsonPrimitive.content)
-        val approveCanon = RelayCrypto.buildApprovalPayloadV2(tenantId, challengeId, challengeNonce, "", approved = true, fraudReported = false)
+        val approveCanon = RelayCrypto.buildApprovalPayloadV2(tenantId, challengeId, challengeNonce, phoneObj["matchNumber"]!!.jsonPrimitive.content, approved = true, fraudReported = false)
         assertEquals(phoneObj["approveCanonicalUtf8"]!!.jsonPrimitive.content, approveCanon)
         assertTrue(RelayCrypto.verifyUtf8SignatureDerBase64(phoneSpki, approveCanon, phoneObj["approveSignatureDerB64"]!!.jsonPrimitive.content))
 
@@ -96,3 +98,4 @@ class RelayCryptoVectorTest {
         assertEquals(qrObj["serverKeyFingerprint"]!!.jsonPrimitive.content, decodedQr.serverKeyFingerprint)
     }
 }
+

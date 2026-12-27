@@ -10,7 +10,8 @@ public sealed class RelayClientOptions
 
     /// <summary>
     /// Public HTTPS base URL of the organization's dedicated DomainGate.Relay (e.g. "https://relay.example.com").
-    /// Also embedded in mobile pairing QR codes.
+    /// Also embedded in mobile pairing QR codes. Plaintext http:// is strictly refused unless
+    /// <see cref="AllowInsecureHttpForDevelopment"/> is explicitly enabled.
     /// </summary>
     public string Url { get; set; } = string.Empty;
 
@@ -30,6 +31,18 @@ public sealed class RelayClientOptions
     /// </summary>
     public bool? DisableDirectMobileRoutes { get; set; }
 
+    /// <summary>
+    /// Maximum number of concurrent in-flight Relay RPC dispatches processed by this DC node.
+    /// Excess requests receive an immediate signed HTTP 429 response to prevent DC thread-pool/DB exhaustion.
+    /// </summary>
+    public int MaxConcurrentRpcs { get; set; } = 32;
+
+    /// <summary>
+    /// Development/test-only override permitting plaintext http:// / ws:// Relay URLs.
+    /// Must remain false in production so device bearer tokens and RPC frames always travel over TLS.
+    /// </summary>
+    public bool AllowInsecureHttpForDevelopment { get; set; }
+
     public bool IsConfigured => !string.IsNullOrWhiteSpace(Url);
 
     public bool EffectiveDisableDirectMobileRoutes =>
@@ -40,14 +53,40 @@ public sealed class RelayClientOptions
     public Uri BuildWebSocketConnectUri()
     {
         string raw = NormalizedHttpBaseUrl;
-        if (raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            raw = "wss://" + raw["https://".Length..];
-        else if (raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
-            raw = "ws://" + raw["http://".Length..];
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var parsed))
+            throw new InvalidOperationException($"Invalid Relay URL '{raw}'.");
 
-        if (!raw.EndsWith("/v1/connect", StringComparison.OrdinalIgnoreCase))
-            raw += "/v1/connect";
+        string wsScheme;
+        if (parsed.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ||
+            parsed.Scheme.Equals("wss", StringComparison.OrdinalIgnoreCase))
+        {
+            wsScheme = "wss";
+        }
+        else if (parsed.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ||
+                 parsed.Scheme.Equals("ws", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!AllowInsecureHttpForDevelopment)
+            {
+                throw new InvalidOperationException(
+                    "Refusing insecure plaintext http:// or ws:// Relay URL. Configure an https:// Relay URL " +
+                    "(or set DomainGate:Relay:AllowInsecureHttpForDevelopment=true strictly for local tests).");
+            }
+            wsScheme = "ws";
+        }
+        else
+        {
+            throw new InvalidOperationException($"Unsupported Relay URL scheme '{parsed.Scheme}'. Only https:// is allowed.");
+        }
 
-        return new Uri(raw, UriKind.Absolute);
+        string path = parsed.AbsolutePath.TrimEnd('/');
+        if (!path.EndsWith("/v1/connect", StringComparison.OrdinalIgnoreCase))
+            path += "/v1/connect";
+
+        var ub = new UriBuilder(parsed)
+        {
+            Scheme = wsScheme,
+            Path = path
+        };
+        return ub.Uri;
     }
 }

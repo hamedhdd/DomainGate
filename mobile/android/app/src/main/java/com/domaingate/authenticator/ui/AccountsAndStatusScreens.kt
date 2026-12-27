@@ -214,9 +214,9 @@ fun StatusDiagnosticsScreen(
                         res.isSuccess -> {
                             val h = res.getOrThrow()
                             Text(
-                                "Reachable · ${h.connectedServers} auth server(s) connected · Push: ${h.pushProvider}",
+                                "Reachable · Status: ${h.status} (TLS verified)",
                                 fontSize = 13.sp,
-                                color = if (h.connectedServers > 0) ApproveGreen else WarnAmber
+                                color = if (h.status.equals("healthy", ignoreCase = true)) ApproveGreen else WarnAmber
                             )
                         }
                         else -> Text("Unreachable: ${res.exceptionOrNull()?.message}", fontSize = 13.sp, color = DenyRed)

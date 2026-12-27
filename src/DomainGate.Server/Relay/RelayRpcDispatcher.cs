@@ -15,8 +15,9 @@ namespace DomainGate.Server.Relay;
 /// <summary>
 /// Executes mobile RPC actions ("pair", "pending", "respond") arriving through the outbound Relay
 /// directly against in-process DomainGate C# services — never via loopback HTTP.
-/// Encrypts pending challenge details via ECIES to each device's hardware P-256 key and signs every
-/// response with the server's P-256 ServerSigningKey so a compromised Relay cannot read or forge anything.
+/// Strictly requires ECIES P-256 encryption on every challenge (never emits plaintext over the Relay)
+/// and signs every response over the phone's fresh clientNonce + action + deviceId so a compromised
+/// Relay cannot read, forge, or replay replies.
 /// </summary>
 public sealed class RelayRpcDispatcher(
     IServiceScopeFactory scopeFactory,
@@ -24,15 +25,39 @@ public sealed class RelayRpcDispatcher(
     RelayClientOptions relayOptions,
     ILogger<RelayRpcDispatcher> logger)
 {
+    public RelayRpcResponse CreateSignedOverloadResponse(string requestId, RelayRpcRequest? req)
+    {
+        string tenantId = GetTenantId();
+        string clientNonce = RelayCrypto.IsValidClientNonce(req?.ClientNonce) ? req!.ClientNonce.Trim() : requestId;
+        string action = string.IsNullOrWhiteSpace(req?.Action) ? "rpc" : req!.Action.Trim().ToLowerInvariant();
+        string deviceId = req?.DeviceId?.Trim() ?? string.Empty;
+        string bodyJson = JsonSerializer.Serialize(new { message = "Authentication server is busy. Please retry shortly." }, RelayJson.Options);
+        string sig = relayKeys.SignServerResponse(tenantId, clientNonce, action, deviceId, StatusCodes.Status429TooManyRequests, bodyJson);
+        return new RelayRpcResponse(StatusCodes.Status429TooManyRequests, bodyJson, sig, clientNonce, requestId);
+    }
+
     public async Task<RelayRpcResponse> DispatchAsync(string requestId, RelayRpcRequest req, CancellationToken ct)
     {
-        string tenantId = string.IsNullOrWhiteSpace(relayOptions.TenantId) ? "default" : relayOptions.TenantId.Trim();
+        string tenantId = GetTenantId();
         string clientIp = LogSanitizer.Sanitize(string.IsNullOrWhiteSpace(req.ClientIp) ? "relay" : req.ClientIp, 64);
         string correlationId = Guid.NewGuid().ToString("N")[..12];
+        string action = (req.Action ?? string.Empty).Trim().ToLowerInvariant();
+        string deviceId = (req.DeviceId ?? string.Empty).Trim();
+
+        if (!RelayCrypto.IsValidClientNonce(req.ClientNonce))
+        {
+            string badJson = JsonSerializer.Serialize(
+                new { message = "A fresh random clientNonce (16-128 hex/alphanumeric characters) is required.", correlationId },
+                RelayJson.Options);
+            string badSig = relayKeys.SignServerResponse(tenantId, requestId, action, deviceId, StatusCodes.Status400BadRequest, badJson);
+            return new RelayRpcResponse(StatusCodes.Status400BadRequest, badJson, badSig, requestId, requestId);
+        }
+
+        string clientNonce = req.ClientNonce.Trim();
 
         try
         {
-            var (status, bodyObj) = req.Action switch
+            var (status, bodyObj) = action switch
             {
                 "pair" => await HandlePairAsync(req, tenantId, clientIp, correlationId, ct),
                 "pending" => await HandlePendingAsync(req, tenantId, clientIp, ct),
@@ -41,17 +66,20 @@ public sealed class RelayRpcDispatcher(
             };
 
             string bodyJson = JsonSerializer.Serialize(bodyObj, RelayJson.Options);
-            string sig = relayKeys.SignServerResponse(tenantId, requestId, status, bodyJson);
-            return new RelayRpcResponse(status, bodyJson, sig, requestId);
+            string sig = relayKeys.SignServerResponse(tenantId, clientNonce, action, deviceId, status, bodyJson);
+            return new RelayRpcResponse(status, bodyJson, sig, clientNonce, requestId);
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Relay RPC action '{Action}' failed (correlationId={CorrelationId}).", req.Action, correlationId);
+            logger.LogWarning(ex, "Relay RPC action '{Action}' failed (correlationId={CorrelationId}).", action, correlationId);
             string errJson = JsonSerializer.Serialize(new { message = "Internal authentication server error.", correlationId }, RelayJson.Options);
-            string sig = relayKeys.SignServerResponse(tenantId, requestId, StatusCodes.Status500InternalServerError, errJson);
-            return new RelayRpcResponse(StatusCodes.Status500InternalServerError, errJson, sig, requestId);
+            string sig = relayKeys.SignServerResponse(tenantId, clientNonce, action, deviceId, StatusCodes.Status500InternalServerError, errJson);
+            return new RelayRpcResponse(StatusCodes.Status500InternalServerError, errJson, sig, clientNonce, requestId);
         }
     }
+
+    private string GetTenantId() =>
+        string.IsNullOrWhiteSpace(relayOptions.TenantId) ? "default" : relayOptions.TenantId.Trim();
 
     private async Task<(int Status, object Body)> HandlePairAsync(
         RelayRpcRequest req, string tenantId, string clientIp, string correlationId, CancellationToken ct)
@@ -63,9 +91,11 @@ public sealed class RelayRpcDispatcher(
         if (body is null ||
             string.IsNullOrWhiteSpace(body.Username) ||
             string.IsNullOrWhiteSpace(body.PairingCode) ||
-            string.IsNullOrWhiteSpace(body.SigningPublicKeySpkiPem))
+            string.IsNullOrWhiteSpace(body.SigningPublicKeySpkiPem) ||
+            string.IsNullOrWhiteSpace(body.EncryptionPublicKeySpkiB64))
         {
-            return (StatusCodes.Status400BadRequest, new { message = "Username, pairingCode, and signingPublicKeySpkiPem are required.", correlationId });
+            return (StatusCodes.Status400BadRequest,
+                new { message = "Username, pairingCode, signingPublicKeySpkiPem, and encryptionPublicKeySpkiB64 are strictly required in Relay mode.", correlationId });
         }
 
         using var scope = scopeFactory.CreateScope();
@@ -122,6 +152,10 @@ public sealed class RelayRpcDispatcher(
         {
             return (StatusCodes.Status400BadRequest, new { message = "Invalid cryptographic public key format.", correlationId });
         }
+        catch (FormatException)
+        {
+            return (StatusCodes.Status400BadRequest, new { message = "Invalid Base64 public key encoding.", correlationId });
+        }
     }
 
     private async Task<(int Status, object Body)> HandlePendingAsync(
@@ -132,10 +166,16 @@ public sealed class RelayRpcDispatcher(
         if (rateLimited) return (StatusCodes.Status429TooManyRequests, new { message = "Rate limit exceeded." });
         if (device is null) return (StatusCodes.Status401Unauthorized, new { message = "Unauthorized device." });
 
+        // SECURITY: Never transmit plaintext challenge details through the untrusted Relay.
+        byte[]? recipientEncSpkiDer = TryExtractSpkiDer(device.EncryptionPublicKeySpkiPem);
+        if (recipientEncSpkiDer is null)
+        {
+            logger.LogWarning("Refusing Relay pending challenge fetch for device {DeviceId} because no ECIES P-256 encryption key is registered; device must re-pair.", device.Id);
+            return (StatusCodes.Status426UpgradeRequired, new { message = "Device encryption key is missing. Re-pair this device to enable end-to-end encrypted push approvals." });
+        }
+
         var challenges = scope.ServiceProvider.GetRequiredService<IPushChallengeRepository>();
         var pending = await challenges.ListPendingForUserAsync(device.UserId, DateTimeOffset.UtcNow, ct);
-
-        byte[]? recipientEncSpkiDer = TryExtractSpkiDer(device.EncryptionPublicKeySpkiPem);
         var items = new List<RelayPendingChallengeItem>(pending.Count);
 
         foreach (var c in pending)
@@ -152,17 +192,10 @@ public sealed class RelayRpcDispatcher(
                 c.CreatedAtUtc,
                 c.ExpiresAtUtc);
 
-            if (recipientEncSpkiDer is not null)
-            {
-                byte[] plaintext = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(details, RelayJson.Options));
-                byte[] aad = Encoding.UTF8.GetBytes($"{tenantId}|{c.Id:N}");
-                var encrypted = RelayCrypto.EciesEncrypt(recipientEncSpkiDer, plaintext, aad);
-                items.Add(new RelayPendingChallengeItem(c.Id, c.ExpiresAtUtc, EncryptedDetails: encrypted));
-            }
-            else
-            {
-                items.Add(new RelayPendingChallengeItem(c.Id, c.ExpiresAtUtc, PlaintextDetails: details));
-            }
+            byte[] plaintext = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(details, RelayJson.Options));
+            byte[] aad = Encoding.UTF8.GetBytes($"{tenantId}|{c.Id:N}");
+            var encrypted = RelayCrypto.EciesEncrypt(recipientEncSpkiDer, plaintext, aad);
+            items.Add(new RelayPendingChallengeItem(c.Id, c.ExpiresAtUtc, encrypted));
         }
 
         return (StatusCodes.Status200OK, new RelayPendingResponse(

@@ -59,9 +59,9 @@ DomainGate/
 │   │   ├── Security/TlsCertificateLoader.cs        # Exact SHA-1 thumbprint Kestrel HTTPS cert loader + dual-stack ListenAnyIP binding
 │   │   ├── Security/AdminSessionStore.cs           # Opaque SHA-256 session store + CSRF header/origin endpoint filter
 │   │   ├── Security/MachineAuthEndpointFilter.cs   # Endpoint auth filter (mTLS thumbprint or machine key/HMAC)
-│   │   ├── Relay/RelayClientOptions.cs             # DomainGate:Relay outbound WSS:443 & Relay-Only mode configuration
-│   │   ├── Relay/RelayRpcDispatcher.cs             # In-process C# dispatch for pair/pending/respond with ECIES challenge encryption & server-signed responses
-│   │   ├── Relay/RelayConnectorHostedService.cs    # Outbound-only WSS:443 connector (HTTP proxy, backoff reconnect, keepalive, IPushWakeupNotifier)
+│   │   ├── Relay/RelayClientOptions.cs             # DomainGate:Relay outbound WSS:443 (HTTPS-enforced), MaxConcurrentRpcs=32 & Relay-Only mode config
+│   │   ├── Relay/RelayRpcDispatcher.cs             # In-process C# dispatch for pair/pending/respond (mandatory ECIES, clientNonce anti-replay signatures)
+│   │   ├── Relay/RelayConnectorHostedService.cs    # Outbound-only WSS:443 connector (HTTP proxy, SemaphoreSlim cap -> signed 429, backoff, IPushWakeupNotifier)
 │   │   ├── Endpoints/EndpointAuthRoutes.cs         # /api/v1/health & /api/v1/auth/* routes
 │   │   ├── Endpoints/MobilePushRoutes.cs           # /api/v1/mobile/* Companion PWA routes
 │   │   ├── Endpoints/AdminRoutes.cs                # /api/v1/admin/* console management & SVG QR generation routes

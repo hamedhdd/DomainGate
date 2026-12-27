@@ -56,20 +56,53 @@ public sealed class PolicyEngine : IPolicyEngine
             : 0;
     }
 
-    public async Task<bool> ShouldRequirePushNumberMatchingAsync(string domain, string username, CancellationToken ct = default)
+    public async Task<bool> ShouldRequirePushNumberMatchingAsync(
+        string domain,
+        string username,
+        LogonScenario scenario = LogonScenario.Unknown,
+        string? clientIp = null,
+        CancellationToken ct = default)
     {
+        // Fail-safe against MFA fatigue: always require 2-digit number matching for RemoteDesktop,
+        // unknown scenarios, or any non-local remote client IP. One-tap approval is permitted ONLY
+        // for local console WorkstationUnlock when an enabled matching rule explicitly opts out.
+        if (scenario != LogonScenario.WorkstationUnlock)
+            return true;
+
+        if (!IsLocalConsoleClientIp(clientIp))
+            return true;
+
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(username);
         if (string.IsNullOrWhiteSpace(normDomain) || string.IsNullOrWhiteSpace(normUser))
-            return false;
+            return true;
 
-        var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
-        if (adUser is null || !adUser.IsEnabled)
-            return false;
+        try
+        {
+            var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
+            if (adUser is null || !adUser.IsEnabled)
+                return true;
 
-        var rules = await _policies.ListEnabledOrderedAsync(ct);
-        var matched = FindMatchingRule(rules, adUser);
-        return matched is not null && matched.RequirePushNumberMatching;
+            var rules = await _policies.ListEnabledOrderedAsync(ct);
+            var matched = FindMatchingRule(rules, adUser);
+            return matched is null || matched.RequirePushNumberMatching;
+        }
+        catch
+        {
+            // Never weaken MFA on directory lookup errors; fail-safe to number matching.
+            return true;
+        }
+    }
+
+    private static bool IsLocalConsoleClientIp(string? clientIp)
+    {
+        if (string.IsNullOrWhiteSpace(clientIp))
+            return true;
+        string trimmed = clientIp.Trim();
+        return trimmed.Equals("127.0.0.1", StringComparison.Ordinal)
+            || trimmed.Equals("::1", StringComparison.Ordinal)
+            || trimmed.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("local", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<PolicyEvaluationResult> EvaluateAsync(PolicyEvaluationRequest request, CancellationToken ct = default)

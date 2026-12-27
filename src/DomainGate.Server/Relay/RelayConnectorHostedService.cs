@@ -42,6 +42,7 @@ public sealed class RelayConnectorHostedService(
     ];
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly SemaphoreSlim _rpcConcurrencyGate = new(Math.Clamp(options.MaxConcurrentRpcs, 4, 256), Math.Clamp(options.MaxConcurrentRpcs, 4, 256));
     private volatile ClientWebSocket? _activeSocket;
     private volatile bool _connected;
     private DateTimeOffset? _lastConnectedAtUtc;
@@ -181,19 +182,38 @@ public sealed class RelayConnectorHostedService(
                     break;
 
                 case RelayFrameTypes.RpcRequest when !string.IsNullOrWhiteSpace(frame.PayloadJson):
+                    RelayRpcRequest? parsedReq = null;
+                    try { parsedReq = JsonSerializer.Deserialize<RelayRpcRequest>(frame.PayloadJson, RelayJson.Options); }
+                    catch { break; }
+                    if (parsedReq is null) break;
+
+                    // Bound concurrency so a flooded/compromised Relay cannot exhaust DC thread-pool or DB connections.
+                    if (!_rpcConcurrencyGate.Wait(0))
+                    {
+                        logger.LogWarning("Relay RPC concurrency limit reached; returning signed 429 for frame {RequestId}.", frame.RequestId);
+                        var overloadResp = dispatcher.CreateSignedOverloadResponse(frame.RequestId, parsedReq);
+                        string overloadJson = JsonSerializer.Serialize(overloadResp, RelayJson.Options);
+                        await SendFrameAsync(ws, new RelayFrame(RelayFrameTypes.RpcResponse, frame.RequestId, overloadJson), ct);
+                        break;
+                    }
+
+                    var capturedReq = parsedReq;
+                    var capturedRequestId = frame.RequestId;
                     _ = Task.Run(async () =>
                     {
                         try
                         {
-                            var rpcReq = JsonSerializer.Deserialize<RelayRpcRequest>(frame.PayloadJson, RelayJson.Options);
-                            if (rpcReq is null) return;
-                            var rpcResp = await dispatcher.DispatchAsync(frame.RequestId, rpcReq, ct);
+                            var rpcResp = await dispatcher.DispatchAsync(capturedRequestId, capturedReq, ct);
                             string respJson = JsonSerializer.Serialize(rpcResp, RelayJson.Options);
-                            await SendFrameAsync(ws, new RelayFrame(RelayFrameTypes.RpcResponse, frame.RequestId, respJson), ct);
+                            await SendFrameAsync(ws, new RelayFrame(RelayFrameTypes.RpcResponse, capturedRequestId, respJson), ct);
                         }
                         catch (Exception ex)
                         {
-                            logger.LogWarning(ex, "Error processing Relay RPC frame {RequestId}.", frame.RequestId);
+                            logger.LogWarning(ex, "Error processing Relay RPC frame {RequestId}.", capturedRequestId);
+                        }
+                        finally
+                        {
+                            _rpcConcurrencyGate.Release();
                         }
                     }, ct);
                     break;
@@ -250,6 +270,7 @@ public sealed class RelayConnectorHostedService(
     public override void Dispose()
     {
         _sendLock.Dispose();
+        _rpcConcurrencyGate.Dispose();
         base.Dispose();
     }
 }

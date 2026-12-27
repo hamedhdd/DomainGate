@@ -4,37 +4,40 @@
   "challengeId": "11223344-5566-7788-99aa-bbccddeeff00",
   "challengeNonce": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
   "ecies": {
-    "recipientPkcs8B64": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmU8TxjtP5c2f2Y1OgcRcCvyyeDyeydiMwdLno8gOb\u002BShRANCAATREZqOMixDsEEcB8qwjWJDo1X0RgRxl2pPuKISUR4MRCRXa9IdpTV1hketPVoQVZaawMyggraytbAWbVFZp9\u002BM",
-    "recipientSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0RGajjIsQ7BBHAfKsI1iQ6NV9EYEcZdqT7iiElEeDEQkV2vSHaU1dYZHrT1aEFWWmsDMoIK2srWwFm1RWaffjA==",
+    "recipientPkcs8B64": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgbuBgFy\u002Bqruvx9fbx/or//6IJGCmQBtP2m4WIgC2kQNShRANCAAR8sfbI5AVDSGZABgIeRUtsqP1yV/YwMDfL\u002BG\u002BQc0xX74ZbjMRNM8ieEYXVTFJEOOUOd/drGMa3O9v7zlwCE128",
+    "recipientSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfLH2yOQFQ0hmQAYCHkVLbKj9clf2MDA3y/hvkHNMV\u002B\u002BGW4zETTPInhGF1UxSRDjlDnf3axjGtzvb\u002B85cAhNdvA==",
     "aadUtf8": "acme-prod|112233445566778899aabbccddeeff00",
-    "plaintextUtf8": "{\u0022challengeId\u0022:\u002211223344-5566-7788-99aa-bbccddeeff00\u0022,\u0022user\u0022:\u0022ABR\\\\hamed\u0022,\u0022machineName\u0022:\u0022RDP-SRV-01\u0022,\u0022clientIp\u0022:\u002210.0.5.22\u0022,\u0022scenario\u0022:\u0022RemoteDesktop\u0022,\u0022isSelfService\u0022:false,\u0022requireNumberMatch\u0022:false}",
-    "epkSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENRT/k\u002BhU\u002Bq/zpqSMk7xEwgIGxa0vnoIGxo0BotqrO1lNsKrRKk8TNNqUY4eEg2DnYvXAapwLNs\u002B5lXMeAqXbQA==",
+    "plaintextUtf8": "{\u0022challengeId\u0022:\u002211223344-5566-7788-99aa-bbccddeeff00\u0022,\u0022user\u0022:\u0022ABR\\\\hamed\u0022,\u0022machineName\u0022:\u0022RDP-SRV-01\u0022,\u0022clientIp\u0022:\u002210.0.5.22\u0022,\u0022scenario\u0022:\u0022RemoteDesktop\u0022,\u0022isSelfService\u0022:false,\u0022requireNumberMatch\u0022:true}",
+    "epkSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZfMox8XVpu3soQxAp3n6N992exhqtc6qSeKi0A2UPxcqE\u002BpCtc4braqCWuQfWO2lHn\u002BBwHexnyHgrDymN1wnJg==",
     "nonceB64": "AAECAwQFBgcICQoL",
-    "ciphertextB64": "hpH5/FjbbnB6wYEx7nuNRHyO9Va8Au\u002B2nNE/4Nj8xounOwJBgBUOegnp4\u002Bx7WeDxfJkjbtmfkQdgl5l7VA4MAF8hiImL1ORxbS0u/p9Dc3LCT2mfU\u002BMpnkwdjAKJEDOZ/CqlldJNBDgC\u002B5V2LWYABdYmy3nCoYnTwRRrMJCPagEUbYInb6rKG\u002BCaPsb9IHIodZPmqZRE7aCPnbUgG3PUhznVha7GyGUGN2Wv\u002BXdUBNrbqo4J0WzTH3OFaw5jtLwunKNJ6lahCVM=",
-    "tagB64": "x1yZY8R23A1tNsuKjcR0Kg=="
+    "ciphertextB64": "m5P2Af2WjW2fWRBrxNFu\u002Buq/tpKS1ts8vqiqygGJ2oXMBSA2EaZdgVCfQuk55bgOkX7TWqRtWUBl/OEQfRSmwUwsA5i0ZxlIhBjFW7o\u002BLBPGVnx\u002BcyBpHDyHMNsYCqX1JUlM3P89um4DNsioe3emrY2aKuyEE6/5\u002B\u002BPHlWOSxnBCTFoxiiDBwEVlLXXnAm4VyMI1afUrQy7V2ubCVQTPdTaaGik0AvsPweYk3c0gIa1ivVx7DOo\u002BD/7ctGhnItTdlwFB48z6cQ==",
+    "tagB64": "oo7EmL1ldnVGUN8DmuMQjw=="
   },
   "serverResponseSignature": {
-    "serverSignSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEytcSRFOZlnfq0C3hu1CObqvpzEyHtlf\u002BU1aa5w3h1EAze8grE4UpMBp9KQQYBHXMnxSXy0ylP5p5LsJjVy01\u002Bg==",
-    "serverKeyFingerprint": "SHA256:1CD6-E504-9C04-0E04-7EA2-91F7-8C6B-D1D1",
-    "requestId": "req-vector-001",
+    "serverSignSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESc5lyca7blj7suNZj/sCigqaNJEIQ/HgxNQj\u002Bym33t2OcR0XMsPbD6Sh8sVApl/fGKvD\u002B13zWgr6l2ilW46Y0g==",
+    "serverKeyFingerprint": "SHA256:872F-1DDE-D36A-761A-2DD0-6881-23F1-A405",
+    "clientNonce": "0123456789abcdef0123456789abcdef",
+    "action": "pending",
+    "deviceId": "550e8400-e29b-41d4-a716-446655440000",
     "statusCode": 200,
     "bodyJson": "{\u0022ok\u0022:true}",
-    "canonicalUtf8": "DGv2|RES|acme-prod|req-vector-001|200|4062edaf750fb8074e7e83e0c9028c94e32468a8b6f1614774328ef045150f93",
-    "signatureDerB64": "MEYCIQDxCfOX8wr6UfQ5Hb2fk4h4xWmwuJw1Vu8/5Kba8WgoMAIhAKPruHXFOEYysqwUyB4vF8XBHAr4Zqn3b91dg8vdFscb"
+    "canonicalUtf8": "DGv2|RES|acme-prod|0123456789abcdef0123456789abcdef|pending|550e8400-e29b-41d4-a716-446655440000|200|4062edaf750fb8074e7e83e0c9028c94e32468a8b6f1614774328ef045150f93",
+    "signatureDerB64": "MEQCIAR\u002BjwXK18O242uFAnnoQhYuhwV6\u002BSr1GI6Rh6FsX8fLAiBKMexfS2ZuskmD0sd0YNVlDpswT1QAmcNEASqwJnZKmQ=="
   },
   "phoneApproval": {
-    "phoneSignSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEBIJYA78LflfflUTRix9SC5zEHuDvX2kLDFkQxGwVmTW1gGJt5YqjhvzpCqnVi0yVU0Ksq8fqsJEA8zQPcvUfpw==",
-    "approveCanonicalUtf8": "DGv2|acme-prod|112233445566778899aabbccddeeff00|aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899||APPROVE",
-    "approveSignatureDerB64": "MEUCIQDyJxNoMIli8nSuDVqA8nZ5FLUyxM/S0PAhGFbYU46d6gIgS8JHnNR5ZGFEQKIJtGSZhIzWmpxz1y/MBMfSiTg1k8c=",
+    "phoneSignSpkiB64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkkHu7l7pqvIYnU7FLjQ2CCz4SlpxI37ZIcR1AzhSNzbMZMZigIVooevFj/6oDEf55/R7ldm5F9Xz8lzXnCMe2w==",
+    "matchNumber": "47",
+    "approveCanonicalUtf8": "DGv2|acme-prod|112233445566778899aabbccddeeff00|aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899|47|APPROVE",
+    "approveSignatureDerB64": "MEUCIQD2ZqsQ5poq/P6njoO6GXUqBqchBsTFfYaVeyGjaXj0NgIgHwyipvb194wqwHjvK35HuiA5SuBBmJgcMxLftzX2u8Y=",
     "fraudCanonicalUtf8": "DGv2|acme-prod|112233445566778899aabbccddeeff00|aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899||FRAUD",
-    "fraudSignatureDerB64": "MEUCICVHuVdio1eeNtbh6JUWHJFW3fCmJ\u002BMKqC8Y/\u002B6fUkMsAiEAlzZnzbCSx6SkF05jiEDDRw0EPI3xPxVa3g0Vv/UDmX8="
+    "fraudSignatureDerB64": "MEUCIHfYewlPnrf3bzg3k\u002BYblKwBbuh6A/m1HZrbP9L\u002BjSazAiEA1dqEuDaxl4p3fviKtUBouWQ6IETeqYpIW1VKIGIMZ5o="
   },
   "pairingQr": {
-    "uri": "domaingate://pair?d=eyJ2IjoyLCJyZWxheVVybCI6Imh0dHBzOi8vcmVsYXkuZXhhbXBsZS5jb20iLCJ0ZW5hbnRJZCI6ImFjbWUtcHJvZCIsImRvbWFpbiI6IkFCUiIsInVzZXJuYW1lIjoiaGFtZWQiLCJwYWlyaW5nQ29kZSI6IkFCMTItQ0QzNCIsInNlcnZlclNpZ25QdWJLZXlCNjQiOiJNRmt3RXdZSEtvWkl6ajBDQVFZSUtvWkl6ajBEQVFjRFFnQUV5dGNTUkZPWmxuZnEwQzNodTFDT2JxdnB6RXlIdGxmXHUwMDJCVTFhYTV3M2gxRUF6ZThnckU0VXBNQnA5S1FRWUJIWE1ueFNYeTB5bFA1cDVMc0pqVnkwMVx1MDAyQmc9PSIsInNlcnZlcktleUZpbmdlcnByaW50IjoiU0hBMjU2OjFDRDYtRTUwNC05QzA0LTBFMDQtN0VBMi05MUY3LThDNkItRDFEMSJ9",
+    "uri": "domaingate://pair?d=eyJ2IjoyLCJyZWxheVVybCI6Imh0dHBzOi8vcmVsYXkuZXhhbXBsZS5jb20iLCJ0ZW5hbnRJZCI6ImFjbWUtcHJvZCIsImRvbWFpbiI6IkFCUiIsInVzZXJuYW1lIjoiaGFtZWQiLCJwYWlyaW5nQ29kZSI6IkFCMTItQ0QzNCIsInNlcnZlclNpZ25QdWJLZXlCNjQiOiJNRmt3RXdZSEtvWkl6ajBDQVFZSUtvWkl6ajBEQVFjRFFnQUVTYzVseWNhN2JsajdzdU5aai9zQ2lncWFOSkVJUS9IZ3hOUWpcdTAwMkJ5bTMzdDJPY1IwWE1zUGJENlNoOHNWQXBsL2ZHS3ZEXHUwMDJCMTN6V2dyNmwyaWxXNDZZMGc9PSIsInNlcnZlcktleUZpbmdlcnByaW50IjoiU0hBMjU2Ojg3MkYtMURERS1EMzZBLTc2MUEtMkREMC02ODgxLTIzRjEtQTQwNSJ9",
     "relayUrl": "https://relay.example.com",
     "domain": "ABR",
     "username": "hamed",
     "pairingCode": "AB12-CD34",
-    "serverKeyFingerprint": "SHA256:1CD6-E504-9C04-0E04-7EA2-91F7-8C6B-D1D1"
+    "serverKeyFingerprint": "SHA256:872F-1DDE-D36A-761A-2DD0-6881-23F1-A405"
   }
 }

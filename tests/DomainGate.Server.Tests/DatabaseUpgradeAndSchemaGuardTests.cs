@@ -429,7 +429,9 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
                 if (col.ColumnType == SchemaColumnType.Boolean && col.DefaultLiteral is not null)
                 {
                     Assert.DoesNotContain("DEFAULT 0", sql);
-                    Assert.Contains("DEFAULT FALSE", sql);
+                    Assert.DoesNotContain("DEFAULT 1", sql);
+                    string expectedPgBool = col.DefaultLiteral == "1" ? "DEFAULT TRUE" : "DEFAULT FALSE";
+                    Assert.Contains(expectedPgBool, sql);
                 }
             }
             else
@@ -449,7 +451,8 @@ public sealed class DatabaseUpgradeAndSchemaGuardTests
             "SelfServiceSessions",
             "RateLimitEvents",
             "RateLimitCounters",
-            "UserMachineLockouts"
+            "UserMachineLockouts",
+            "RelayIdentityKeys"
         ];
 
         foreach (string table in addedTables)

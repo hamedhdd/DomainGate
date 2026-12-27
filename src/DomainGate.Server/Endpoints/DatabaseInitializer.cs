@@ -4,6 +4,7 @@ using DomainGate.Core.Models;
 using DomainGate.Core.Services;
 using DomainGate.Infrastructure.ActiveDirectory;
 using DomainGate.Infrastructure.Persistence;
+using DomainGate.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
 
 namespace DomainGate.Server.Endpoints;
@@ -26,6 +27,14 @@ public static class DatabaseInitializer
 
         // Startup schema guard: probe every DbSet so missing tables/columns fail fast at startup.
         await DatabaseSchemaUpgrader.VerifyAllDbSetsAsync(db, logger, ct);
+
+        // Load or provision cluster-shared P-256 Relay identity keys in DB (encrypted with HA master key).
+        var relayKeyStore = scope.ServiceProvider.GetService<RelayKeyStore>();
+        var secretProtector = scope.ServiceProvider.GetService<ISecretProtector>();
+        if (relayKeyStore is not null && secretProtector is not null)
+        {
+            await relayKeyStore.InitializeFromDatabaseAsync(db, secretProtector, logger, ct);
+        }
 
         if (adOptions is not null)
         {

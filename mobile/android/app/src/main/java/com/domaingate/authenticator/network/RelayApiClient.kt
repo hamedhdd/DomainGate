@@ -10,17 +10,21 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /**
  * Relay-only HTTPS client for DomainGate.Relay.
  * - Never connects directly to internal DCs.
- * - Verifies the DC's pinned Server Signing Key signature on EVERY RPC response.
- * - Decrypts ECIES challenge envelopes exclusively using the device's hardware P-256 encryption key.
+ * - Generates a fresh 16-byte random clientNonce on every RPC request and verifies the DC's pinned
+ *   Server Signing Key signature over DGv2|RES|tenant|clientNonce|action|deviceId|status|sha256(body)
+ *   so a compromised Relay cannot forge, modify, or replay older signed responses.
+ * - Strictly requires ECIES-encrypted challenge envelopes (rejects any unencrypted challenge).
  */
 class RelayApiClient(private val keyManager: HardwareKeyManager) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val secureRandom = SecureRandom()
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -65,10 +69,10 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
             val rpcResp = sendRpc(
                 relayBaseUrl = qr.relayUrl,
                 tenantId = qr.tenantId,
-                rpcRequest = RelayRpcRequest(
-                    action = "pair",
-                    bodyJson = RelayCrypto.json.encodeToString(pairBody)
-                ),
+                action = "pair",
+                deviceId = null,
+                bearerToken = null,
+                bodyJson = RelayCrypto.json.encodeToString(pairBody),
                 pinnedServerSignSpkiDer = pinnedSpkiDer
             )
 
@@ -85,12 +89,10 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
             val rpcResp = sendRpc(
                 relayBaseUrl = account.relayUrl,
                 tenantId = account.tenantId,
-                rpcRequest = RelayRpcRequest(
-                    action = "pending",
-                    deviceId = account.deviceId,
-                    bearerToken = account.deviceBearerToken,
-                    bodyJson = "{}"
-                ),
+                action = "pending",
+                deviceId = account.deviceId,
+                bearerToken = account.deviceBearerToken,
+                bodyJson = "{}",
                 pinnedServerSignSpkiDer = pinnedSpkiDer
             )
             if (rpcResp.statusCode != 200) {
@@ -101,19 +103,12 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
             val encPrivKey = keyManager.getEncryptionPrivateKey(account.id)
             val encSpkiDer = keyManager.getEncryptionPublicKeySpkiDer(account.id)
 
-            pending.challenges.mapNotNull { item ->
-                val enc = item.encryptedDetails
-                val plain = item.plaintextDetails
-                val details = when {
-                    enc != null -> {
-                        val aad = "${account.tenantId}|${item.challengeId.replace("-", "").lowercase()}".toByteArray(Charsets.UTF_8)
-                        val plainBytes = RelayCrypto.eciesDecrypt(encPrivKey, encSpkiDer, enc, aad)
-                        RelayCrypto.json.decodeFromString<DecryptedChallengeDetails>(String(plainBytes, Charsets.UTF_8))
-                    }
-                    plain != null -> plain
-                    else -> null
-                }
-                details?.let { PendingChallengeUi(account, it) }
+            // Strictly ECIES-only: RelayPendingChallengeItem.encryptedDetails is non-null.
+            pending.challenges.map { item ->
+                val aad = "${account.tenantId}|${item.challengeId.replace("-", "").lowercase()}".toByteArray(Charsets.UTF_8)
+                val plainBytes = RelayCrypto.eciesDecrypt(encPrivKey, encSpkiDer, item.encryptedDetails, aad)
+                val details = RelayCrypto.json.decodeFromString<DecryptedChallengeDetails>(String(plainBytes, Charsets.UTF_8))
+                PendingChallengeUi(account, details)
             }
         }
     }
@@ -138,12 +133,10 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
             val rpcResp = sendRpc(
                 relayBaseUrl = account.relayUrl,
                 tenantId = account.tenantId,
-                rpcRequest = RelayRpcRequest(
-                    action = "respond",
-                    deviceId = account.deviceId,
-                    bearerToken = account.deviceBearerToken,
-                    bodyJson = RelayCrypto.json.encodeToString(body)
-                ),
+                action = "respond",
+                deviceId = account.deviceId,
+                bearerToken = account.deviceBearerToken,
+                bodyJson = RelayCrypto.json.encodeToString(body),
                 pinnedServerSignSpkiDer = pinnedSpkiDer
             )
             val parsed = RelayCrypto.json.decodeFromString<RelayRespondResponse>(rpcResp.bodyJson)
@@ -167,12 +160,29 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
         }
     }
 
+    private fun generateClientNonceHex(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     private fun sendRpc(
         relayBaseUrl: String,
         tenantId: String,
-        rpcRequest: RelayRpcRequest,
+        action: String,
+        deviceId: String?,
+        bearerToken: String?,
+        bodyJson: String,
         pinnedServerSignSpkiDer: ByteArray
     ): RelayRpcResponse {
+        val clientNonce = generateClientNonceHex()
+        val rpcRequest = RelayRpcRequest(
+            action = action,
+            deviceId = deviceId,
+            bearerToken = bearerToken,
+            bodyJson = bodyJson,
+            clientNonce = clientNonce
+        )
         val url = "${relayBaseUrl.trimEnd('/')}/v1/t/$tenantId/rpc"
         val reqJson = RelayCrypto.json.encodeToString(rpcRequest)
         val req = Request.Builder().url(url).post(reqJson.toRequestBody(jsonMediaType)).build()
@@ -184,12 +194,22 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
             if (!resp.isSuccessful) error("Relay returned HTTP ${resp.code}")
 
             val rpcResp = RelayCrypto.json.decodeFromString<RelayRpcResponse>(raw)
-            val reqId = rpcResp.requestId ?: resp.header("X-DG-Request-Id")
+            val echoedNonce = rpcResp.clientNonce
             val serverSig = rpcResp.serverSignatureBase64
-            if (serverSig.isNullOrBlank() || reqId.isNullOrBlank()) {
-                error("Missing server cryptographic signature or request ID — refusing untrusted Relay reply.")
+            if (serverSig.isNullOrBlank() || echoedNonce.isNullOrBlank()) {
+                error("Missing server cryptographic signature or clientNonce — refusing untrusted Relay reply.")
             }
-            val canonical = RelayCrypto.buildServerResponseCanonical(tenantId, reqId, rpcResp.statusCode, rpcResp.bodyJson)
+            if (echoedNonce != clientNonce) {
+                error("Server response clientNonce mismatch — possible Relay replay attack!")
+            }
+            val canonical = RelayCrypto.buildServerResponseCanonical(
+                tenantId = tenantId,
+                clientNonce = clientNonce,
+                action = action,
+                deviceId = deviceId,
+                statusCode = rpcResp.statusCode,
+                bodyJson = rpcResp.bodyJson
+            )
             if (!RelayCrypto.verifyUtf8SignatureDerBase64(pinnedServerSignSpkiDer, canonical, serverSig)) {
                 error("Server response signature verification FAILED — possible Relay tampering!")
             }

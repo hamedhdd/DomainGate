@@ -1,9 +1,13 @@
 package com.domaingate.authenticator
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.Box
@@ -20,8 +24,10 @@ import com.domaingate.authenticator.data.*
 import com.domaingate.authenticator.network.RelayApiClient
 import com.domaingate.authenticator.push.NotificationHelper
 import com.domaingate.authenticator.ui.*
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import java.util.Base64
 import java.util.UUID
 
@@ -39,7 +45,12 @@ class MainActivity : FragmentActivity() {
     private var isSubmittingState by mutableStateOf(false)
     private var statusMessageState by mutableStateOf<String?>(null)
     private var errorMessageState by mutableStateOf<String?>(null)
+    private var vaultLockedErrorState by mutableStateOf<String?>(null)
     private val relayHealthMap = mutableStateMapOf<String, Result<RelayHealthResponse>>()
+
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        // User choice recorded; diagnostics view reflects current permission state.
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,18 +60,37 @@ class MainActivity : FragmentActivity() {
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
 
         NotificationHelper.ensureChannel(this)
         keyManager = HardwareKeyManager(this)
         accountStore = SecureAccountStore(this)
         relayApi = RelayApiClient(keyManager)
 
-        accountsState.addAll(accountStore.listAccounts())
+        try {
+            accountsState.addAll(accountStore.listAccounts())
+        } catch (ex: AccountVaultException) {
+            vaultLockedErrorState = ex.message
+            statusMessageState = ex.message
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
         handleIncomingIntent(intent)
+        if (accountsState.isNotEmpty()) {
+            syncFcmTokensForAllAccounts()
+        }
 
         setContent {
             DomainGateTheme {
-                // Foreground 4-second poll so approvals work seamlessly even without FCM delivery.
+                // Foreground 4-second poll complements FCM push wakeups on restricted networks.
                 LaunchedEffect(accountsState.size, showPairScreenState) {
                     while (!showPairScreenState && accountsState.isNotEmpty()) {
                         if (activeChallengeState == null && !isSubmittingState) {
@@ -126,15 +156,23 @@ class MainActivity : FragmentActivity() {
                                         statusMessage = statusMessageState,
                                         onRefreshNow = { pollAllAccountsInteractive() },
                                         onAddAccount = {
-                                            errorMessageState = null
-                                            incomingPairUriState = null
-                                            showPairScreenState = true
+                                            if (vaultLockedErrorState != null) {
+                                                statusMessageState = vaultLockedErrorState
+                                            } else {
+                                                errorMessageState = null
+                                                incomingPairUriState = null
+                                                showPairScreenState = true
+                                            }
                                         },
                                         onRemoveAccount = { acct ->
-                                            keyManager.deleteAccountKeys(acct.id)
-                                            accountStore.removeAccount(acct.id)
-                                            accountsState.removeAll { it.id == acct.id }
-                                            statusMessageState = "Removed ${acct.userDisplay}."
+                                            try {
+                                                accountStore.removeAccount(acct.id)
+                                                keyManager.deleteAccountKeys(acct.id)
+                                                accountsState.removeAll { it.id == acct.id }
+                                                statusMessageState = "Removed ${acct.userDisplay}."
+                                            } catch (ex: AccountVaultException) {
+                                                statusMessageState = ex.message
+                                            }
                                         }
                                     )
                                 } else {
@@ -196,14 +234,48 @@ class MainActivity : FragmentActivity() {
                 accountStore.upsertAccount(paired)
                 accountsState.clear()
                 accountsState.addAll(accountStore.listAccounts())
+
+                // Register FCM push token immediately after pairing so background wakeups work right away.
+                val fcmRegistered = registerCurrentFcmTokenForAccount(paired)
+
                 showPairScreenState = false
                 incomingPairUriState = null
-                statusMessageState = "Paired ${paired.userDisplay} (${if (strongBox) "StrongBox" else "Keystore TEE"})."
+                val pushNote = if (fcmRegistered) "Push notifications active" else "Polling mode (FCM not configured in build)"
+                statusMessageState = "Paired ${paired.userDisplay} (${if (strongBox) "StrongBox" else "Keystore TEE"} · $pushNote)."
             } catch (ex: Exception) {
                 keyManager.deleteAccountKeys(accountId)
                 errorMessageState = ex.message ?: "Pairing failed."
             } finally {
                 isSubmittingState = false
+            }
+        }
+    }
+
+    private suspend fun fetchCurrentFcmToken(): String? {
+        return try {
+            val token = FirebaseMessaging.getInstance().token.await()?.trim()
+            if (!token.isNullOrEmpty()) {
+                accountStore.saveLastFcmToken(token)
+                token
+            } else {
+                accountStore.loadLastFcmToken()
+            }
+        } catch (_: Exception) {
+            // Occurs cleanly when built without google-services.json; fall back to cached token or polling mode.
+            accountStore.loadLastFcmToken()
+        }
+    }
+
+    private suspend fun registerCurrentFcmTokenForAccount(account: PairedAccount): Boolean {
+        val token = fetchCurrentFcmToken() ?: return false
+        return relayApi.registerPushToken(account, token).isSuccess
+    }
+
+    private fun syncFcmTokensForAllAccounts() {
+        lifecycleScope.launch {
+            val token = fetchCurrentFcmToken() ?: return@launch
+            for (acct in accountsState.toList()) {
+                runCatching { relayApi.registerPushToken(acct, token) }
             }
         }
     }
@@ -292,7 +364,7 @@ class MainActivity : FragmentActivity() {
             .setTitle(promptTitle)
             .setSubtitle("${d.user} · ${d.scenario}")
 
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             infoBuilder.setAllowedAuthenticators(
                 BiometricManager.Authenticators.BIOMETRIC_STRONG or
                     BiometricManager.Authenticators.DEVICE_CREDENTIAL

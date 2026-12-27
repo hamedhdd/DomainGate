@@ -15,9 +15,26 @@ public sealed class RelayOptions
 
     /// <summary>
     /// PEM-encoded P-256 SubjectPublicKeyInfo of the organization's DomainGate.Server RelayClientKey.
-    /// Only servers possessing the matching DPAPI-sealed private key may attach via /v1/connect.
+    /// Kept for backwards compatibility alongside <see cref="AllowedServerPublicKeyPems"/>.
     /// </summary>
     public string AllowedServerPublicKeyPem { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Optional list of PEM-encoded P-256 public keys allowed to attach via /v1/connect and sign
+    /// push-token registration proofs. Enables zero-downtime key rotation alongside HA clusters.
+    /// </summary>
+    public string[] AllowedServerPublicKeyPems { get; set; } = [];
+
+    /// <summary>
+    /// Optional list of trusted reverse-proxy IP addresses (e.g. "172.23.0.3", "127.0.0.1") whose
+    /// X-Forwarded-For headers should be honored for per-IP rate limiting and DC client IP telemetry.
+    /// </summary>
+    public string[] KnownProxies { get; set; } = [];
+
+    /// <summary>
+    /// Optional list of trusted reverse-proxy CIDR ranges (e.g. "172.23.0.0/16", "10.0.0.0/8").
+    /// </summary>
+    public string[] KnownNetworks { get; set; } = [];
 
     /// <summary>
     /// Optional path to a Firebase Admin Service Account JSON file for FCM HTTP v1 wake-up notifications.
@@ -39,4 +56,28 @@ public sealed class RelayOptions
     /// Timeout waiting for the connected DC Auth Server to answer an RPC frame.
     /// </summary>
     public int RpcTimeoutSeconds { get; set; } = 10;
+
+    /// <summary>
+    /// Fixed-window per-IP request limit per minute on /v1/t/{tenantId}/rpc.
+    /// </summary>
+    public int RpcRateLimitPerIpPerMinute { get; set; } = 120;
+
+    /// <summary>
+    /// Returns all unique configured non-empty server public key PEMs.
+    /// </summary>
+    public IReadOnlyList<string> GetAllAllowedServerPublicKeyPems()
+    {
+        var list = new List<string>();
+        if (!string.IsNullOrWhiteSpace(AllowedServerPublicKeyPem))
+            list.Add(AllowedServerPublicKeyPem.Trim());
+        if (AllowedServerPublicKeyPems is not null)
+        {
+            foreach (var pem in AllowedServerPublicKeyPems)
+            {
+                if (!string.IsNullOrWhiteSpace(pem) && !list.Contains(pem.Trim(), StringComparer.Ordinal))
+                    list.Add(pem.Trim());
+            }
+        }
+        return list;
+    }
 }

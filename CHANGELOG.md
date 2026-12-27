@@ -2,6 +2,30 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.4.1] - 2026-12-27
+
+### Security & Fixed (Push Relay, HA Key Sharing, Number Matching & Android FCM)
+- **Number Matching Safe-by-Default (`Entities.cs`, `PolicyEngine.cs`, `MfaOrchestrator.cs`, `AdminRoutes.cs`, `DatabaseSchemaUpgrader.cs`, `index.html`, `admin.js`):**
+  - Defaulted `DomainPolicyRule.RequirePushNumberMatching` and `UpsertPolicyRuleRequest.RequirePushNumberMatching` to `true` (and schema migration default to `1`).
+  - `PolicyEngine.ShouldRequirePushNumberMatchingAsync` now always enforces 2-digit number matching for `RemoteDesktop`, remote/non-local source IPs, unmatched rules, and AD lookup errors; one-tap approval is allowed strictly on local console `WorkstationUnlock` when a matched policy rule explicitly opts out.
+- **HA Cluster-Shared Relay Identity Keys (`RelayKeyStore.cs`, `RelayIdentityKey`, `DatabaseInitializer.cs`, `DatabaseSchemaUpgrader.cs`, `RelayOptions.cs`):**
+  - Stored both `relay-client` and `server-signing` P-256 private keys in the shared database (`RelayIdentityKeys` table) encrypted via `ISecretProtector` (`HaMasterKeyBase64` / `master.key.dpapi`), migrating legacy `v2.4.0` local DPAPI files seamlessly on first startup and handling concurrent HA startup races cleanly.
+  - Added `Relay:AllowedServerPublicKeyPems` on `DomainGate.Relay` to accept multiple server public keys for zero-downtime key rotation.
+- **Android FCM Push Wakeups & Vault Safety (`mobile/android/`):**
+  - Added `firebase-messaging-ktx`, `DomainGateMessagingService` (registers FCM token after pairing and on `onNewToken`; displays `"Sign-in request"` high-priority lock-screen-safe notification with full-screen intent directly into `ApprovalScreen` on `dg_wake`), conditional `com.google.gms.google-services` plugin when `google-services.json` is provided, and `google-services.json.template`.
+  - Hardened `SecureAccountStore` to rethrow `AccountVaultException` on Keystore/decrypt errors (never returning `emptyList()` that could overwrite stored accounts) and verify `renameTo` results.
+- **Strict ECIES Enforcement & Anti-Replay `clientNonce` (`RelayModels.cs`, `RelayCrypto.cs`, `RelayRpcDispatcher.cs`, `RelayApiClient.kt`, `docs/RELAY_PROTOCOL_SPEC.md`, `docs/relay-test-vectors.json`):**
+  - Removed `PlaintextDetails` from `RelayPendingChallengeItem`; Relay pairing now strictly requires a valid P-256 `encryptionPublicKeySpkiB64`, and both server and mobile app refuse unencrypted challenge details.
+  - Required a fresh 16-byte random `clientNonce` on every phone RPC request and bound `DGv2|RES|{tenantId}|{clientNonce}|{action}|{deviceId}|{statusCode}|{sha256(bodyJson)}` in the server's ECDSA signature so a compromised Relay cannot replay older signed responses.
+- **Relay & DC Hardening (`RelayConnectorHostedService.cs`, `RelayClientOptions.cs`, `DomainGate.Relay/Program.cs`, `PushNotificationSender.cs`, `MfaOrchestrator.cs`):**
+  - Capped concurrent DC Relay RPC dispatches with a `SemaphoreSlim` (`MaxConcurrentRpcs = 32`), returning an immediate signed HTTP 429 when saturated.
+  - Replaced unbounded manual IP dictionary on `DomainGate.Relay` with `UseForwardedHeaders` (`KnownProxies`/`KnownNetworks`) + built-in ASP.NET Core `AddRateLimiter` fixed-window policies.
+  - Preserved existing longer user lockouts during push fraud / repeated-deny cooldowns (never shortening an existing lockout).
+  - Refused plaintext `http://`/`ws://` Relay URLs on `DomainGate.Server` unless `DomainGate:Relay:AllowInsecureHttpForDevelopment=true` is explicitly set.
+  - Dispatched push wake-ups non-blocking with a 2-second bounded timeout so a stalled Relay never delays the Windows logon prompt.
+  - Minimized public `GET /health` on `DomainGate.Relay` to `{"status":"healthy"}` (moving detailed diagnostics to loopback-only `GET /internal/status`).
+  - Automatically evicted dead FCM tokens from `RelayTokenStore` when FCM HTTP v1 returns `404` or `UNREGISTERED`.
+
 ## [2.4.0] - 2026-12-27
 
 ### Added (Zero-Knowledge Outbound Push Relay & Native Kotlin Android Authenticator)

@@ -24,6 +24,7 @@ public sealed class DomainGateDbContext : DbContext
     public DbSet<RateLimitEvent> RateLimitEvents => Set<RateLimitEvent>();
     public DbSet<RateLimitCounter> RateLimitCounters => Set<RateLimitCounter>();
     public DbSet<UserMachineLockout> UserMachineLockouts => Set<UserMachineLockout>();
+    public DbSet<RelayIdentityKey> RelayIdentityKeys => Set<RelayIdentityKey>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -200,6 +201,16 @@ public sealed class DomainGateDbContext : DbContext
             e.Property(x => x.Id).ValueGeneratedNever();
             e.Property(x => x.MachineName).HasMaxLength(128).IsRequired();
             e.HasIndex(x => new { x.UserId, x.MachineName }).IsUnique();
+        });
+
+        modelBuilder.Entity<RelayIdentityKey>(e =>
+        {
+            e.HasKey(x => x.KeyName);
+            e.Property(x => x.KeyName).HasMaxLength(64).ValueGeneratedNever();
+            e.Property(x => x.EncryptedPkcs8Base64).HasMaxLength(4096).IsRequired();
+            e.Property(x => x.NonceBase64).HasMaxLength(64).IsRequired();
+            e.Property(x => x.TagBase64).HasMaxLength(64).IsRequired();
+            e.Property(x => x.PublicKeySpkiPem).HasMaxLength(2048).IsRequired();
         });
 
         // SQLite does not support native DateTimeOffset comparisons/ordering; store UTC timestamps as Unix ms integers on SQLite.

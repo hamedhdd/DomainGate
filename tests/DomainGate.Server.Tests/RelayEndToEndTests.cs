@@ -7,6 +7,7 @@ using DomainGate.Core.Crypto;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Core.Services;
+using DomainGate.Infrastructure.ActiveDirectory;
 using DomainGate.Infrastructure.Crypto;
 using DomainGate.Infrastructure.Logging;
 using DomainGate.Infrastructure.Persistence;
@@ -30,8 +31,10 @@ namespace DomainGate.Server.Tests;
 
 public sealed class RelayEndToEndTests
 {
+    private static string NewNonce() => Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+
     [Fact]
-    public void RelayCrypto_EciesRoundTrip_DetectsTampering_AndQrPayloadRoundTrips()
+    public void RelayCrypto_EciesRoundTrip_ClientNonceReplayBinding_AndQrPayload()
     {
         using var recipient = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         byte[] recipientSpki = recipient.ExportSubjectPublicKeyInfo();
@@ -50,12 +53,25 @@ public sealed class RelayEndToEndTests
         Assert.ThrowsAny<CryptographicException>(() =>
             RelayCrypto.EciesDecrypt(recipient, badTag, aad));
 
-        // QR pairing payload round-trip + deterministic fingerprint format
+        // Server response signature binds clientNonce, action, and deviceId (anti-replay)
         using var serverKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         byte[] serverSpki = serverKey.ExportSubjectPublicKeyInfo();
+        string nonce1 = NewNonce();
+        string nonce2 = NewNonce();
+        string canon1 = RelayCrypto.BuildServerResponseCanonical("corp-a", nonce1, "pending", "dev-1", 200, "{}");
+        string sig1 = RelayCrypto.SignUtf8DerBase64(serverKey, canon1);
+        Assert.True(RelayCrypto.VerifyUtf8SignatureBase64(serverSpki, canon1, sig1));
+
+        // Replaying sig1 under a different clientNonce, action, or deviceId MUST fail
+        string canonDifferentNonce = RelayCrypto.BuildServerResponseCanonical("corp-a", nonce2, "pending", "dev-1", 200, "{}");
+        string canonDifferentAction = RelayCrypto.BuildServerResponseCanonical("corp-a", nonce1, "respond", "dev-1", 200, "{}");
+        Assert.False(RelayCrypto.VerifyUtf8SignatureBase64(serverSpki, canonDifferentNonce, sig1));
+        Assert.False(RelayCrypto.VerifyUtf8SignatureBase64(serverSpki, canonDifferentAction, sig1));
+
+        // QR pairing payload round-trip + deterministic fingerprint format
         string fp = RelayCrypto.ComputePublicKeyFingerprint(serverSpki);
         Assert.StartsWith("SHA256:", fp);
-        Assert.Equal(46, fp.Length); // "SHA256:" (7) + 32 hex + 7 hyphens
+        Assert.Equal(46, fp.Length);
 
         var qr = new PairingQrPayload(2, "https://relay.example.com", "corp-a", "ABR", "alice", "AB12-CD34",
             Convert.ToBase64String(serverSpki), fp);
@@ -66,21 +82,162 @@ public sealed class RelayEndToEndTests
     }
 
     [Fact]
-    public async Task OutboundRelay_FullZeroKnowledgeE2E_OneTapApprove_AndFraudReport()
+    public void RelayClientOptions_RefusesInsecureHttpUrl_UnlessExplicitlyAllowedForDev()
+    {
+        var prodOpts = new RelayClientOptions { Url = "http://relay.example.com", TenantId = "acme" };
+        Assert.Throws<InvalidOperationException>(() => prodOpts.BuildWebSocketConnectUri());
+
+        var httpsOpts = new RelayClientOptions { Url = "https://relay.example.com", TenantId = "acme" };
+        Assert.Equal("wss://relay.example.com/v1/connect", httpsOpts.BuildWebSocketConnectUri().ToString());
+
+        var devOpts = new RelayClientOptions
+        {
+            Url = "http://127.0.0.1:8080",
+            TenantId = "acme",
+            AllowInsecureHttpForDevelopment = true
+        };
+        Assert.Equal("ws://127.0.0.1:8080/v1/connect", devOpts.BuildWebSocketConnectUri().ToString());
+    }
+
+    [Fact]
+    public async Task HaRelayKeyStore_SharesIdenticalKeysAcrossTwoNodes_ViaEncryptedDatabase()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-ha-keys-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "shared-ha.db");
+        byte[] sharedHaMasterKey = RandomNumberGenerator.GetBytes(32);
+
+        try
+        {
+            var opts = new DbContextOptionsBuilder<DomainGateDbContext>()
+                .UseSqlite($"Data Source={dbPath}").Options;
+            await using (var setupDb = new DomainGateDbContext(opts))
+            {
+                await setupDb.Database.EnsureCreatedAsync();
+            }
+
+            // Node 1 boots and provisions cluster keys in DB encrypted with HaMasterKey
+            using var node1Keys = new RelayKeyStore();
+            await using (var db1 = new DomainGateDbContext(opts))
+            {
+                await node1Keys.InitializeFromDatabaseAsync(db1, new AesGcmSecretProtector(sharedHaMasterKey));
+            }
+
+            // Node 2 boots with the same DB and same HaMasterKey -> MUST load identical keys!
+            using var node2Keys = new RelayKeyStore();
+            await using (var db2 = new DomainGateDbContext(opts))
+            {
+                await node2Keys.InitializeFromDatabaseAsync(db2, new AesGcmSecretProtector(sharedHaMasterKey));
+            }
+
+            Assert.Equal(node1Keys.RelayClientPublicKeyPem, node2Keys.RelayClientPublicKeyPem);
+            Assert.Equal(node1Keys.ServerSigningPublicKeyB64, node2Keys.ServerSigningPublicKeyB64);
+            Assert.Equal(node1Keys.ServerSigningKeyFingerprint, node2Keys.ServerSigningKeyFingerprint);
+
+            // Node 2's response signature verifies against Node 1's pinned public key
+            string nonce = NewNonce();
+            string sig = node2Keys.SignServerResponse("corp", nonce, "pending", "dev-1", 200, "{}");
+            string canon = RelayCrypto.BuildServerResponseCanonical("corp", nonce, "pending", "dev-1", 200, "{}");
+            Assert.True(RelayCrypto.VerifyUtf8SignatureBase64(node1Keys.ServerSigningPublicKeySpkiDer, canon, sig));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task NumberMatching_SafeByDefault_AlwaysOnForRdpAndErrors_OneTapOnlyLocalUnlockOptOut()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-nummatch-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "nm.db");
+
+        try
+        {
+            var opts = new DbContextOptionsBuilder<DomainGateDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+            await using var db = new DomainGateDbContext(opts);
+            await db.Database.EnsureCreatedAsync();
+
+            // Rule explicitly opting out of number matching
+            db.PolicyRules.Add(new DomainPolicyRule
+            {
+                Name = "OptOutOneTap",
+                Priority = 10,
+                TargetAdGroup = "*",
+                RequirePushNumberMatching = false,
+                IsEnabled = true
+            });
+            await db.SaveChangesAsync();
+
+            var usersRepo = new UserRepository(db);
+            var policyRepo = new PolicyRepository(db);
+            var audit = new CompositeAuditLogger(db, NullLogger<CompositeAuditLogger>.Instance, []);
+
+            // 1. Healthy AD lookup with explicit opt-out rule
+            var healthyAd = new StubAdService(new AdUserInfo("ABR", "alice", "alice@abr.test", "CN=Alice,DC=abr,DC=test", "Alice", [], true));
+            var engine = new PolicyEngine(usersRepo, policyRepo, healthyAd, audit);
+
+            // RemoteDesktop MUST ALWAYS require number matching even when rule opts out
+            Assert.True(await engine.ShouldRequirePushNumberMatchingAsync("ABR", "alice", LogonScenario.RemoteDesktop, "10.0.1.50"));
+            Assert.True(await engine.ShouldRequirePushNumberMatchingAsync("ABR", "alice", LogonScenario.RemoteDesktop, ""));
+
+            // Local unlock with an external remote client IP MUST require number matching
+            Assert.True(await engine.ShouldRequirePushNumberMatchingAsync("ABR", "alice", LogonScenario.WorkstationUnlock, "198.51.100.10"));
+
+            // Local console unlock (empty or loopback IP) with explicit opt-out rule -> One-Tap allowed!
+            Assert.False(await engine.ShouldRequirePushNumberMatchingAsync("ABR", "alice", LogonScenario.WorkstationUnlock, ""));
+            Assert.False(await engine.ShouldRequirePushNumberMatchingAsync("ABR", "alice", LogonScenario.WorkstationUnlock, "127.0.0.1"));
+
+            // 2. Failing / unreachable AD lookup MUST fail safe to number matching = true
+            var failingEngine = new PolicyEngine(usersRepo, policyRepo, new ThrowingAdService(), audit);
+            Assert.True(await failingEngine.ShouldRequirePushNumberMatchingAsync("ABR", "alice", LogonScenario.WorkstationUnlock, ""));
+
+            // 3. Default DomainPolicyRule entity defaults RequirePushNumberMatching = true
+            Assert.True(new DomainPolicyRule().RequirePushNumberMatching);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task OutboundRelay_FullZeroKnowledgeE2E_NumberMatch_OneTapLocalUnlock_AntiReplay_AndLockoutPreservation()
     {
         // 1. Set up isolated DC database & services (NO inbound HTTP listener on DC!)
         string tempDir = Path.Combine(Path.GetTempPath(), "dg-relay-e2e-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(tempDir);
         string dbPath = Path.Combine(tempDir, "dc.db");
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
 
-        using var relayKeys = new RelayKeyStore(tempDir);
+        using var relayKeys = new RelayKeyStore();
         const string tenantId = "acme-prod";
 
-        // 2. Start real DomainGate.Relay Kestrel server on an ephemeral loopback port pinned to DC's RelayClientPublicKeyPem
+        // Initialize DB & HA RelayKeyStore from DB BEFORE starting Relay so Relay pins DB-backed key
+        var dbOpts = new DbContextOptionsBuilder<DomainGateDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+        await using (var initDb = new DomainGateDbContext(dbOpts))
+        {
+            await initDb.Database.EnsureCreatedAsync();
+            initDb.PolicyRules.Add(new DomainPolicyRule
+            {
+                Name = "Allow Local Unlock One-Tap",
+                Priority = 100,
+                TargetAdGroup = "*",
+                RequirePushNumberMatching = false,
+                IsEnabled = true
+            });
+            await initDb.SaveChangesAsync();
+            await relayKeys.InitializeFromDatabaseAsync(initDb, new AesGcmSecretProtector(masterKey));
+        }
+
+        // 2. Start real DomainGate.Relay Kestrel server pinned to DC's DB-backed RelayClientPublicKeyPem
         var relayOpts = new RelayOptions
         {
             TenantId = tenantId,
-            AllowedServerPublicKeyPem = relayKeys.RelayClientPublicKeyPem,
+            AllowedServerPublicKeyPems = [relayKeys.RelayClientPublicKeyPem],
             MaxPayloadBytes = 65536,
             RpcTimeoutSeconds = 10
         };
@@ -96,8 +253,7 @@ public sealed class RelayEndToEndTests
 
         await using var relayApp = relayBuilder.Build();
         relayApp.UseWebSockets();
-        relayApp.MapGet("/health", (RelayOptions o, RelayConnectionPool p) =>
-            Results.Ok(new { status = "healthy", tenantId = o.TenantId, connectedServers = p.ConnectedServerCount }));
+        relayApp.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
         relayApp.MapGet("/v1/connect", async (HttpContext ctx, RelayConnectionPool pool) =>
         {
             if (!ctx.WebSockets.IsWebSocketRequest) return Results.BadRequest();
@@ -115,17 +271,19 @@ public sealed class RelayEndToEndTests
         {
             if (!string.Equals(tid, o.TenantId, StringComparison.OrdinalIgnoreCase)) return Results.NotFound();
             var rpcReq = await JsonSerializer.DeserializeAsync<RelayRpcRequest>(ctx.Request.Body, RelayJson.Options, ctx.RequestAborted);
-            var (avail, resp) = await pool.ForwardRpcAsync(rpcReq! with { ClientIp = "203.0.113.55" }, ctx.RequestAborted);
+            if (rpcReq is null || !RelayCrypto.IsValidClientNonce(rpcReq.ClientNonce))
+                return Results.BadRequest(new { error = "clientNonce required." });
+            var (avail, resp) = await pool.ForwardRpcAsync(rpcReq with { ClientIp = "203.0.113.55" }, ctx.RequestAborted);
             if (!avail) return Results.StatusCode(503);
             if (resp is null) return Results.StatusCode(504);
             return Results.Json(resp, RelayJson.Options);
         });
-        relayApp.MapPost("/v1/t/{tid}/push-token", async (string tid, HttpContext ctx, RelayOptions o, IRelayTokenStore ts) =>
+        relayApp.MapPost("/v1/t/{tid}/push-token", async (string tid, HttpContext ctx, RelayOptions o, RelayConnectionPool pool, IRelayTokenStore ts) =>
         {
             if (!string.Equals(tid, o.TenantId, StringComparison.OrdinalIgnoreCase)) return Results.NotFound();
             var body = await JsonSerializer.DeserializeAsync<RegisterPushTokenRequest>(ctx.Request.Body, RelayJson.Options, ctx.RequestAborted);
             string canonical = $"DGv2|PUSHREG|{o.TenantId}|{body!.DeviceRoutingId.Trim()}";
-            if (!RelayCrypto.VerifyUtf8SignaturePem(o.AllowedServerPublicKeyPem, canonical, body.RoutingSecret))
+            if (!pool.VerifyAgainstAnyAllowedServerKey(canonical, body.RoutingSecret))
                 return Results.Unauthorized();
             ts.Upsert(body.DeviceRoutingId.Trim(), body.Platform, body.PushToken);
             return Results.Ok(new { registered = true });
@@ -137,8 +295,12 @@ public sealed class RelayEndToEndTests
 
         // 3. Build DC DI container + outbound RelayConnectorHostedService
         var dcServices = new ServiceCollection();
-        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
-        var relayClientOpts = new RelayClientOptions { Url = relayBaseUrl, TenantId = tenantId };
+        var relayClientOpts = new RelayClientOptions
+        {
+            Url = relayBaseUrl,
+            TenantId = tenantId,
+            AllowInsecureHttpForDevelopment = true
+        };
 
         dcServices.AddDbContext<DomainGateDbContext>(opt => opt.UseSqlite($"Data Source={dbPath}"));
         dcServices.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
@@ -149,6 +311,8 @@ public sealed class RelayEndToEndTests
         dcServices.AddSingleton<IDecisionTokenService>(new HmacDecisionTokenService(masterKey));
         dcServices.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
         dcServices.AddSingleton<IDomainCanonicalizer>(IdentityDomainCanonicalizer.Instance);
+        dcServices.AddSingleton<IActiveDirectoryService>(
+            new StubAdService(new AdUserInfo("ABR", "hamed", "hamed@abr.test", "CN=Hamed,DC=abr,DC=test", "Hamed", [], true)));
         dcServices.AddSingleton(relayKeys);
         dcServices.AddSingleton(relayClientOpts);
         dcServices.AddSingleton<RelayRpcDispatcher>();
@@ -162,34 +326,30 @@ public sealed class RelayEndToEndTests
         dcServices.AddScoped<IAuditLogger, CompositeAuditLogger>();
         dcServices.AddScoped<IMfaFactorProvider, TotpFactorProvider>();
         dcServices.AddScoped<IMfaFactorProvider, RecoveryCodeFactorProvider>();
+        dcServices.AddScoped<IPolicyEngine, PolicyEngine>();
         dcServices.AddScoped<EnrollmentService>();
         dcServices.AddScoped<MfaOrchestrator>();
         dcServices.AddLogging();
 
         await using var dcSp = dcServices.BuildServiceProvider();
-        using (var scope = dcSp.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
-            await db.Database.EnsureCreatedAsync();
-            db.PolicyRules.Add(new DomainPolicyRule { Name = "Default One-Tap", Priority = 100, TargetAdGroup = "*", RequirePushNumberMatching = false });
-            await db.SaveChangesAsync();
-        }
 
         // Start outbound WSS connector from DC -> Relay
         var connector = dcSp.GetRequiredService<RelayConnectorHostedService>();
         using var cts = new CancellationTokenSource();
         await connector.StartAsync(cts.Token);
 
-        // Wait up to 5s for outbound WS handshake
         for (int i = 0; i < 50 && !connector.GetStatusSnapshot().Connected; i++)
             await Task.Delay(100);
         Assert.True(connector.GetStatusSnapshot().Connected, $"RelayConnector failed to connect: {connector.GetStatusSnapshot().LastError}");
 
         using var phoneHttp = new HttpClient { BaseAddress = new Uri(relayBaseUrl) };
-        var healthJson = await phoneHttp.GetFromJsonAsync<JsonElement>("/health");
-        Assert.Equal(1, healthJson.GetProperty("connectedServers").GetInt32());
 
-        // 4. Admin creates user & issues one-time pairing code (QR)
+        // Minimal /health must NOT disclose tenantId or device counts
+        string rawHealth = await phoneHttp.GetStringAsync("/health");
+        Assert.DoesNotContain(tenantId, rawHealth, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("registeredDevices", rawHealth, StringComparison.OrdinalIgnoreCase);
+
+        // 4. Admin creates user & issues one-time pairing code
         string pairingCode;
         using (var scope = dcSp.CreateScope())
         {
@@ -199,29 +359,42 @@ public sealed class RelayEndToEndTests
             pairingCode = issued.PairingCode;
         }
 
-        // 5. Phone generates hardware P-256 Signing Key + P-256 ECDH Encryption Key and pairs via Relay
         using var phoneSignKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var phoneEncKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
 
+        // 5a. Relay pairing WITHOUT encryptionPublicKeySpkiB64 MUST be rejected (HTTP 400)
+        var noEncPairBody = new RelayPairRequest("ABR", "hamed", pairingCode, "BadPhone", phoneSignKey.ExportSubjectPublicKeyInfoPem(), null);
+        var noEncRpc = new RelayRpcRequest("pair", null, null, null, JsonSerializer.Serialize(noEncPairBody, RelayJson.Options), NewNonce());
+        var noEncResp = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", noEncRpc, RelayJson.Options))
+            .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
+        Assert.Equal(400, noEncResp!.StatusCode);
+
+        // 5b. Missing clientNonce MUST be rejected by Relay (HTTP 400)
+        var missingNonceResp = await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc",
+            new RelayRpcRequest("pending", null, null, null, "{}", ""), RelayJson.Options);
+        Assert.Equal(HttpStatusCode.BadRequest, missingNonceResp.StatusCode);
+
+        // 5c. Valid pairing WITH P-256 ECIES encryption key & fresh clientNonce succeeds and returns signed response bound to clientNonce
+        string pairNonce = NewNonce();
         var pairBody = new RelayPairRequest(
             "ABR", "hamed", pairingCode, "Pixel 9 Pro",
             phoneSignKey.ExportSubjectPublicKeyInfoPem(),
             Convert.ToBase64String(phoneEncKey.ExportSubjectPublicKeyInfo()));
-        var pairRpc = new RelayRpcRequest("pair", null, null, null, JsonSerializer.Serialize(pairBody, RelayJson.Options));
+        var pairRpc = new RelayRpcRequest("pair", null, null, null, JsonSerializer.Serialize(pairBody, RelayJson.Options), pairNonce);
         var pairHttpResp = await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", pairRpc, RelayJson.Options);
         Assert.Equal(HttpStatusCode.OK, pairHttpResp.StatusCode);
 
         var pairEnvelope = await pairHttpResp.Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
         Assert.NotNull(pairEnvelope);
         Assert.Equal(200, pairEnvelope!.StatusCode);
-        Assert.False(string.IsNullOrWhiteSpace(pairEnvelope.ServerSignatureBase64));
+        Assert.Equal(pairNonce, pairEnvelope.ClientNonce);
+        string expectedPairCanon = RelayCrypto.BuildServerResponseCanonical(tenantId, pairNonce, "pair", "", 200, pairEnvelope.BodyJson);
+        Assert.True(RelayCrypto.VerifyUtf8SignatureBase64(relayKeys.ServerSigningPublicKeySpkiDer, expectedPairCanon, pairEnvelope.ServerSignatureBase64!));
 
         var pairData = JsonSerializer.Deserialize<RelayPairResponse>(pairEnvelope.BodyJson, RelayJson.Options)!;
         Assert.Equal(relayKeys.ServerSigningKeyFingerprint, pairData.ServerKeyFingerprint);
-        Assert.False(string.IsNullOrWhiteSpace(pairData.DeviceRoutingId));
-        Assert.False(string.IsNullOrWhiteSpace(pairData.RoutingSecret));
 
-        // 6. Phone registers FCM token with DC-signed routingSecret; forged secret is rejected with 401
+        // 6. Register FCM token (forged rejected 401; real accepted 200)
         var badTokenReg = await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/push-token",
             new RegisterPushTokenRequest(pairData.DeviceRoutingId, "Zm9yZ2Vk", "android", "fcm-tok-bad"), RelayJson.Options);
         Assert.Equal(HttpStatusCode.Unauthorized, badTokenReg.StatusCode);
@@ -230,55 +403,54 @@ public sealed class RelayEndToEndTests
             new RegisterPushTokenRequest(pairData.DeviceRoutingId, pairData.RoutingSecret, "android", "fcm-tok-real-123"), RelayJson.Options);
         Assert.Equal(HttpStatusCode.OK, goodTokenReg.StatusCode);
 
-        // 7. Workstation initiates One-Tap Push on DC -> Relay emits opaque wake-up (zero PII!)
-        PushInitiationResult initRes;
+        // 7. RemoteDesktop push ALWAYS requires 2-digit number matching (even though rule has RequirePushNumberMatching=false)
+        PushInitiationResult rdpInit;
         using (var scope = dcSp.CreateScope())
         {
             var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
-            initRes = await orch.InitiatePushAsync(new PushInitiationRequest(
-                "ABR", "hamed", "RDP-SRV-01", "10.0.5.22", LogonScenario.RemoteDesktop, "corr-e2e-1"));
+            rdpInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "ABR", "hamed", "RDP-SRV-01", "10.0.5.22", LogonScenario.RemoteDesktop, "corr-e2e-rdp"));
         }
-        Assert.True(initRes.Succeeded);
-        Assert.False(initRes.RequireNumberMatch);
-        Assert.Equal(string.Empty, initRes.MatchNumber);
+        Assert.True(rdpInit.Succeeded);
+        Assert.True(rdpInit.RequireNumberMatch);
+        Assert.Equal(2, rdpInit.MatchNumber.Length);
 
-        // Confirm wake-up arrived at IPushNotificationSender for the opaque routing ID
+        // Confirm non-blocking wakeup arrived at Relay
         for (int i = 0; i < 30 && wakeCapture.Sent.Count == 0; i++) await Task.Delay(50);
         Assert.Single(wakeCapture.Sent);
         Assert.Equal(pairData.DeviceRoutingId, wakeCapture.Sent[0].Target.DeviceRoutingId);
-        Assert.Equal(initRes.ChallengeId, wakeCapture.Sent[0].Wake.ChallengeId);
 
-        // 8. Phone fetches pending challenges via Relay -> raw JSON MUST NOT leak machineName in plaintext (E2EE!)
-        var pendRpc = new RelayRpcRequest("pending", pairData.DeviceId.ToString(), pairData.DeviceBearerToken, null, "{}");
-        var pendHttpResp = await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", pendRpc, RelayJson.Options);
-        var pendEnv = await pendHttpResp.Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
-        Assert.NotNull(pendEnv);
+        // 8. Phone fetches pending challenges -> strictly ECIES encrypted, server signature verified over clientNonce
+        string pendNonce = NewNonce();
+        var pendRpc = new RelayRpcRequest("pending", pairData.DeviceId.ToString(), pairData.DeviceBearerToken, null, "{}", pendNonce);
+        var pendEnv = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", pendRpc, RelayJson.Options))
+            .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
         Assert.Equal(200, pendEnv!.StatusCode);
+        Assert.Equal(pendNonce, pendEnv.ClientNonce);
+        Assert.True(RelayCrypto.VerifyUtf8SignatureBase64(
+            relayKeys.ServerSigningPublicKeySpkiDer,
+            RelayCrypto.BuildServerResponseCanonical(tenantId, pendNonce, "pending", pairData.DeviceId.ToString(), 200, pendEnv.BodyJson),
+            pendEnv.ServerSignatureBase64!));
         Assert.DoesNotContain("RDP-SRV-01", pendEnv.BodyJson, StringComparison.OrdinalIgnoreCase);
 
         var pendData = JsonSerializer.Deserialize<RelayPendingResponse>(pendEnv.BodyJson, RelayJson.Options)!;
         var item = Assert.Single(pendData.Challenges);
-        Assert.NotNull(item.EncryptedDetails);
-        Assert.Null(item.PlaintextDetails);
-
-        // Decrypt ECIES envelope on phone with phone's P-256 ECDH private key
-        byte[] aad = Encoding.UTF8.GetBytes($"{tenantId}|{item.ChallengeId:N}");
-        byte[] plainBytes = RelayCrypto.EciesDecrypt(phoneEncKey, item.EncryptedDetails!, aad);
-        var details = JsonSerializer.Deserialize<DecryptedChallengeDetails>(plainBytes, RelayJson.Options)!;
+        var details = JsonSerializer.Deserialize<DecryptedChallengeDetails>(
+            RelayCrypto.EciesDecrypt(phoneEncKey, item.EncryptedDetails, Encoding.UTF8.GetBytes($"{tenantId}|{item.ChallengeId:N}")),
+            RelayJson.Options)!;
         Assert.Equal("RDP-SRV-01", details.MachineName);
-        Assert.Equal("10.0.5.22", details.ClientIp);
-        Assert.False(details.RequireNumberMatch);
+        Assert.True(details.RequireNumberMatch);
 
-        // 9. Phone approves with One-Tap + Biometric (DGv2 signature, empty matchNumber) via Relay
-        string canonicalApprove = RelayCrypto.BuildApprovalPayloadV2(tenantId, details.ChallengeId, details.ChallengeNonce, "", approved: true);
-        string approveSig = RelayCrypto.SignUtf8DerBase64(phoneSignKey, canonicalApprove);
+        // Approve RDP with the 2-digit match number
+        string rdpApproveSig = RelayCrypto.SignUtf8DerBase64(phoneSignKey,
+            RelayCrypto.BuildApprovalPayloadV2(tenantId, details.ChallengeId, details.ChallengeNonce, rdpInit.MatchNumber, approved: true));
         var approveRpc = new RelayRpcRequest("respond", pairData.DeviceId.ToString(), pairData.DeviceBearerToken, null,
-            JsonSerializer.Serialize(new RelayRespondRequest(details.ChallengeId, true, "", approveSig, false), RelayJson.Options));
+            JsonSerializer.Serialize(new RelayRespondRequest(details.ChallengeId, true, rdpInit.MatchNumber, rdpApproveSig, false), RelayJson.Options),
+            NewNonce());
         var approveResp = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", approveRpc, RelayJson.Options))
             .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
         Assert.Equal(200, approveResp!.StatusCode);
 
-        // DC mints single-use DecisionToken for workstation
         using (var scope = dcSp.CreateScope())
         {
             var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
@@ -287,28 +459,41 @@ public sealed class RelayEndToEndTests
             Assert.False(string.IsNullOrWhiteSpace(status.DecisionToken));
         }
 
-        // 10. Anti-MFA-fatigue: "This wasn't me" (FraudReported=true) writes SecurityAlert_PushFraudReported and applies 5m cooldown
-        PushInitiationResult fraudInit;
+        // 9. Local WorkstationUnlock with explicit opt-out rule allows One-Tap (empty matchNumber)
+        PushInitiationResult unlockInit;
         using (var scope = dcSp.CreateScope())
         {
             var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
-            fraudInit = await orch.InitiatePushAsync(new PushInitiationRequest(
-                "ABR", "hamed", "ATTACKER-PC", "198.51.100.9", LogonScenario.RemoteDesktop, "corr-e2e-2"));
+            unlockInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "ABR", "hamed", "LAPTOP-01", "", LogonScenario.WorkstationUnlock, "corr-e2e-unlock"));
         }
-        Assert.True(fraudInit.Succeeded);
+        Assert.True(unlockInit.Succeeded);
+        Assert.False(unlockInit.RequireNumberMatch);
+        Assert.Equal(string.Empty, unlockInit.MatchNumber);
+
+        // 10. Fraud report MUST NOT shorten an existing longer lockout (60m lockout preserved!)
+        DateTimeOffset longLockout = DateTimeOffset.UtcNow.AddMinutes(60);
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var user = await db.Users.FirstAsync(u => u.SamAccountName == "hamed");
+            user.LockoutUntilUtc = longLockout;
+            await db.SaveChangesAsync();
+        }
 
         var pend2 = JsonSerializer.Deserialize<RelayPendingResponse>(
-            (await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", pendRpc, RelayJson.Options))
+            (await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", pendRpc with { ClientNonce = NewNonce() }, RelayJson.Options))
                 .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options))!.BodyJson, RelayJson.Options)!;
         var item2 = Assert.Single(pend2.Challenges);
         var details2 = JsonSerializer.Deserialize<DecryptedChallengeDetails>(
-            RelayCrypto.EciesDecrypt(phoneEncKey, item2.EncryptedDetails!, Encoding.UTF8.GetBytes($"{tenantId}|{item2.ChallengeId:N}")),
+            RelayCrypto.EciesDecrypt(phoneEncKey, item2.EncryptedDetails, Encoding.UTF8.GetBytes($"{tenantId}|{item2.ChallengeId:N}")),
             RelayJson.Options)!;
 
-        string canonicalFraud = RelayCrypto.BuildApprovalPayloadV2(tenantId, details2.ChallengeId, details2.ChallengeNonce, "", approved: false, fraudReported: true);
-        string fraudSig = RelayCrypto.SignUtf8DerBase64(phoneSignKey, canonicalFraud);
+        string fraudSig = RelayCrypto.SignUtf8DerBase64(phoneSignKey,
+            RelayCrypto.BuildApprovalPayloadV2(tenantId, details2.ChallengeId, details2.ChallengeNonce, "", approved: false, fraudReported: true));
         var fraudRpc = new RelayRpcRequest("respond", pairData.DeviceId.ToString(), pairData.DeviceBearerToken, null,
-            JsonSerializer.Serialize(new RelayRespondRequest(details2.ChallengeId, false, "", fraudSig, FraudReported: true), RelayJson.Options));
+            JsonSerializer.Serialize(new RelayRespondRequest(details2.ChallengeId, false, "", fraudSig, FraudReported: true), RelayJson.Options),
+            NewNonce());
         var fraudResp = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", fraudRpc, RelayJson.Options))
             .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
         Assert.Equal(200, fraudResp!.StatusCode);
@@ -316,15 +501,30 @@ public sealed class RelayEndToEndTests
         using (var scope = dcSp.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
-            bool hasFraudAlert = await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PushFraudReported");
-            Assert.True(hasFraudAlert);
-
-            // Immediate follow-up push attempt is blocked by the 5-minute fraud cooldown
-            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
-            var blocked = await orch.InitiatePushAsync(new PushInitiationRequest(
-                "ABR", "hamed", "ATTACKER-PC", "198.51.100.9", LogonScenario.RemoteDesktop, "corr-e2e-3"));
-            Assert.False(blocked.Succeeded);
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PushFraudReported"));
+            var user = await db.Users.AsNoTracking().FirstAsync(u => u.SamAccountName == "hamed");
+            // Existing 60-minute lockout MUST NOT have been shortened to 5 minutes!
+            Assert.NotNull(user.LockoutUntilUtc);
+            Assert.True(user.LockoutUntilUtc!.Value >= longLockout.AddSeconds(-2),
+                $"Expected lockout >= {longLockout:O}, got {user.LockoutUntilUtc:O}");
         }
+
+        // 11. Unregistered FCM token eviction test
+        wakeCapture.SimulateUnregistered = true;
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var user = await db.Users.FirstAsync(u => u.SamAccountName == "hamed");
+            user.LockoutUntilUtc = null;
+            await db.SaveChangesAsync();
+
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            var init3 = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "ABR", "hamed", "LAPTOP-01", "", LogonScenario.WorkstationUnlock, "corr-e2e-evict"));
+            Assert.True(init3.Succeeded);
+        }
+        for (int i = 0; i < 30 && tokenStore.Get(pairData.DeviceRoutingId) is not null; i++) await Task.Delay(50);
+        Assert.Null(tokenStore.Get(pairData.DeviceRoutingId));
 
         // Clean shutdown
         cts.Cancel();
@@ -334,16 +534,29 @@ public sealed class RelayEndToEndTests
         try { Directory.Delete(tempDir, recursive: true); } catch { }
     }
 
+    private sealed class StubAdService(AdUserInfo? user) : IActiveDirectoryService
+    {
+        public Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default) =>
+            Task.FromResult(user);
+    }
+
+    private sealed class ThrowingAdService : IActiveDirectoryService
+    {
+        public Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default) =>
+            throw new InvalidOperationException("Simulated AD LDAP outage");
+    }
+
     private sealed class RecordingPushSender : IPushNotificationSender
     {
         public bool IsConfigured => true;
         public string ProviderName => "TestRecorder";
+        public bool SimulateUnregistered { get; set; }
         public List<(StoredPushToken Target, PushWakeMessage Wake)> Sent { get; } = [];
 
-        public Task<bool> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default)
+        public Task<PushWakeupDeliveryResult> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default)
         {
             Sent.Add((target, wake));
-            return Task.FromResult(true);
+            return Task.FromResult(new PushWakeupDeliveryResult(!SimulateUnregistered, TokenUnregistered: SimulateUnregistered));
         }
     }
 }

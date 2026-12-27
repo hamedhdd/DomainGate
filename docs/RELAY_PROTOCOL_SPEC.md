@@ -22,13 +22,16 @@
     ```
 
 ### 2.2 Server-Signed RPC Responses (`DomainGate.Server` → Phone)
-- Every `RelayRpcResponse` includes `serverSignatureBase64` (ASN.1 DER ECDSA-P256-SHA256) over:
+- Every `RelayRpcRequest` from a mobile client **MUST** include a fresh random 16-byte hex `clientNonce`.
+- Every `RelayRpcResponse` echoes `clientNonce` and includes `serverSignatureBase64` (ASN.1 DER ECDSA-P256-SHA256) over:
   ```text
-  DGv2|RES|{tenantId}|{requestId}|{statusCode}|{lowercaseSha256Hex(bodyJson)}
+  DGv2|RES|{tenantId}|{clientNonce}|{action}|{deviceId}|{statusCode}|{lowercaseSha256Hex(bodyJson)}
   ```
-- Mobile clients **MUST** verify this signature against the pinned `serverSignPubKeyB64` before displaying or acting on any response.
+  where `action` is lowercase (`pair`, `pending`, or `respond`) and `deviceId` is lowercase (`""` for `pair`).
+- Mobile clients **MUST** check `response.clientNonce == sentClientNonce` and verify `serverSignatureBase64` against the pinned `serverSignPubKeyB64` before displaying or acting on any response. This prevents a compromised Relay from forging, modifying, or replaying older signed responses.
 
 ### 2.3 End-to-End Encrypted Challenge Details (ECIES-P256-HKDF-AES256GCM)
+- Plaintext challenge details are **strictly forbidden** in Relay mode. Pairing through the Relay requires a valid NIST P-256 `encryptionPublicKeySpkiB64`, and mobile clients must reject any challenge missing `encryptedDetails`.
 - Key agreement: `Z = ECDH_P256_RawX(ephemeralPrivateKey, phoneEncryptionPublicKey)` (32 bytes, raw big-endian X coordinate).
 - KDF: `AES_KEY = HKDF-SHA256(ikm = Z, salt = empty (32 zero bytes per RFC 5869), info = UTF8("DomainGate-ECIES-v2|") || epkSpkiDer || recipientSpkiDer, length = 32)`.
 - AEAD: `AES-256-GCM(key = AES_KEY, nonce = 12 random bytes, plaintext = UTF8(DecryptedChallengeDetails JSON), aad = UTF8(tenantId + "|" + challengeId:N))`.
@@ -40,7 +43,7 @@
   DGv2|{tenantId}|{challengeId:N}|{challengeNonce}|{matchNumber}|{decision}
   ```
   - `decision` ∈ `{ APPROVE, DENY, FRAUD }` (`FRAUD` = user tapped **"This wasn't me"**).
-  - For everyday **One-Tap + Biometric** approvals (`requireNumberMatch == false`), `matchNumber` is empty `""`.
+  - 2-digit number matching (`requireNumberMatch == true`) is **enabled by default** and always enforced for `RemoteDesktop`, remote source IPs, self-service factor changes, and error/miss fallbacks. When explicitly opted out for local `WorkstationUnlock` (`requireNumberMatch == false`), `matchNumber` is empty `""`.
   - Both ASN.1 DER and IEEE P1363 signatures are accepted by the server.
 
 ### 2.5 Pairing QR Format
@@ -51,7 +54,13 @@ JSON fields: `{ v: 2, relayUrl, tenantId, domain, username, pairingCode, serverS
 Fingerprint format: `SHA256:XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (first 16 bytes of `SHA256(serverSignPubKeySpkiDer)`).
 
 ## 3. Relay Endpoints (Single-Tenant per Deployment)
-- `GET /health` — Relay status & count of connected HA Auth Server nodes.
-- `GET /v1/connect` — Outbound WebSocket from `DomainGate.Server` (supports multiple concurrent HA server nodes).
+- `GET /health` — Minimal unauthenticated liveness check (`{"status":"healthy"}`; omits tenant ID and device counts).
+- `GET /internal/status` — Loopback-only (`127.0.0.1` / `::1`) operator diagnostics (tenant, connected server count, push provider, uptime).
+- `GET /v1/connect` — Outbound WebSocket from `DomainGate.Server` (supports multiple concurrent HA server nodes and multiple allowed public keys via `Relay:AllowedServerPublicKeyPems`).
 - `POST /v1/t/{tenantId}/rpc` — Opaque phone RPC (`pair` | `pending` | `respond`), forwarded over a live WebSocket with a 10s timeout.
 - `POST /v1/t/{tenantId}/push-token` — Registers/rotates the phone's FCM/APNs token keyed by `deviceRoutingId` + `routingSecret`.
+
+## 4. Key Storage & Rotation Plan
+- **HA Key Sharing:** Both `relay-client` and `server-signing` P-256 private keys are stored in the shared DomainGate database (`RelayIdentityKeys` table) encrypted with the cluster's AES-256-GCM master key (`HaMasterKeyBase64` / `master.key.dpapi`), ensuring every HA Auth Server node presents the identical Relay auth key and Server Signing Key.
+- **Relay Auth Key Rotation (Supported Now):** Add the new `relay-client` public key to `Relay:AllowedServerPublicKeyPems` on `DomainGate.Relay`, rotate the key on the Auth Server cluster, then remove the old key.
+- **Server Signing Key Hand-Over (Planned):** Future key rotation without re-pairing phones will deliver a signed hand-over envelope (`DGv2|KEYROT|{tenantId}|{oldKeyFp}|{newKeySpkiB64}|{notAfterUtc}`) signed by the old pinned `server-signing` key alongside a proof-of-possession signature from the new key. Mobile clients verify both signatures before updating their pinned key.

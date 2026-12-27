@@ -46,7 +46,7 @@ public static class AdminRoutes
         bool AllowLoginScreenEnrollment = false,
         int TrustedMachineWindowMinutes = 0,
         bool TrustedWindowIncludeLogon = false,
-        bool RequirePushNumberMatching = false);
+        bool RequirePushNumberMatching = true);
     public sealed record IssueLoginInviteRequest(int TtlHours = 24);
     public sealed record IssuePushPairingCodeRequest(int ValidMinutes = 15);
     public sealed record TemporaryBypassRequest(int DurationMinutes = 30, int? MaxUses = 1, string Reason = "");

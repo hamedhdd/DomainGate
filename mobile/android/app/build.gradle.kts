@@ -5,7 +5,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-// Per-customer white-label override: ./gradlew assembleRelease -PappId=com.customer.authenticator
+// Apply Google Services plugin automatically whenever a customer/environment google-services.json is placed
+// in mobile/android/app/google-services.json (kept out of Git so every deployment uses its own Firebase project).
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
+// Per-customer white-label override: gradle :app:assembleRelease -PappId=com.customer.authenticator
 val customAppId = (project.findProperty("appId") as String?) ?: "com.domaingate.authenticator"
 
 android {
@@ -16,8 +22,8 @@ android {
         applicationId = customAppId
         minSdk = 26
         targetSdk = 35
-        versionCode = 240
-        versionName = "2.4.0"
+        versionCode = 241
+        versionName = "2.4.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -62,7 +68,12 @@ dependencies {
     // Hardware-backed BiometricPrompt CryptoObject authentication
     implementation("androidx.biometric:biometric:1.1.0")
 
-    // HTTPS networking & Kotlinx Serialization (zero telemetry/analytics SDKs)
+    // Firebase Cloud Messaging ONLY (strictly no Firebase Analytics / Crashlytics SDKs)
+    implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
+    implementation("com.google.firebase:firebase-messaging-ktx")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
+
+    // HTTPS networking & Kotlinx Serialization
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

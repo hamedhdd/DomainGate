@@ -39,7 +39,8 @@ data class RelayRpcRequest(
     val deviceId: String? = null,
     val bearerToken: String? = null,
     val clientIp: String? = null,
-    val bodyJson: String
+    val bodyJson: String,
+    val clientNonce: String
 )
 
 @Serializable
@@ -47,6 +48,7 @@ data class RelayRpcResponse(
     val statusCode: Int,
     val bodyJson: String,
     val serverSignatureBase64: String? = null,
+    val clientNonce: String? = null,
     val requestId: String? = null
 )
 
@@ -90,18 +92,20 @@ data class DecryptedChallengeDetails(
     val clientIp: String,
     val scenario: String,
     val isSelfService: Boolean = false,
-    val requireNumberMatch: Boolean = false,
+    val requireNumberMatch: Boolean = true,
     val challengeNonce: String,
     val createdAtUtc: String,
     val expiresAtUtc: String
 )
 
+/**
+ * Strictly requires ECIES-encrypted challenge details; plaintext payloads are forbidden in Relay mode.
+ */
 @Serializable
 data class RelayPendingChallengeItem(
     val challengeId: String,
     val expiresAtUtc: String,
-    val encryptedDetails: EncryptedChallengeEnvelope? = null,
-    val plaintextDetails: DecryptedChallengeDetails? = null
+    val encryptedDetails: EncryptedChallengeEnvelope
 )
 
 @Serializable
@@ -139,13 +143,7 @@ data class RegisterPushTokenRequest(
 
 @Serializable
 data class RelayHealthResponse(
-    val status: String,
-    val service: String = "DomainGate.Relay",
-    val tenantId: String = "",
-    val connectedServers: Int = 0,
-    val registeredDevices: Int = 0,
-    val pushProvider: String = "",
-    val uptimeSeconds: Long = 0
+    val status: String
 )
 
 data class PendingChallengeUi(

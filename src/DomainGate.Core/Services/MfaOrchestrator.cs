@@ -298,10 +298,10 @@ public sealed class MfaOrchestrator
             stale.ResolvedAtUtc = now;
         }
 
-        // Everyday logins default to One-Tap Approve + Biometric (requireMatch=false).
-        // Self-service factor changes and policies with RequirePushNumberMatching=true enforce 2-digit matching.
+        // Safe-by-default anti-MFA-fatigue: require 2-digit number matching unless explicitly opted out
+        // for local console unlock (RemoteDesktop, remote IPs, self-service, and fallback errors always require matching).
         bool requireMatch = request.ForceNumberMatch
-            ?? (request.IsSelfService || (_policyEngine is not null && await _policyEngine.ShouldRequirePushNumberMatchingAsync(domain, username, ct)));
+            ?? (request.IsSelfService || _policyEngine is null || await _policyEngine.ShouldRequirePushNumberMatchingAsync(domain, username, request.Scenario, request.ClientIp, ct));
 
         string matchNumber = requireMatch ? RandomNumberGenerator.GetInt32(10, 100).ToString() : string.Empty;
         string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -333,14 +333,23 @@ public sealed class MfaOrchestrator
 
         if (_pushWakeupNotifier is not null)
         {
-            try
+            var activeDevices = user.PushDevices.Where(d => d.IsActive).ToList();
+            if (activeDevices.Count > 0)
             {
-                var activeDevices = user.PushDevices.Where(d => d.IsActive).ToList();
-                await _pushWakeupNotifier.NotifyChallengeCreatedAsync(challenge, activeDevices, ct);
-            }
-            catch
-            {
-                // Wake-up delivery is best-effort; mobile pull-to-refresh / foreground polling remains available.
+                // Bounded 2-second non-blocking wakeup dispatch so a stalled Relay connection never delays the Windows logon tile.
+                var notifier = _pushWakeupNotifier;
+                _ = Task.Run(async () =>
+                {
+                    using var wakeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    try
+                    {
+                        await notifier.NotifyChallengeCreatedAsync(challenge, activeDevices, wakeCts.Token);
+                    }
+                    catch
+                    {
+                        // Wake-up delivery is best-effort; mobile pull-to-refresh / foreground polling remains available.
+                    }
+                });
             }
         }
 
@@ -487,8 +496,10 @@ public sealed class MfaOrchestrator
 
             if (request.FraudReported)
             {
-                // Anti-MFA-fatigue: immediately cool down push initiation for 5 minutes and raise SIEM fraud alert.
-                challenge.User.LockoutUntilUtc = now.AddMinutes(5);
+                // Anti-MFA-fatigue: apply at least a 5-minute cooldown without ever shortening an existing longer lockout.
+                var cooldownUntil = now.AddMinutes(5);
+                if (!challenge.User.LockoutUntilUtc.HasValue || challenge.User.LockoutUntilUtc.Value < cooldownUntil)
+                    challenge.User.LockoutUntilUtc = cooldownUntil;
                 await _pushChallenges.SaveChangesAsync(ct);
                 await _audit.WriteAsync(new AuditEventEntry(
                     request.CorrelationId, "SecurityAlert_PushFraudReported", "FraudReported", challenge.User.Domain, challenge.User.SamAccountName,
@@ -504,7 +515,9 @@ public sealed class MfaOrchestrator
                 $"push-deny:{challenge.User.Domain}\\{challenge.User.SamAccountName}", 2, TimeSpan.FromMinutes(10), ct);
             if (!denyBurst.Allowed)
             {
-                challenge.User.LockoutUntilUtc = now.AddMinutes(5);
+                var cooldownUntil = now.AddMinutes(5);
+                if (!challenge.User.LockoutUntilUtc.HasValue || challenge.User.LockoutUntilUtc.Value < cooldownUntil)
+                    challenge.User.LockoutUntilUtc = cooldownUntil;
                 await _pushChallenges.SaveChangesAsync(ct);
                 await _audit.WriteAsync(new AuditEventEntry(
                     request.CorrelationId, "SecurityAlert_PushFatigueDetected", "DeniedRepeatedly", challenge.User.Domain, challenge.User.SamAccountName,

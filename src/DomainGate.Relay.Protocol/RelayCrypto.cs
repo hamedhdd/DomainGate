@@ -41,12 +41,35 @@ public static class RelayCrypto
 
     /// <summary>
     /// Canonical string signed by DomainGate.Server's Server Signing P-256 key on every
-    /// RPC response sent through the Relay to mobile apps.
+    /// RPC response sent through the Relay to mobile apps. Binds the phone's fresh random
+    /// clientNonce, action, and deviceId so a malicious Relay cannot replay an older signed reply.
+    /// Format: DGv2|RES|{tenantId}|{clientNonce}|{action}|{deviceId}|{statusCode}|{sha256Hex(bodyJson)}
     /// </summary>
-    public static string BuildServerResponseCanonical(string tenantId, string requestId, int statusCode, string bodyJson)
+    public static string BuildServerResponseCanonical(
+        string tenantId,
+        string clientNonce,
+        string action,
+        string? deviceId,
+        int statusCode,
+        string bodyJson)
     {
         string bodyHash = ComputeSha256Hex(bodyJson ?? string.Empty);
-        return $"DGv2|RES|{tenantId.Trim()}|{requestId.Trim()}|{statusCode}|{bodyHash}";
+        return $"DGv2|RES|{tenantId.Trim()}|{clientNonce.Trim()}|{action.Trim().ToLowerInvariant()}|{(deviceId ?? string.Empty).Trim().ToLowerInvariant()}|{statusCode}|{bodyHash}";
+    }
+
+    public static bool IsValidClientNonce(string? clientNonce)
+    {
+        if (string.IsNullOrWhiteSpace(clientNonce))
+            return false;
+        string trimmed = clientNonce.Trim();
+        if (trimmed.Length is < 16 or > 128)
+            return false;
+        foreach (char c in trimmed)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_'))
+                return false;
+        }
+        return true;
     }
 
     public static string ComputeSha256Hex(string utf8Text) =>

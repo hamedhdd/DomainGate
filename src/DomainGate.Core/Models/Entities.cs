@@ -191,10 +191,11 @@ public sealed class DomainPolicyRule
     /// </summary>
     public bool TrustedWindowIncludeLogon { get; set; }
     /// <summary>
-    /// When true, push notifications require typing a 2-digit number shown on the Windows screen.
-    /// When false (default), mobile users approve with One-Tap + hardware biometric verification.
+    /// When true (default, recommended), push notifications require typing a 2-digit number shown
+    /// on the Windows screen to defend against MFA fatigue. Unchecking allows one-tap + biometric
+    /// approval ONLY on local console workstation unlock (RemoteDesktop and remote IPs always require matching).
     /// </summary>
-    public bool RequirePushNumberMatching { get; set; }
+    public bool RequirePushNumberMatching { get; set; } = true;
     public bool BypassBreakGlass { get; set; } = true;
     public FailBehavior FailBehavior { get; set; } = FailBehavior.FailClosed;
     public bool IsEnabled { get; set; } = true;
@@ -312,4 +313,20 @@ public sealed class UserMachineLockout
     public string MachineName { get; set; } = string.Empty;
     public int LockoutCount { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>
+/// Persists DomainGate.Server's cluster-shared P-256 relay identity keys ("relay-client" and
+/// "server-signing") in the database, encrypted at rest using ISecretProtector (HaMasterKeyBase64
+/// / master.key.dpapi) so multi-node HA clusters share identical Relay auth and pinned signing keys.
+/// </summary>
+public sealed class RelayIdentityKey
+{
+    public string KeyName { get; set; } = string.Empty; // "relay-client" | "server-signing"
+    public string EncryptedPkcs8Base64 { get; set; } = string.Empty;
+    public string NonceBase64 { get; set; } = string.Empty;
+    public string TagBase64 { get; set; } = string.Empty;
+    public int KeyVersion { get; set; } = 1;
+    public string PublicKeySpkiPem { get; set; } = string.Empty;
+    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }

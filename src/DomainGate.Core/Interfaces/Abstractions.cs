@@ -152,6 +152,11 @@ public interface IPolicyEngine
         string username,
         CancellationToken ct = default)
         => Task.FromResult(false);
+    Task<bool> IsPrivilegedAccountAsync(
+        string domain,
+        string username,
+        CancellationToken ct = default)
+        => Task.FromResult(false);
 }
 
 public interface IRateLimiter

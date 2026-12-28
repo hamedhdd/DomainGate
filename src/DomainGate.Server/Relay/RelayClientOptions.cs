@@ -75,6 +75,14 @@ public sealed class RelayClientOptions
         return Uri.TryCreate(origin, UriKind.Absolute, out var uri) ? uri.Host.ToLowerInvariant() : string.Empty;
     }
 
+    /// <summary>
+    /// True ONLY when <see cref="PwaOrigin"/> is explicitly configured and its hostname differs from <see cref="Url"/>.
+    /// Required before privileged / Tier-0 AD accounts may ever use web-app authenticators.
+    /// </summary>
+    public bool IsPwaHostedSeparately =>
+        DomainGate.Infrastructure.InfrastructureServiceCollectionExtensions.IsSeparatePwaOrigin(
+            Url, PwaOrigin, AllowInsecureHttpForDevelopment);
+
     public Uri BuildWebSocketConnectUri()
     {
         string raw = NormalizedHttpBaseUrl;

@@ -6,7 +6,7 @@
   const Store = window.DGStore;
 
   const state = {
-    config: { tenantId: 'default', vapidPublicKey: '', version: '2.8.0', relayApiBaseUrl: '' },
+    config: { tenantId: 'default', vapidPublicKey: '', version: '2.9.0', relayApiBaseUrl: '' },
     accounts: [],
     activeTab: 'accounts',
     mode: 'install-gate', // install-gate | biometric-gate | main | pair | approval | result
@@ -393,8 +393,16 @@
       {},
       pinnedSpki
     );
+    if (rpcResp.statusCode === 401 && acct.approvalStatus === 'Pending') {
+      return [];
+    }
     if (rpcResp.statusCode !== 200) {
       throw new Error(`Unable to fetch sign-in requests (HTTP ${rpcResp.statusCode}).`);
+    }
+    if (acct.approvalStatus === 'Pending') {
+      acct.approvalStatus = 'Approved';
+      await Store.upsertAccount(acct);
+      renderAccounts();
     }
     const pending = JSON.parse(rpcResp.bodyJson);
     const results = [];
@@ -615,9 +623,12 @@
       userSpan.textContent = acct.userDisplay;
 
       const hasWebAuthnKey = acct.webAuthnCredentialIdBytes instanceof Uint8Array && acct.webAuthnCredentialIdBytes.length > 0;
+      const isPendingApproval = String(acct.approvalStatus || '').toLowerCase() === 'pending';
       const badge = document.createElement('span');
       badge.className = 'tag-muted';
-      badge.textContent = hasWebAuthnKey ? 'WebAuthn hardware' : 'Re-pair required';
+      badge.textContent = isPendingApproval
+        ? 'Pending approval'
+        : (hasWebAuthnKey ? 'WebAuthn hardware' : 'Re-pair required');
 
       head.appendChild(userSpan);
       head.appendChild(badge);
@@ -628,7 +639,9 @@
 
       const fpLine = document.createElement('p');
       fpLine.className = 'account-fp mono';
-      fpLine.textContent = `Pinned key: ${acct.serverKeyFingerprint}`;
+      fpLine.textContent = isPendingApproval && acct.signingKeyFingerprint
+        ? `Your key fingerprint: ${acct.signingKeyFingerprint}`
+        : `Pinned key: ${acct.serverKeyFingerprint}`;
 
       const foot = document.createElement('div');
       foot.className = 'account-foot';
@@ -636,9 +649,13 @@
       const status = document.createElement('span');
       status.className = 'status-inline';
       const dot = document.createElement('span');
-      dot.className = state.webPushSubscribed ? 'status-dot dot-ok' : 'status-dot dot-warn';
+      dot.className = isPendingApproval
+        ? 'status-dot dot-warn'
+        : (state.webPushSubscribed ? 'status-dot dot-ok' : 'status-dot dot-warn');
       const statusText = document.createElement('span');
-      statusText.textContent = state.webPushSubscribed ? 'Web Push ready' : 'Foreground polling';
+      statusText.textContent = isPendingApproval
+        ? 'Waiting for administrator approval'
+        : (state.webPushSubscribed ? 'Web Push ready' : 'Foreground polling');
       status.appendChild(dot);
       status.appendChild(statusText);
 
@@ -953,6 +970,8 @@
         routingSecret: pairData.routingSecret,
         serverSignPubKeyB64: pairData.serverSignPubKeyB64,
         serverKeyFingerprint: pairData.serverKeyFingerprint,
+        signingKeyFingerprint: pairData.registeredSigningKeyFingerprint || localSignFp || '',
+        approvalStatus: pairData.approvalStatus || 'Approved',
         devicePlatform: 'pwa',
         webAuthnCredentialId,
         webAuthnCredentialIdBytes,
@@ -970,12 +989,19 @@
       const pushOk = await registerWebPushForAccounts(true);
       renderAccounts();
       setMode('main');
-      showAccountsBanner(
-        pushOk
-          ? `Paired ${accountRecord.userDisplay} — Web Push notifications active.`
-          : `Paired ${accountRecord.userDisplay}. Enable Web Push notifications to receive lock-screen alerts.`,
-        false
-      );
+      if (String(accountRecord.approvalStatus).toLowerCase() === 'pending') {
+        showAccountsBanner(
+          `Waiting for administrator approval. Compare your signing-key fingerprint (${accountRecord.signingKeyFingerprint}) with a second SuperAdmin.`,
+          false
+        );
+      } else {
+        showAccountsBanner(
+          pushOk
+            ? `Paired ${accountRecord.userDisplay} — Web Push notifications active.`
+            : `Paired ${accountRecord.userDisplay}. Enable Web Push notifications to receive lock-screen alerts.`,
+          false
+        );
+      }
     } catch (err) {
       $('pairSubmitError').textContent = err.message || 'Pairing failed.';
       $('pairSubmitError').classList.remove('hidden');
@@ -1412,7 +1438,7 @@
       const cfgResp = await fetch(cfgPath, { cache: 'no-store' });
       if (cfgResp.ok) {
         state.config = await cfgResp.json();
-        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.8.0'}`;
+        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.9.0'}`;
       }
     } catch {}
 

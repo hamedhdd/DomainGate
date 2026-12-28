@@ -535,7 +535,64 @@
       if (authOkBar) authOkBar.style.width = `${authOkPct}%`;
       if (authFailBar) authFailBar.style.width = `${authFailPct}%`;
       const pendingMach = document.getElementById('metricPendingMachines');
-      if (pendingMach) pendingMach.textContent = `${m.pendingMachineApprovals ?? 0} pending approvals`;
+      if (pendingMach) {
+        const totalPending = Number(m.pendingMachineApprovals ?? 0) + Number(m.pendingPushDeviceApprovals ?? 0);
+        pendingMach.textContent = `${totalPending} pending approvals`;
+      }
+
+      const pendingPwaPanel = document.getElementById('pendingPwaApprovalsPanel');
+      const pendingPwaBody = document.getElementById('overviewPendingPwaBody');
+      const pendingPwas = data.pendingPushDeviceApprovals || [];
+      if (pendingPwaPanel && pendingPwaBody) {
+        clearChildren(pendingPwaBody);
+        pendingPwaPanel.classList.toggle('hidden', pendingPwas.length === 0);
+        for (const dev of pendingPwas) {
+          const tr = el('tr');
+          tr.appendChild(el('td', 'mono', dev.account));
+          tr.appendChild(el('td', '', dev.deviceName));
+          tr.appendChild(el('td', 'mono', dev.signingKeyFingerprint || '-'));
+          tr.appendChild(el('td', 'mono', formatUtc(dev.createdAtUtc)));
+          const tdAct = el('td');
+          const wrap = el('div', 'row-actions');
+          const btnApp = applyRoleGate(el('button', 'btn btn-sm btn-primary', 'Approve'), 'SuperAdmin');
+          btnApp.type = 'button';
+          btnApp.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `Approve privileged web-app device for ${dev.account}`,
+              description: `Call ${dev.account} out-of-band and verify their phone displays this exact signing-key fingerprint before approving:\n\n${dev.signingKeyFingerprint || '-'}\n\nSelf-approval is blocked by policy.`,
+              confirmLabel: 'Approve device',
+              danger: false
+            });
+            if (!c) return;
+            try {
+              await apiFetch(`/api/v1/admin/push-devices/${dev.id}/approve`, { method: 'POST', body: JSON.stringify({}) });
+              showBanner(`Approved privileged web-app device "${dev.deviceName}" for ${dev.account}.`, false);
+              await Promise.all([loadDashboard(), loadUsers()]);
+            } catch (err) { showBanner(err.message, true); }
+          });
+          const btnRej = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Reject'), 'SuperAdmin');
+          btnRej.type = 'button';
+          btnRej.addEventListener('click', async () => {
+            const c = await openConfirmModal({
+              title: `Reject privileged web-app device for ${dev.account}`,
+              description: `Reject pending device "${dev.deviceName}" (${dev.signingKeyFingerprint || '-'})?`,
+              confirmLabel: 'Reject device',
+              danger: true
+            });
+            if (!c) return;
+            try {
+              await apiFetch(`/api/v1/admin/push-devices/${dev.id}/reject`, { method: 'POST', body: JSON.stringify({}) });
+              showBanner(`Rejected pending web-app device "${dev.deviceName}" for ${dev.account}.`, false);
+              await Promise.all([loadDashboard(), loadUsers()]);
+            } catch (err) { showBanner(err.message, true); }
+          });
+          wrap.appendChild(btnApp);
+          wrap.appendChild(btnRej);
+          tdAct.appendChild(wrap);
+          tr.appendChild(tdAct);
+          pendingPwaBody.appendChild(tr);
+        }
+      }
 
       const silentBody = document.getElementById('overviewSilentMachinesBody');
       if (silentBody) {
@@ -892,27 +949,74 @@
       const titleLine = el('div', 'row-actions');
       titleLine.appendChild(el('span', '', `Push device: ${d.deviceName}`));
       const isPwa = String(d.platform || '').toLowerCase() === 'pwa';
+      const isPending = String(d.approvalStatus || '').toLowerCase() === 'pending';
       titleLine.appendChild(el('span', isPwa ? 'tag tag-warn' : 'tag tag-ok', isPwa ? 'Web App (WebAuthn)' : 'Native Android'));
+      if (isPending) {
+        titleLine.appendChild(el('span', 'tag tag-warn', 'Pending admin approval'));
+      }
       info.appendChild(titleLine);
-      info.appendChild(el('div', 'stat-meta mono', `Last seen ${formatUtc(d.lastSeenAtUtc)}`));
+      if (d.signingKeyFingerprint && d.signingKeyFingerprint !== '-') {
+        info.appendChild(el('div', 'stat-meta mono', `Key: ${d.signingKeyFingerprint}`));
+      }
+      info.appendChild(el('div', 'stat-meta mono', isPending ? `Requested ${formatUtc(d.createdAtUtc)}` : `Last seen ${formatUtc(d.lastSeenAtUtc)}`));
       row.appendChild(info);
-      const btnRev = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Revoke'), 'SuperAdmin');
-      btnRev.type = 'button';
-      btnRev.addEventListener('click', async () => {
-        const c = await openConfirmModal({
-          title: `Remove push device for ${fullAccount}`,
-          description: `Revoke "${d.deviceName}"? Push approvals from this phone will be rejected immediately.`,
-          confirmLabel: 'Remove device',
-          danger: true
+
+      const actWrap = el('div', 'row-actions');
+      if (isPending) {
+        const btnApp = applyRoleGate(el('button', 'btn btn-sm btn-primary', 'Approve'), 'SuperAdmin');
+        btnApp.type = 'button';
+        btnApp.addEventListener('click', async () => {
+          const c = await openConfirmModal({
+            title: `Approve privileged web-app device for ${fullAccount}`,
+            description: `Compare this signing-key fingerprint with ${fullAccount} out-of-band before approving:\n\n${d.signingKeyFingerprint || '-'}\n\nSelf-approval is blocked.`,
+            confirmLabel: 'Approve device',
+            danger: false
+          });
+          if (!c) return;
+          try {
+            await apiFetch(`/api/v1/admin/push-devices/${d.id}/approve`, { method: 'POST', body: JSON.stringify({}) });
+            showBanner(`Approved push device "${d.deviceName}" for ${fullAccount}`, false);
+            await Promise.all([loadDashboard(), loadUsers(), openUserDrawer(u.id)]);
+          } catch (err) { showBanner(err.message, true); }
         });
-        if (!c) return;
-        try {
-          await apiFetch(`/api/v1/admin/users/${u.id}/push-devices/${d.id}`, { method: 'DELETE' });
-          showBanner(`Removed push device "${d.deviceName}" for ${fullAccount}`, false);
-          await Promise.all([loadUsers(), openUserDrawer(u.id)]);
-        } catch (err) { showBanner(err.message, true); }
-      });
-      row.appendChild(btnRev);
+        const btnRej = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Reject'), 'SuperAdmin');
+        btnRej.type = 'button';
+        btnRej.addEventListener('click', async () => {
+          const c = await openConfirmModal({
+            title: `Reject pending web-app device for ${fullAccount}`,
+            description: `Reject "${d.deviceName}" (${d.signingKeyFingerprint || '-'})?`,
+            confirmLabel: 'Reject device',
+            danger: true
+          });
+          if (!c) return;
+          try {
+            await apiFetch(`/api/v1/admin/push-devices/${d.id}/reject`, { method: 'POST', body: JSON.stringify({}) });
+            showBanner(`Rejected pending push device "${d.deviceName}" for ${fullAccount}`, false);
+            await Promise.all([loadDashboard(), loadUsers(), openUserDrawer(u.id)]);
+          } catch (err) { showBanner(err.message, true); }
+        });
+        actWrap.appendChild(btnApp);
+        actWrap.appendChild(btnRej);
+      } else {
+        const btnRev = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Revoke'), 'SuperAdmin');
+        btnRev.type = 'button';
+        btnRev.addEventListener('click', async () => {
+          const c = await openConfirmModal({
+            title: `Remove push device for ${fullAccount}`,
+            description: `Revoke "${d.deviceName}"? Push approvals from this phone will be rejected immediately.`,
+            confirmLabel: 'Remove device',
+            danger: true
+          });
+          if (!c) return;
+          try {
+            await apiFetch(`/api/v1/admin/users/${u.id}/push-devices/${d.id}`, { method: 'DELETE' });
+            showBanner(`Removed push device "${d.deviceName}" for ${fullAccount}`, false);
+            await Promise.all([loadUsers(), openUserDrawer(u.id)]);
+          } catch (err) { showBanner(err.message, true); }
+        });
+        actWrap.appendChild(btnRev);
+      }
+      row.appendChild(actWrap);
       secFactors.appendChild(row);
     }
     els.drawerBody.appendChild(secFactors);
@@ -1265,6 +1369,7 @@
     document.getElementById('polLoginEnroll').checked = !!p.allowLoginScreenEnrollment;
     document.getElementById('polRequirePushNumberMatch').checked = !!p.requirePushNumberMatching;
     document.getElementById('polAllowWebAppAuth').checked = !!p.allowWebAppAuthenticators;
+    document.getElementById('polAllowPrivilegedWebAppAuth').checked = !!p.allowPrivilegedWebAppAuthenticators;
     document.getElementById('polEnabled').checked = !!p.isEnabled;
     document.getElementById('polName').focus();
   }
@@ -1290,6 +1395,7 @@
     document.getElementById('polLoginEnroll').checked = false;
     document.getElementById('polRequirePushNumberMatch').checked = true;
     document.getElementById('polAllowWebAppAuth').checked = false;
+    document.getElementById('polAllowPrivilegedWebAppAuth').checked = false;
     document.getElementById('polEnabled').checked = true;
   }
 
@@ -1309,6 +1415,7 @@
       trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
       requirePushNumberMatching: !!p.requirePushNumberMatching,
       allowWebAppAuthenticators: !!p.allowWebAppAuthenticators,
+      allowPrivilegedWebAppAuthenticators: !!p.allowPrivilegedWebAppAuthenticators,
       bypassBreakGlass: p.bypassBreakGlass,
       failBehavior: p.failBehavior,
       isEnabled: p.isEnabled
@@ -1339,7 +1446,10 @@
         tr.appendChild(tdQr);
 
         const tdWeb = el('td');
-        tdWeb.appendChild(el('span', p.allowWebAppAuthenticators ? 'tag tag-warn' : 'tag', p.allowWebAppAuthenticators ? 'Allowed' : 'Off'));
+        const webLabel = !p.allowWebAppAuthenticators
+          ? 'Off'
+          : (p.allowPrivilegedWebAppAuthenticators ? 'Standard + Privileged' : 'Standard');
+        tdWeb.appendChild(el('span', p.allowWebAppAuthenticators ? 'tag tag-warn' : 'tag', webLabel));
         tr.appendChild(tdWeb);
 
         tr.appendChild(el('td', 'mono', p.trustedMachineWindowMinutes > 0 ? `${p.trustedMachineWindowMinutes}m${p.trustedWindowIncludeLogon ? ' (+Logon)' : ' (RDP/Unlock)'}` : 'Off'));
@@ -1946,6 +2056,7 @@
         trustedWindowIncludeLogon: document.getElementById('polTrustedLogon').checked,
         requirePushNumberMatching: document.getElementById('polRequirePushNumberMatch').checked,
         allowWebAppAuthenticators: document.getElementById('polAllowWebAppAuth').checked,
+        allowPrivilegedWebAppAuthenticators: document.getElementById('polAllowPrivilegedWebAppAuth').checked,
         bypassBreakGlass: document.getElementById('polBypassBreakGlass').checked,
         failBehavior: document.getElementById('polFailBehavior').value || 'FailClosed',
         isEnabled: document.getElementById('polEnabled').checked

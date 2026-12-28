@@ -22,6 +22,7 @@ public sealed class PolicyEngine : IPolicyEngine
     private readonly IDomainCanonicalizer _domainCanonicalizer;
     private readonly ITrustedMachineSessionRepository? _trustedSessions;
     private readonly IReadOnlyCollection<string>? _extraPrivilegedGroups;
+    private readonly DomainGateSecurityOptions _securityOptions;
 
     public PolicyEngine(
         IUserRepository users,
@@ -30,7 +31,8 @@ public sealed class PolicyEngine : IPolicyEngine
         IAuditLogger audit,
         IDomainCanonicalizer? domainCanonicalizer = null,
         ITrustedMachineSessionRepository? trustedSessions = null,
-        IReadOnlyCollection<string>? extraPrivilegedGroups = null)
+        IReadOnlyCollection<string>? extraPrivilegedGroups = null,
+        DomainGateSecurityOptions? securityOptions = null)
     {
         _users = users;
         _policies = policies;
@@ -39,6 +41,7 @@ public sealed class PolicyEngine : IPolicyEngine
         _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
         _trustedSessions = trustedSessions;
         _extraPrivilegedGroups = extraPrivilegedGroups;
+        _securityOptions = securityOptions ?? new DomainGateSecurityOptions();
     }
 
     public async Task<int> GetTrustedMachineWindowMinutesAsync(string domain, string username, CancellationToken ct = default)
@@ -86,6 +89,10 @@ public sealed class PolicyEngine : IPolicyEngine
             if (adUser is null || !adUser.IsEnabled)
                 return true;
 
+            // Privileged / Tier-0 accounts NEVER match the one-tap opt-out; number matching is always enforced.
+            if (!adUser.TokenGroupsResolved || PrivilegedAccountEvaluator.IsPrivileged(adUser, _extraPrivilegedGroups))
+                return true;
+
             var rules = await _policies.ListEnabledOrderedAsync(ct);
             var matched = FindMatchingRule(rules, adUser);
             return matched is null || matched.RequirePushNumberMatching;
@@ -93,6 +100,30 @@ public sealed class PolicyEngine : IPolicyEngine
         catch
         {
             // Never weaken MFA on directory lookup errors; fail-safe to number matching.
+            return true;
+        }
+    }
+
+    public async Task<bool> IsPrivilegedAccountAsync(
+        string domain,
+        string username,
+        CancellationToken ct = default)
+    {
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normUser = LogSanitizer.NormalizeUsername(username);
+        if (string.IsNullOrWhiteSpace(normDomain) || string.IsNullOrWhiteSpace(normUser))
+            return true;
+
+        try
+        {
+            var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
+            if (adUser is null || !adUser.TokenGroupsResolved)
+                return true;
+
+            return PrivilegedAccountEvaluator.IsPrivileged(adUser, _extraPrivilegedGroups);
+        }
+        catch
+        {
             return true;
         }
     }
@@ -113,14 +144,17 @@ public sealed class PolicyEngine : IPolicyEngine
             if (adUser is null || !adUser.IsEnabled || !adUser.TokenGroupsResolved)
                 return false;
 
-            // SECURITY: Privileged / Tier-0 AD accounts (Domain Admins, Enterprise Admins, adminCount=1,
-            // mapped Admin Console groups, ExtraPrivilegedGroups) are ALWAYS excluded from web-app authenticators.
-            if (PrivilegedAccountEvaluator.IsPrivileged(adUser, _extraPrivilegedGroups))
-                return false;
-
             var rules = await _policies.ListEnabledOrderedAsync(ct);
             var matched = FindMatchingRule(rules, adUser);
-            return matched is not null && matched.AllowWebAppAuthenticators;
+            if (matched is null || !matched.AllowWebAppAuthenticators)
+                return false;
+
+            if (PrivilegedAccountEvaluator.IsPrivileged(adUser, _extraPrivilegedGroups))
+                return _securityOptions.AllowPrivilegedWebAppAuthenticators
+                    && matched.AllowPrivilegedWebAppAuthenticators
+                    && _securityOptions.PwaHostedSeparately;
+
+            return true;
         }
         catch
         {

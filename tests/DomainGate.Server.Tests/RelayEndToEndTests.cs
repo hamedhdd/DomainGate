@@ -1635,6 +1635,270 @@ public sealed class RelayEndToEndTests
         try { Directory.Delete(tempDir, recursive: true); } catch { }
     }
 
+    [Fact]
+    public async Task PrivilegedWebAppAuthenticators_RequiresBothSwitchesAndSeparateHost_PendingApproval_SiemAudit_AndImmediate403OnDisable()
+    {
+        // Separate-host check unit assertions
+        Assert.False(DomainGate.Infrastructure.InfrastructureServiceCollectionExtensions.IsSeparatePwaOrigin("https://relay.corp.example", null));
+        Assert.False(DomainGate.Infrastructure.InfrastructureServiceCollectionExtensions.IsSeparatePwaOrigin("https://relay.corp.example", "https://relay.corp.example"));
+        Assert.False(DomainGate.Infrastructure.InfrastructureServiceCollectionExtensions.IsSeparatePwaOrigin("https://relay.corp.example:8443", "https://RELAY.CORP.EXAMPLE:9443"));
+        Assert.True(DomainGate.Infrastructure.InfrastructureServiceCollectionExtensions.IsSeparatePwaOrigin("https://relay.corp.example", "https://mfa.corp.example"));
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-priv-pwa-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "dc.db");
+        string tenantId = "corp-priv-pwa";
+        string pwaOrigin = "https://mfa.corp.example";
+        string pwaRpId = "mfa.corp.example";
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+
+        var securityOptions = new DomainGateSecurityOptions
+        {
+            AllowPrivilegedWebAppAuthenticators = false, // Start OFF
+            PwaHostedSeparately = false                  // Start hosted on relay
+        };
+
+        var relayKeys = new RelayKeyStore(tempDir);
+        var adUsers = new Dictionary<string, AdUserInfo>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["domadmin"] = new AdUserInfo("CORP", "domadmin", "domadmin@corp.local", "CN=Domain Admin,CN=Users,DC=corp,DC=local", "Domain Admin",
+                ["CN=Domain Admins,CN=Users,DC=corp,DC=local", "S-1-5-21-100-200-300-512"], IsEnabled: true, TokenGroupsResolved: true, AdminCount: 1)
+        };
+
+        var dcServices = new ServiceCollection();
+        dcServices.AddLogging();
+        dcServices.AddDbContext<DomainGateDbContext>(o => o.UseSqlite($"Data Source={dbPath}"));
+        dcServices.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
+        dcServices.AddSingleton<ITokenHasher>(new HmacTokenHasher(RandomNumberGenerator.GetBytes(32)));
+        dcServices.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
+        dcServices.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
+        dcServices.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
+        dcServices.AddSingleton<IWebAuthnAssertionVerifier, DomainGate.Core.Crypto.WebAuthnAssertionVerifier>();
+        dcServices.AddSingleton<IWebAuthnRegistrationVerifier, DomainGate.Core.Crypto.WebAuthnRegistrationVerifier>();
+        dcServices.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
+        dcServices.AddSingleton<IDomainCanonicalizer>(IdentityDomainCanonicalizer.Instance);
+        dcServices.AddSingleton(securityOptions);
+        dcServices.AddScoped<IConsumedTokenStore, EfConsumedTokenStore>();
+        dcServices.AddScoped<IDecisionTokenService>(sp => new HmacDecisionTokenService(RandomNumberGenerator.GetBytes(32), sp.GetRequiredService<IConsumedTokenStore>()));
+        dcServices.AddScoped<IUserRepository, UserRepository>();
+        dcServices.AddScoped<IPushChallengeRepository, PushChallengeRepository>();
+        dcServices.AddScoped<IMachineRepository, MachineRepository>();
+        dcServices.AddScoped<IPolicyRepository, PolicyRepository>();
+        dcServices.AddScoped<ITrustedMachineSessionRepository, TrustedMachineSessionRepository>();
+        dcServices.AddScoped<IAuditRepository, AuditRepository>();
+        dcServices.AddScoped<IAuditLogger, CompositeAuditLogger>();
+        dcServices.AddScoped<IActiveDirectoryService>(_ => new MapAdService(adUsers));
+        dcServices.AddScoped<IPolicyEngine>(sp => new PolicyEngine(
+            sp.GetRequiredService<IUserRepository>(),
+            sp.GetRequiredService<IPolicyRepository>(),
+            sp.GetRequiredService<IActiveDirectoryService>(),
+            sp.GetRequiredService<IAuditLogger>(),
+            sp.GetRequiredService<IDomainCanonicalizer>(),
+            sp.GetRequiredService<ITrustedMachineSessionRepository>(),
+            null,
+            sp.GetRequiredService<DomainGateSecurityOptions>()));
+        dcServices.AddScoped<MfaOrchestrator>();
+        dcServices.AddScoped<EnrollmentService>();
+        dcServices.AddSingleton(relayKeys);
+        dcServices.AddSingleton(new RelayClientOptions { Url = "https://relay.corp.example", TenantId = tenantId, PwaOrigin = pwaOrigin });
+        dcServices.AddSingleton<RelayRpcDispatcher>();
+
+        await using var dcSp = dcServices.BuildServiceProvider();
+        string pairCode;
+        Guid policyId;
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            await relayKeys.InitializeFromDatabaseAsync(db, scope.ServiceProvider.GetRequiredService<ISecretProtector>());
+
+            var rule = new DomainPolicyRule
+            {
+                Name = "Admins",
+                Priority = 10,
+                TargetAdGroup = "*",
+                RequireForLogon = true,
+                RequireForUnlock = true,
+                RequireForRdp = true,
+                RequirePushNumberMatching = false, // Even if rule opts out, privileged accounts MUST require number matching!
+                AllowWebAppAuthenticators = true,
+                AllowPrivilegedWebAppAuthenticators = false, // Start OFF
+                IsEnabled = true
+            };
+            db.PolicyRules.Add(rule);
+            policyId = rule.Id;
+
+            var domAdmin = new UserAccount { Domain = "CORP", SamAccountName = "domadmin", DisplayName = "Domain Admin" };
+            db.Users.Add(domAdmin);
+            await db.SaveChangesAsync();
+
+            pairCode = (await scope.ServiceProvider.GetRequiredService<EnrollmentService>()
+                .IssuePushPairingCodeAsync(domAdmin.Id, 15, "superadmin")).PairingCode;
+        }
+
+        var dispatcher = dcSp.GetRequiredService<RelayRpcDispatcher>();
+        using var pwaSignKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var pwaEncKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        string pwaSignPem = pwaSignKey.ExportSubjectPublicKeyInfoPem();
+        string pwaEncB64 = Convert.ToBase64String(pwaEncKey.ExportSubjectPublicKeyInfo());
+        byte[] credIdBytes = RandomNumberGenerator.GetBytes(32);
+        string credId = RelayCrypto.Base64UrlEncode(credIdBytes);
+        string normCode = RelayCrypto.NormalizePairingCodeAscii(pairCode);
+        var (attB64, regCdB64) = BuildTestWebAuthnRegistration(
+            pwaSignKey, null, pwaRpId, pwaOrigin, $"DGv2|PAIR|{tenantId}|{normCode}", credIdBytes);
+
+        RelayRpcRequest BuildEncryptedPair(string nonce)
+        {
+            var p = new RelayPairRequest(
+                "CORP", "domadmin", pairCode, "Admin iPhone PWA", pwaSignPem, pwaEncB64,
+                DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin,
+                WebAuthnAttestationObjectBase64: attB64, WebAuthnClientDataJsonBase64: regCdB64);
+            var env = RelayCrypto.EciesEncrypt(
+                relayKeys.ServerPairingEncryptionPublicKeySpkiDer,
+                Encoding.UTF8.GetBytes(JsonSerializer.Serialize(p, RelayJson.Options)),
+                RelayCrypto.BuildPairingRequestAad(tenantId, nonce));
+            return new RelayRpcRequest("pair", null, null, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayEncryptedPairRequest(env), RelayJson.Options), nonce);
+        }
+
+        // TEST 1a: Blocked when config switch is OFF (even if rule + separate host are ON)
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            (await db.PolicyRules.FirstAsync(r => r.Id == policyId)).AllowPrivilegedWebAppAuthenticators = true;
+            await db.SaveChangesAsync();
+        }
+        securityOptions.PwaHostedSeparately = true;
+        securityOptions.AllowPrivilegedWebAppAuthenticators = false;
+        Assert.Equal(403, (await dispatcher.DispatchAsync("p1", BuildEncryptedPair(NewNonce()), CancellationToken.None)).StatusCode);
+
+        // TEST 1b: Blocked when hosted on Relay (PwaHostedSeparately == false), even if both switches are ON
+        securityOptions.AllowPrivilegedWebAppAuthenticators = true;
+        securityOptions.PwaHostedSeparately = false;
+        Assert.Equal(403, (await dispatcher.DispatchAsync("p2", BuildEncryptedPair(NewNonce()), CancellationToken.None)).StatusCode);
+
+        // TEST 1c: Blocked when per-rule flag is OFF, even if config switch + separate host are ON
+        securityOptions.PwaHostedSeparately = true;
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            (await db.PolicyRules.FirstAsync(r => r.Id == policyId)).AllowPrivilegedWebAppAuthenticators = false;
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(403, (await dispatcher.DispatchAsync("p3", BuildEncryptedPair(NewNonce()), CancellationToken.None)).StatusCode);
+
+        // TEST 2: All 3 conditions ON -> pairing succeeds with Pending + IsActive=false (cannot approve until second admin approves!)
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            (await db.PolicyRules.FirstAsync(r => r.Id == policyId)).AllowPrivilegedWebAppAuthenticators = true;
+            await db.SaveChangesAsync();
+        }
+
+        string pairNonce = NewNonce();
+        var pairResp = await dispatcher.DispatchAsync("p4", BuildEncryptedPair(pairNonce), CancellationToken.None);
+        Assert.Equal(200, pairResp.StatusCode);
+        var pairData = JsonSerializer.Deserialize<RelayPairResponse>(pairResp.BodyJson, RelayJson.Options)!;
+        Assert.Equal("Pending", pairData.ApprovalStatus);
+        string expectedSignFp = RelayCrypto.ComputePublicKeyFingerprint(pwaSignKey.ExportSubjectPublicKeyInfo());
+        Assert.Equal(expectedSignFp, pairData.RegisteredSigningKeyFingerprint);
+
+        string deviceBearer = Encoding.UTF8.GetString(RelayCrypto.EciesDecrypt(
+            pwaEncKey,
+            pairData.EncryptedDeviceBearerToken!,
+            RelayCrypto.BuildPairingResponseBearerAad(tenantId, pairData.DeviceId, pairNonce)));
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var dev = await db.PushDevices.AsNoTracking().FirstAsync(d => d.Id == pairData.DeviceId);
+            Assert.False(dev.IsActive);
+            Assert.Equal("Pending", dev.ApprovalStatus);
+            Assert.Equal(expectedSignFp, dev.SigningKeyFingerprint);
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PrivilegedWebAppPendingApproval"));
+
+            // Cannot initiate push while only pending inactive device exists
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            var pendingInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "domadmin", "DC-01", "", LogonScenario.WorkstationUnlock, "corr-pend"));
+            Assert.False(pendingInit.Succeeded);
+        }
+
+        // Pending inactive device cannot fetch pending challenges (401)
+        var pendingFetch = await dispatcher.DispatchAsync("p5",
+            new RelayRpcRequest("pending", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10", "{}", NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(401, pendingFetch.StatusCode);
+
+        // TEST 4: After second admin activates the device -> number matching is FORCED even on local unlock,
+        // approval succeeds with WebAuthn UV=1, and writes SecurityAlert_PrivilegedWebAppApproval!
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var dev = await db.PushDevices.FirstAsync(d => d.Id == pairData.DeviceId);
+            dev.IsActive = true;
+            dev.ApprovalStatus = "Approved";
+            dev.ApprovedByAdmin = "secondadmin";
+            dev.ApprovedAtUtc = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        }
+
+        PushInitiationResult privInit;
+        string privChallengeNonce;
+        using (var scope = dcSp.CreateScope())
+        {
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            privInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "domadmin", "DC-01", "", LogonScenario.WorkstationUnlock, "corr-priv-ok"));
+            Assert.True(privInit.Succeeded);
+            Assert.True(privInit.RequireNumberMatch); // Forced for privileged accounts!
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            privChallengeNonce = (await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == privInit.ChallengeId)).ChallengeNonce;
+        }
+
+        string canon1 = RelayCrypto.BuildApprovalPayloadV2(tenantId, privInit.ChallengeId, privChallengeNonce, privInit.MatchNumber, approved: true);
+        var (ad1, cd1, sig1) = BuildTestWebAuthnAssertion(pwaSignKey, null, pwaRpId, pwaOrigin, canon1, flags: 0x05, signCount: 1);
+        var approveResp = await dispatcher.DispatchAsync("p6",
+            new RelayRpcRequest("respond", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayRespondRequest(privInit.ChallengeId, true, privInit.MatchNumber, sig1, false, ad1, cd1), RelayJson.Options),
+                NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(200, approveResp.StatusCode);
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PrivilegedWebAppApproval"));
+        }
+
+        // TEST 5: Turning off the server config switch makes the VERY NEXT decision fail with HTTP 403!
+        PushInitiationResult privInit2;
+        string privChallengeNonce2;
+        using (var scope = dcSp.CreateScope())
+        {
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            privInit2 = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "domadmin", "DC-01", "10.0.0.5", LogonScenario.RemoteDesktop, "corr-priv-403"));
+            Assert.True(privInit2.Succeeded);
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            privChallengeNonce2 = (await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == privInit2.ChallengeId)).ChallengeNonce;
+        }
+
+        // Now turn OFF the server config switch -> next decision MUST fail with 403!
+        securityOptions.AllowPrivilegedWebAppAuthenticators = false;
+        string canon2 = RelayCrypto.BuildApprovalPayloadV2(tenantId, privInit2.ChallengeId, privChallengeNonce2, privInit2.MatchNumber, approved: true);
+        var (ad2, cd2, sig2) = BuildTestWebAuthnAssertion(pwaSignKey, null, pwaRpId, pwaOrigin, canon2, flags: 0x05, signCount: 2);
+        var blockedDecision = await dispatcher.DispatchAsync("p7",
+            new RelayRpcRequest("respond", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayRespondRequest(privInit2.ChallengeId, true, privInit2.MatchNumber, sig2, false, ad2, cd2), RelayJson.Options),
+                NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(403, blockedDecision.StatusCode);
+
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
+
     private static (string AttestationObjectB64, string ClientDataB64) BuildTestWebAuthnRegistration(
         ECDsa? ecKey,
         RSA? rsaKey,

@@ -2,6 +2,24 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.9.0] - 2026-12-28
+
+### Security & Added (Dual-Gated Privileged Web-App Authenticators & Second-Admin Approval)
+- **Two-Switch Opt-In + Separate Host Enforcement (`Contracts.cs`, `Entities.cs`, `DatabaseSchemaUpgrader.cs`, `PolicyEngine.cs`, `InfrastructureServiceCollectionExtensions.cs`, `Program.cs`):**
+  - Added server-file-only config switch `DomainGate:Security:AllowPrivilegedWebAppAuthenticators` (default `false`) so compromising the Admin Console alone cannot enable web-app authenticators for privileged accounts.
+  - Added SuperAdmin-only per-rule flag `DomainPolicyRule.AllowPrivilegedWebAppAuthenticators` (default `false`, auto-migrated across SQLite, SQL Server, and PostgreSQL) emitting `SecurityAlert_PrivilegedWebAppPolicyChanged` whenever changed.
+  - Enforced separate static hosting at startup (`DomainGate:Relay:PwaOrigin` must be set on a different host from `DomainGate:Relay:Url`, logging a startup warning if the config switch is enabled without a separate host). Privileged accounts remain blocked unless **all three** conditions hold.
+  - Added `IPolicyEngine.IsPrivilegedAccountAsync` and hardened `ShouldRequirePushNumberMatchingAsync` so privileged AD accounts never match the one-tap opt-out.
+- **Second-Admin Out-of-Band Fingerprint Approval (`Entities.cs`, `EnrollmentAndMachineServices.cs`, `RelayRpcDispatcher.cs`, `AdminRoutes.cs`, `index.html`, `admin.js`, `app.js`):**
+  - Added `ApprovalStatus` (`"Approved" | "Pending" | "Rejected"`, upgrader default `'Approved'`), `ApprovedByAdmin`, `ApprovedAtUtc`, and `SigningKeyFingerprint` on `PushDevices`.
+  - Pairing a privileged account via PWA now creates an **inactive `Pending`** device and writes `SecurityAlert_PrivilegedWebAppPendingApproval`; the PWA displays **"Waiting for administrator approval"** alongside its `SHA256:...` signing-key fingerprint and automatically transitions to active once approved.
+  - Added SuperAdmin-only `POST /api/v1/admin/push-devices/{id}/approve` and `/reject` endpoints plus Overview and User Drawer approval controls showing the full signing-key fingerprint. Self-approval by the device owner is strictly refused (`403` + `SecurityAlert_SelfApprovalBlocked`).
+- **SIEM Alerting & Immediate `403` Enforcement (`MfaOrchestrator.cs`, `RelayRpcDispatcher.cs`):**
+  - Every privileged web-app sign-in approval now emits `SecurityAlert_PrivilegedWebAppApproval` for real-time SIEM alerting.
+  - Re-checks policy on every `respond` call and immediately returns `403 Forbidden` if the server config switch or per-rule flag is turned off.
+- **Documentation & Tests (`docs/RELAY_DEPLOYMENT_GUIDE.md`, `README.md`, `PROJECT_MAP.md`, `RelayEndToEndTests.cs`, `EndToEndAuthApiTests.cs`):**
+  - Updated deployment documentation for privileged web-app dual-control opt-in and added comprehensive tests covering both switches, separate-host enforcement, pending inactive pairing, self-approval blocking, approved SIEM telemetry, and immediate `403` revocation when the config switch is disabled.
+
 ## [2.8.0] - 2026-12-28
 
 ### Security (End-to-End Encrypted Pairing, Registered Key Confirmation & Encrypted Bearer Token)

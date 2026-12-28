@@ -111,6 +111,14 @@ if (bool.TryParse(builder.Configuration["DomainGate:EnableMachineAutoEnroll"], o
 
 var app = builder.Build();
 
+var secOpts = app.Services.GetRequiredService<DomainGate.Core.Models.DomainGateSecurityOptions>();
+if (secOpts.AllowPrivilegedWebAppAuthenticators && !secOpts.PwaHostedSeparately)
+{
+    app.Logger.LogWarning(
+        "DomainGate:Security:AllowPrivilegedWebAppAuthenticators is enabled, but DomainGate:Relay:PwaOrigin is not configured on a separate host from DomainGate:Relay:Url. " +
+        "Privileged AD accounts will remain blocked from web-app authenticators until the PWA is hosted separately from the Relay.");
+}
+
 if (autoEnrollEnabled)
 {
     app.Use(async (ctx, next) =>

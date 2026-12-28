@@ -63,6 +63,9 @@ public sealed class DomainGateDbContext : DbContext
             e.Property(x => x.WebAuthnCredentialId).HasMaxLength(256);
             e.Property(x => x.WebAuthnRpId).HasMaxLength(256);
             e.Property(x => x.WebAuthnOrigin).HasMaxLength(256);
+            e.Property(x => x.ApprovalStatus).HasMaxLength(32).IsRequired();
+            e.Property(x => x.ApprovedByAdmin).HasMaxLength(128);
+            e.Property(x => x.SigningKeyFingerprint).HasMaxLength(64);
             e.HasOne(x => x.User)
                 .WithMany(u => u.PushDevices)
                 .HasForeignKey(x => x.UserId)

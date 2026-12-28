@@ -173,6 +173,7 @@ public sealed class RelayRpcDispatcher(
         string? expectedRpId = null;
         string? expectedOrigin = null;
         long initialSignCount = 0;
+        bool isPrivilegedPwa = false;
         if (platform == "pwa")
         {
             if (!await policyEngine.ShouldAllowWebAppAuthenticatorAsync(normDomain, normUser, ct))
@@ -180,6 +181,8 @@ public sealed class RelayRpcDispatcher(
                 return (StatusCodes.Status403Forbidden,
                     new { message = "Web-app authenticators are not permitted for this account by policy. Use the native mobile app or TOTP.", correlationId });
             }
+
+            isPrivilegedPwa = await policyEngine.IsPrivilegedAccountAsync(normDomain, normUser, ct);
 
             expectedOrigin = relayOptions.GetExpectedPwaOrigin();
             expectedRpId = relayOptions.GetExpectedPwaRpId();
@@ -244,7 +247,8 @@ public sealed class RelayRpcDispatcher(
                 expectedOrigin,
                 initialSignCount,
                 pairingRequestWasEncrypted: pairingWasEncrypted,
-                enforceEncryptedRelayPairing: true);
+                enforceEncryptedRelayPairing: true,
+                requireAdminApproval: isPrivilegedPwa);
 
             string routingSecret = relayKeys.SignPushTokenRegistrationProof(tenantId, device.RelayRoutingId);
 
@@ -280,7 +284,8 @@ public sealed class RelayRpcDispatcher(
                 correlationId,
                 registeredSignFp,
                 registeredEncFp,
-                encryptedBearer));
+                encryptedBearer,
+                device.ApprovalStatus));
         }
         catch (UnauthorizedAccessException ex)
         {
@@ -386,6 +391,23 @@ public sealed class RelayRpcDispatcher(
         var (device, rateLimited) = await AuthenticateDeviceAsync(scope.ServiceProvider, req, clientIp, ct);
         if (rateLimited) return (StatusCodes.Status429TooManyRequests, new { accepted = false, message = "Rate limit exceeded.", correlationId });
         if (device is null) return (StatusCodes.Status401Unauthorized, new { accepted = false, message = "Unauthorized device.", correlationId });
+
+        // Recheck web-app policy immediately so turning off the server config switch or per-rule flag
+        // blocks the very next decision with HTTP 403 Forbidden.
+        if (device.IsWebAppAuthenticator && device.User is not null)
+        {
+            var policyEngine = scope.ServiceProvider.GetRequiredService<IPolicyEngine>();
+            if (!await policyEngine.ShouldAllowWebAppAuthenticatorAsync(device.User.Domain, device.User.SamAccountName, ct))
+            {
+                var audit = scope.ServiceProvider.GetRequiredService<IAuditLogger>();
+                await audit.WriteAsync(new AuditEventEntry(
+                    correlationId, "PushRespond", "WebAppAuthenticatorDisallowed", device.User.Domain, device.User.SamAccountName,
+                    "MOBILE", clientIp, LogonScenario.Unknown, nameof(MfaFactorType.Push),
+                    $"Refused web-app authenticator decision from device {device.Id:N}: policy or server config switch no longer permits web-app authenticators."), ct);
+                return (StatusCodes.Status403Forbidden,
+                    new RelayRespondResponse(false, "Web-app authenticators are not permitted for this account.", correlationId));
+            }
+        }
 
         var orchestrator = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
         var (accepted, message) = await orchestrator.RespondToPushAsync(new PushResponseRequest(

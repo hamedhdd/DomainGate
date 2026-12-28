@@ -153,7 +153,8 @@ public sealed record RelayPairResponse(
     string CorrelationId,
     string? RegisteredSigningKeyFingerprint = null,
     string? RegisteredEncryptionKeyFingerprint = null,
-    EncryptedChallengeEnvelope? EncryptedDeviceBearerToken = null);
+    EncryptedChallengeEnvelope? EncryptedDeviceBearerToken = null,
+    string ApprovalStatus = "Approved");
 
 public sealed record RelayPendingResponse(
     Guid DeviceId,

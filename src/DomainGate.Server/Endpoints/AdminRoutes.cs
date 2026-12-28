@@ -48,7 +48,8 @@ public static class AdminRoutes
         int TrustedMachineWindowMinutes = 0,
         bool TrustedWindowIncludeLogon = false,
         bool RequirePushNumberMatching = true,
-        bool AllowWebAppAuthenticators = false);
+        bool AllowWebAppAuthenticators = false,
+        bool AllowPrivilegedWebAppAuthenticators = false);
     public sealed record IssueLoginInviteRequest(int TtlHours = 24);
     public sealed record IssuePushPairingCodeRequest(int ValidMinutes = 15);
     public sealed record TemporaryBypassRequest(int DurationMinutes = 30, int? MaxUses = 1, string Reason = "");
@@ -391,6 +392,7 @@ public static class AdminRoutes
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
             IConfiguration config,
             RelayConnectorHostedService relayConnector,
+            DomainGateSecurityOptions securityOpts,
             CancellationToken ct) =>
         {
             var now = DateTimeOffset.UtcNow;
@@ -440,6 +442,24 @@ public static class AdminRoutes
                 m.IsActive && m.ApprovalStatus == "Approved" &&
                 DomainGate.Core.DomainGateVersion.IsAgentOutdated(m.AgentVersion, expectedAgentVer));
 
+            var pendingPwaDevices = allUsers
+                .SelectMany(u => u.PushDevices
+                    .Where(d => string.Equals(d.ApprovalStatus, "Pending", StringComparison.OrdinalIgnoreCase))
+                    .Select(d => new
+                    {
+                        id = d.Id,
+                        userId = u.Id,
+                        account = $"{u.Domain}\\{u.SamAccountName}",
+                        deviceName = d.DeviceName,
+                        platform = d.Platform,
+                        signingKeyFingerprint = !string.IsNullOrWhiteSpace(d.SigningKeyFingerprint)
+                            ? d.SigningKeyFingerprint
+                            : SafeComputeDeviceKeyFingerprint(d.PublicKeySpkiPem),
+                        createdAtUtc = d.CreatedAtUtc
+                    }))
+                .OrderByDescending(x => x.createdAtUtc)
+                .ToList();
+
             return Results.Ok(new
             {
                 systemHealth = new
@@ -452,6 +472,11 @@ public static class AdminRoutes
                     serverUtc = now,
                     expectedAgentVersion = expectedAgentVer,
                     outdatedMachinesCount
+                },
+                security = new
+                {
+                    allowPrivilegedWebAppAuthenticators = securityOpts.AllowPrivilegedWebAppAuthenticators,
+                    pwaHostedSeparately = securityOpts.PwaHostedSeparately
                 },
                 relay = relayConnector.GetStatusSnapshot(),
                 directory = new
@@ -469,6 +494,7 @@ public static class AdminRoutes
                     activeBypasses = allUsers.Count(u => u.HasActiveTemporaryBypass(now)),
                     breakGlassUsers = allUsers.Count(u => u.IsBreakGlass),
                     activeWebAppDevices = allUsers.Sum(u => u.PushDevices.Count(d => d.IsActive && d.IsWebAppAuthenticator)),
+                    pendingPushDeviceApprovals = pendingPwaDevices.Count,
                     activeMachines = allMachines.Count(m => m.IsActive),
                     pendingMachineApprovals = allMachines.Count(m => m.ApprovalStatus == "Pending"),
                     silentMachineCount = silentMachines.Count,
@@ -480,6 +506,7 @@ public static class AdminRoutes
                     pkinitEnabled = pkinit.IsConfigured
                 },
                 silentMachines,
+                pendingPushDeviceApprovals = pendingPwaDevices,
                 lockedAccounts = lockedUsers.Concat(lockedAdmins).OrderByDescending(x => x.remainingSeconds).ToList(),
                 recentAudit,
                 recentChallenges = recentPush.Select(c => new
@@ -611,7 +638,19 @@ public static class AdminRoutes
                 hasActiveLoginInvite = u.HasActiveLoginEnrollmentInvite(now),
                 loginInviteExpiresAtUtc = u.HasActiveLoginEnrollmentInvite(now) ? u.LoginEnrollmentCodeExpiresAtUtc : null,
                 totpEnrollments = u.TotpEnrollments.Where(t => t.IsActive).Select(t => new { t.Id, t.Label, t.IsConfirmed, t.CreatedAtUtc }),
-                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.Platform, d.CreatedAtUtc, d.LastSeenAtUtc }),
+                pushDevices = u.PushDevices.Where(d => d.IsActive || d.ApprovalStatus == "Pending").Select(d => new
+                {
+                    d.Id,
+                    d.DeviceName,
+                    d.Platform,
+                    d.ApprovalStatus,
+                    d.IsActive,
+                    signingKeyFingerprint = !string.IsNullOrWhiteSpace(d.SigningKeyFingerprint) ? d.SigningKeyFingerprint : SafeComputeDeviceKeyFingerprint(d.PublicKeySpkiPem),
+                    d.ApprovedByAdmin,
+                    d.ApprovedAtUtc,
+                    d.CreatedAtUtc,
+                    d.LastSeenAtUtc
+                }),
                 hasActivePushPairingCode = u.HasActivePushPairingCode(now),
                 pushPairingCodeExpiresAtUtc = u.HasActivePushPairingCode(now) ? u.PushPairingCodeExpiresAtUtc : null,
                 hasActiveTemporaryBypass = u.HasActiveTemporaryBypass(now),
@@ -654,7 +693,19 @@ public static class AdminRoutes
                 temporaryBypassReason = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassReason : null,
                 temporaryBypassGrantedBy = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassGrantedBy : null,
                 totpEnrollments = u.TotpEnrollments.Where(t => t.IsActive).Select(t => new { t.Id, t.Label, t.IsConfirmed, t.CreatedAtUtc }),
-                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.Platform, d.CreatedAtUtc, d.LastSeenAtUtc }),
+                pushDevices = u.PushDevices.Where(d => d.IsActive || d.ApprovalStatus == "Pending").Select(d => new
+                {
+                    d.Id,
+                    d.DeviceName,
+                    d.Platform,
+                    d.ApprovalStatus,
+                    d.IsActive,
+                    signingKeyFingerprint = !string.IsNullOrWhiteSpace(d.SigningKeyFingerprint) ? d.SigningKeyFingerprint : SafeComputeDeviceKeyFingerprint(d.PublicKeySpkiPem),
+                    d.ApprovedByAdmin,
+                    d.ApprovedAtUtc,
+                    d.CreatedAtUtc,
+                    d.LastSeenAtUtc
+                }),
                 recentActivity = recent
             });
         });
@@ -1370,6 +1421,98 @@ public static class AdminRoutes
             return Results.Ok(new { revokedCount = pwaDevices.Count, affectedUsers, reason });
         });
 
+        // Dual-control out-of-band approval for privileged web-app devices (SuperAdmin only; self-approval strictly blocked).
+        adminSuper.MapPost("/push-devices/{deviceId:guid}/approve", async (
+            Guid deviceId,
+            HttpContext http,
+            DomainGateDbContext db,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var dev = await db.PushDevices
+                .Include(d => d.User)
+                .FirstOrDefaultAsync(d => d.Id == deviceId, ct);
+            if (dev is null || dev.User is null)
+                return Results.NotFound(new { error = "Push device not found." });
+
+            if (!string.Equals(dev.ApprovalStatus, "Pending", StringComparison.OrdinalIgnoreCase))
+                return Results.Conflict(new { error = $"Device cannot be approved (current status: {dev.ApprovalStatus})." });
+
+            string approverSam = ExtractSamFromAdminUsername(session.Username);
+            if (string.Equals(approverSam, dev.User.SamAccountName, StringComparison.OrdinalIgnoreCase))
+            {
+                await audit.WriteAsync(new AuditEventEntry(
+                    http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_SelfApprovalBlocked", "Denied",
+                    dev.User.Domain, dev.User.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    LogonScenario.Unknown, "Push",
+                    $"SECURITY ALERT: Admin '{session.Username}' attempted to self-approve their own privileged web-app device '{dev.DeviceName}' ({dev.Id:N}). Blocked by dual-control policy."), ct);
+                return Results.Json(new
+                {
+                    error = "You cannot approve your own privileged web-app device. A second SuperAdmin must compare the signing-key fingerprint with you out-of-band and approve it."
+                }, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            string fp = !string.IsNullOrWhiteSpace(dev.SigningKeyFingerprint)
+                ? dev.SigningKeyFingerprint
+                : SafeComputeDeviceKeyFingerprint(dev.PublicKeySpkiPem);
+
+            dev.IsActive = true;
+            dev.ApprovalStatus = "Approved";
+            dev.ApprovedByAdmin = session.Username;
+            dev.ApprovedAtUtc = DateTimeOffset.UtcNow;
+            if (string.IsNullOrWhiteSpace(dev.SigningKeyFingerprint))
+                dev.SigningKeyFingerprint = fp;
+            await db.SaveChangesAsync(ct);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_PrivilegedWebAppApproved", "Approved",
+                dev.User.Domain, dev.User.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, "Push",
+                $"SuperAdmin '{session.Username}' verified fingerprint {fp} and approved privileged web-app device '{dev.DeviceName}' ({dev.Id:N}) for '{dev.User.Domain}\\{dev.User.SamAccountName}'."), ct);
+
+            return Results.Ok(new
+            {
+                approved = true,
+                deviceId = dev.Id,
+                approvalStatus = dev.ApprovalStatus,
+                approvedBy = session.Username,
+                signingKeyFingerprint = fp
+            });
+        });
+
+        adminSuper.MapPost("/push-devices/{deviceId:guid}/reject", async (
+            Guid deviceId,
+            HttpContext http,
+            DomainGateDbContext db,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            var dev = await db.PushDevices
+                .Include(d => d.User)
+                .FirstOrDefaultAsync(d => d.Id == deviceId, ct);
+            if (dev is null || dev.User is null)
+                return Results.NotFound(new { error = "Push device not found." });
+
+            if (!string.Equals(dev.ApprovalStatus, "Pending", StringComparison.OrdinalIgnoreCase))
+                return Results.Conflict(new { error = $"Device cannot be rejected (current status: {dev.ApprovalStatus})." });
+
+            dev.IsActive = false;
+            dev.ApprovalStatus = "Rejected";
+            dev.ApprovedByAdmin = session.Username;
+            dev.ApprovedAtUtc = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(ct);
+
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_PrivilegedWebAppRejected", "Rejected",
+                dev.User.Domain, dev.User.SamAccountName, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, "Push",
+                $"SuperAdmin '{session.Username}' rejected pending privileged web-app device '{dev.DeviceName}' ({dev.Id:N}) for '{dev.User.Domain}\\{dev.User.SamAccountName}'."), ct);
+
+            return Results.Ok(new { rejected = true, deviceId = dev.Id, approvalStatus = dev.ApprovalStatus });
+        });
+
         adminOperator.MapPost("/machines", async (
             RegisterMachineRequest body,
             HttpContext http,
@@ -1443,6 +1586,7 @@ public static class AdminRoutes
                 TrustedWindowIncludeLogon = body.TrustedWindowIncludeLogon,
                 RequirePushNumberMatching = body.RequirePushNumberMatching,
                 AllowWebAppAuthenticators = body.AllowWebAppAuthenticators,
+                AllowPrivilegedWebAppAuthenticators = body.AllowPrivilegedWebAppAuthenticators,
                 BypassBreakGlass = body.BypassBreakGlass,
                 FailBehavior = body.FailBehavior,
                 IsEnabled = body.IsEnabled,
@@ -1456,7 +1600,15 @@ public static class AdminRoutes
                 http.Items["CorrelationId"]?.ToString() ?? "-", "PolicyCreated", "Succeeded",
                 "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 LogonScenario.Unknown, null,
-                $"Admin '{session.Username}' created policy '{rule.Name}' (priority={rule.Priority}, group={rule.TargetAdGroup}, loginEnroll={rule.AllowLoginScreenEnrollment}, allowWebApp={rule.AllowWebAppAuthenticators})."), ct);
+                $"Admin '{session.Username}' created policy '{rule.Name}' (priority={rule.Priority}, group={rule.TargetAdGroup}, loginEnroll={rule.AllowLoginScreenEnrollment}, allowWebApp={rule.AllowWebAppAuthenticators}, allowPrivWebApp={rule.AllowPrivilegedWebAppAuthenticators})."), ct);
+            if (rule.AllowPrivilegedWebAppAuthenticators)
+            {
+                await audit.WriteAsync(new AuditEventEntry(
+                    http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_PrivilegedWebAppPolicyChanged", "Enabled",
+                    "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    LogonScenario.Unknown, null,
+                    $"SECURITY ALERT: SuperAdmin '{session.Username}' enabled AllowPrivilegedWebAppAuthenticators on new policy '{rule.Name}' ({rule.Id:N})."), ct);
+            }
             return Results.Created($"/api/v1/admin/policies/{rule.Id}", rule);
         });
 
@@ -1486,10 +1638,12 @@ public static class AdminRoutes
             rule.RequireForUac = body.RequireForUac;
             rule.AllowUnenrolledGrace = body.AllowUnenrolledGrace;
             rule.AllowLoginScreenEnrollment = body.AllowLoginScreenEnrollment;
+            bool prevAllowPrivWebApp = rule.AllowPrivilegedWebAppAuthenticators;
             rule.TrustedMachineWindowMinutes = Math.Clamp(body.TrustedMachineWindowMinutes, 0, 1440);
             rule.TrustedWindowIncludeLogon = body.TrustedWindowIncludeLogon;
             rule.RequirePushNumberMatching = body.RequirePushNumberMatching;
             rule.AllowWebAppAuthenticators = body.AllowWebAppAuthenticators;
+            rule.AllowPrivilegedWebAppAuthenticators = body.AllowPrivilegedWebAppAuthenticators;
             rule.BypassBreakGlass = body.BypassBreakGlass;
             rule.FailBehavior = body.FailBehavior;
             rule.IsEnabled = body.IsEnabled;
@@ -1502,7 +1656,16 @@ public static class AdminRoutes
                 http.Items["CorrelationId"]?.ToString() ?? "-", "PolicyUpdated", "Succeeded",
                 "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 LogonScenario.Unknown, null,
-                $"Admin '{session.Username}' updated policy '{rule.Name}' ({rule.Id:N}, enabled={rule.IsEnabled}, loginEnroll={rule.AllowLoginScreenEnrollment}, allowWebApp={rule.AllowWebAppAuthenticators})."), ct);
+                $"Admin '{session.Username}' updated policy '{rule.Name}' ({rule.Id:N}, enabled={rule.IsEnabled}, loginEnroll={rule.AllowLoginScreenEnrollment}, allowWebApp={rule.AllowWebAppAuthenticators}, allowPrivWebApp={rule.AllowPrivilegedWebAppAuthenticators})."), ct);
+            if (prevAllowPrivWebApp != rule.AllowPrivilegedWebAppAuthenticators)
+            {
+                await audit.WriteAsync(new AuditEventEntry(
+                    http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_PrivilegedWebAppPolicyChanged",
+                    rule.AllowPrivilegedWebAppAuthenticators ? "Enabled" : "Disabled",
+                    "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    LogonScenario.Unknown, null,
+                    $"SECURITY ALERT: SuperAdmin '{session.Username}' changed AllowPrivilegedWebAppAuthenticators from {prevAllowPrivWebApp} to {rule.AllowPrivilegedWebAppAuthenticators} on policy '{rule.Name}' ({rule.Id:N})."), ct);
+            }
             return Results.Ok(rule);
         });
 
@@ -1725,6 +1888,25 @@ public static class AdminRoutes
 
             return Results.Ok(new { acct.Id, acct.Username, mfaReset = true });
         });
+    }
+
+    private static string ExtractSamFromAdminUsername(string adminUsername)
+    {
+        string trimmed = (adminUsername ?? string.Empty).Trim();
+        int slash = trimmed.LastIndexOf('\\');
+        if (slash >= 0 && slash < trimmed.Length - 1)
+            trimmed = trimmed[(slash + 1)..];
+        int at = trimmed.IndexOf('@');
+        if (at > 0)
+            trimmed = trimmed[..at];
+        return LogSanitizer.NormalizeUsername(trimmed);
+    }
+
+    private static string SafeComputeDeviceKeyFingerprint(string? spkiPem)
+    {
+        if (string.IsNullOrWhiteSpace(spkiPem)) return "-";
+        try { return EnrollmentService.ComputeSigningKeyFingerprint(spkiPem); }
+        catch { return "-"; }
     }
 
     private static bool IsPrivilegedAdUser(AdUserInfo adUser, DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions) =>

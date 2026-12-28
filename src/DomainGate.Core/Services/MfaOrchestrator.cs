@@ -666,6 +666,19 @@ public sealed class MfaOrchestrator
             challenge.RequireNumberMatch
                 ? $"Approved with number match via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'."
                 : $"Approved with biometric confirmation via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'."), ct);
+
+        // SIEM alerting for every privileged account approval completed via a web-app authenticator.
+        if (device.IsWebAppAuthenticator &&
+            _policyEngine is not null &&
+            await _policyEngine.IsPrivilegedAccountAsync(challenge.User.Domain, challenge.User.SamAccountName, ct))
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                request.CorrelationId, "SecurityAlert_PrivilegedWebAppApproval", "Approved",
+                challenge.User.Domain, challenge.User.SamAccountName,
+                challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                $"SECURITY ALERT: Privileged account '{challenge.User.Domain}\\{challenge.User.SamAccountName}' approved {challenge.Scenario} on {challenge.MachineName} via web-app authenticator '{LogSanitizer.Sanitize(device.DeviceName, 64)}' ({device.Id:N}, key {device.SigningKeyFingerprint ?? "n/a"})."), ct);
+        }
+
         return (true, "Challenge approved.");
     }
 

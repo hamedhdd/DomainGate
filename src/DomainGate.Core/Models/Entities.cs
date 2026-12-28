@@ -102,6 +102,18 @@ public sealed class PushDevice
     public string? WebAuthnRpId { get; set; }
     public string? WebAuthnOrigin { get; set; }
     public long WebAuthnSignCount { get; set; }
+    /// <summary>
+    /// Dual-control approval status for privileged web-app authenticators: "Approved" | "Pending" | "Rejected".
+    /// Standard and native Android devices default to "Approved".
+    /// </summary>
+    public string ApprovalStatus { get; set; } = "Approved";
+    public string? ApprovedByAdmin { get; set; }
+    public DateTimeOffset? ApprovedAtUtc { get; set; }
+    /// <summary>
+    /// Human-verifiable SHA-256 fingerprint of PublicKeySpkiPem ("SHA256:XXXX-...") for out-of-band
+    /// second-admin verification of privileged web-app devices.
+    /// </summary>
+    public string? SigningKeyFingerprint { get; set; }
     public string DeviceTokenHash { get; set; } = string.Empty;
     public bool IsActive { get; set; } = true;
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
@@ -216,9 +228,17 @@ public sealed class DomainPolicyRule
     public bool RequirePushNumberMatching { get; set; } = true;
     /// <summary>
     /// Controls whether non-privileged users matched by this rule may pair and approve using the
-    /// Relay/WebAuthn PWA authenticator. Off by default; Tier-0 / privileged AD accounts are ALWAYS denied.
+    /// Relay/WebAuthn PWA authenticator. Off by default.
     /// </summary>
     public bool AllowWebAppAuthenticators { get; set; } = false;
+    /// <summary>
+    /// Per-rule opt-in allowing privileged / Tier-0 AD accounts matched by this rule to use web-app
+    /// authenticators. Takes effect ONLY when BOTH the server config switch
+    /// (DomainGate:Security:AllowPrivilegedWebAppAuthenticators) is true AND the PWA is hosted on a
+    /// separate origin from the Relay (DomainGate:Relay:PwaOrigin), and every privileged PWA device
+    /// requires second-admin out-of-band fingerprint approval.
+    /// </summary>
+    public bool AllowPrivilegedWebAppAuthenticators { get; set; } = false;
     public bool BypassBreakGlass { get; set; } = true;
     public FailBehavior FailBehavior { get; set; } = FailBehavior.FailClosed;
     public bool IsEnabled { get; set; } = true;

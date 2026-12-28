@@ -131,6 +131,22 @@ public static class InfrastructureServiceCollectionExtensions
 
         services.AddSingleton(adOptions);
         services.AddSingleton(adAdminOpts);
+
+        bool allowPrivWebApp = bool.TryParse(
+            configuration["DomainGate:Security:AllowPrivilegedWebAppAuthenticators"], out bool apwa) && apwa;
+        bool allowInsecureRelay = bool.TryParse(
+            configuration["DomainGate:Relay:AllowInsecureHttpForDevelopment"], out bool aih) && aih;
+        bool pwaHostedSeparately = IsSeparatePwaOrigin(
+            configuration["DomainGate:Relay:Url"],
+            configuration["DomainGate:Relay:PwaOrigin"],
+            allowInsecureRelay);
+        var securityOptions = new DomainGate.Core.Models.DomainGateSecurityOptions
+        {
+            AllowPrivilegedWebAppAuthenticators = allowPrivWebApp,
+            PwaHostedSeparately = pwaHostedSeparately
+        };
+        services.AddSingleton(securityOptions);
+
         services.AddSingleton(new RelayKeyStore(dataDir));
         services.AddSingleton<IDomainCanonicalizer, ActiveDirectoryDomainCanonicalizer>();
 
@@ -165,11 +181,32 @@ public static class InfrastructureServiceCollectionExtensions
             sp.GetRequiredService<IAuditLogger>(),
             sp.GetRequiredService<IDomainCanonicalizer>(),
             sp.GetRequiredService<ITrustedMachineSessionRepository>(),
-            adOptions.ExtraPrivilegedGroups));
+            adOptions.ExtraPrivilegedGroups,
+            sp.GetRequiredService<DomainGate.Core.Models.DomainGateSecurityOptions>()));
         services.AddScoped<MfaOrchestrator>();
         services.AddScoped<EnrollmentService>();
         services.AddScoped<MachineRegistrationService>();
 
         return services;
+    }
+
+    public static bool IsSeparatePwaOrigin(string? relayUrl, string? pwaOrigin, bool allowInsecureHttpForDevelopment = false)
+    {
+        if (string.IsNullOrWhiteSpace(relayUrl) || string.IsNullOrWhiteSpace(pwaOrigin))
+            return false;
+
+        if (!Uri.TryCreate(relayUrl.Trim(), UriKind.Absolute, out var rUri) ||
+            !Uri.TryCreate(pwaOrigin.Trim(), UriKind.Absolute, out var pUri))
+            return false;
+
+        bool validRelayScheme = rUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)
+            || (allowInsecureHttpForDevelopment && rUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase));
+        bool validPwaScheme = pUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)
+            || (allowInsecureHttpForDevelopment && pUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase));
+
+        if (!validRelayScheme || !validPwaScheme)
+            return false;
+
+        return !string.Equals(pUri.Host, rUri.Host, StringComparison.OrdinalIgnoreCase);
     }
 }

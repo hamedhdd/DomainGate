@@ -157,6 +157,7 @@ DomainGate/
 | `/api/v1/admin/dashboard` | `GET` | Admin cookie | 24h metrics, recent audit log, recent push challenges |
 | `/api/v1/admin/users` (+ `/{id}`, `/totp`, `/recovery-codes`, `/push-devices`) | `GET/POST/PATCH/DELETE` | Admin cookie + `X-DomainGate-Csrf: 1` on mutations | Manage domain users, TOTP QR enrollment, backup codes & push devices |
 | `/api/v1/admin/push-devices/revoke-web-apps` | `POST` | MFA-verified `SuperAdmin` + `X-DomainGate-Csrf: 1` | Incident response: revoke all active web-app (PWA) push devices across all users with mandatory audit reason |
+| `/api/v1/admin/push-devices/{id}/approve` & `/reject` | `POST` | MFA-verified `SuperAdmin` + `X-DomainGate-Csrf: 1` | Dual-control second-admin approval (self-approval blocked with `403`) or rejection of pending privileged web-app devices after out-of-band fingerprint check |
 | `/api/v1/admin/policies` (+ `/{id}`) | `GET/POST/PUT` | Admin cookie + `X-DomainGate-Csrf: 1` | Manage priority-ordered AD MFA policies |
 | `/api/v1/admin/machines` (+ `/{id}`) | `GET/POST/DELETE` | Admin cookie + `X-DomainGate-Csrf: 1` | Register/rotate/revoke Windows endpoints |
 | `/api/v1/admin/audit` | `GET` | Admin cookie | Query filtered audit telemetry |

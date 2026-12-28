@@ -545,7 +545,8 @@ public sealed class EnrollmentService
         string? webAuthnOrigin = null,
         long initialWebAuthnSignCount = 0,
         bool pairingRequestWasEncrypted = false,
-        bool enforceEncryptedRelayPairing = false)
+        bool enforceEncryptedRelayPairing = false,
+        bool requireAdminApproval = false)
     {
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(username);
@@ -646,6 +647,8 @@ public sealed class EnrollmentService
 
         string bearer = "dgd_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
         string routingId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        string signingKeyFp = ComputeSigningKeyFingerprint(publicKeySpkiPem);
+        bool isPendingApproval = normPlatform == "pwa" && requireAdminApproval;
         var device = new PushDevice
         {
             UserId = user.Id,
@@ -658,19 +661,46 @@ public sealed class EnrollmentService
             WebAuthnRpId = normPlatform == "pwa" ? webAuthnRpId!.Trim().ToLowerInvariant() : null,
             WebAuthnOrigin = normPlatform == "pwa" ? webAuthnOrigin!.Trim() : null,
             WebAuthnSignCount = normPlatform == "pwa" ? Math.Max(0, initialWebAuthnSignCount) : 0,
+            ApprovalStatus = isPendingApproval ? "Pending" : "Approved",
+            SigningKeyFingerprint = signingKeyFp,
             DeviceTokenHash = _tokenHasher.Hash(bearer),
-            IsActive = true
+            IsActive = !isPendingApproval
         };
 
         user.PushDevices.Add(device);
         await _users.SaveChangesAsync(ct);
 
-        await _audit.WriteAsync(new AuditEventEntry(
-            correlationId, "SecurityAlert_MobileDevicePaired", "Succeeded",
-            user.Domain, user.SamAccountName, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
-            $"SECURITY ALERT: Push device '{device.DeviceName}' ({device.Id:N}, platform={device.Platform}) paired via one-time pairing code from {clientIp}."), ct);
+        if (isPendingApproval)
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                correlationId, "SecurityAlert_PrivilegedWebAppPendingApproval", "PendingApproval",
+                user.Domain, user.SamAccountName, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
+                $"SECURITY ALERT: Privileged account '{user.Domain}\\{user.SamAccountName}' paired web-app device '{device.DeviceName}' ({device.Id:N}, key {signingKeyFp}) from {clientIp}. Device is INACTIVE pending second-SuperAdmin out-of-band fingerprint approval."), ct);
+        }
+        else
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                correlationId, "SecurityAlert_MobileDevicePaired", "Succeeded",
+                user.Domain, user.SamAccountName, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
+                $"SECURITY ALERT: Push device '{device.DeviceName}' ({device.Id:N}, platform={device.Platform}, key {signingKeyFp}) paired via one-time pairing code from {clientIp}."), ct);
+        }
 
         return (device, bearer);
+    }
+
+    public static string ComputeSigningKeyFingerprint(string publicKeySpkiPem)
+    {
+        try
+        {
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportFromPem(publicKeySpkiPem);
+            return DomainGate.Relay.Protocol.RelayCrypto.ComputePublicKeyFingerprint(ecdsa.ExportSubjectPublicKeyInfo());
+        }
+        catch (CryptographicException) { }
+
+        using var rsa = RSA.Create();
+        rsa.ImportFromPem(publicKeySpkiPem);
+        return DomainGate.Relay.Protocol.RelayCrypto.ComputePublicKeyFingerprint(rsa.ExportSubjectPublicKeyInfo());
     }
 
     private static void ValidateSigningPublicKeyPem(string publicKeySpkiPem, bool allowRsa)

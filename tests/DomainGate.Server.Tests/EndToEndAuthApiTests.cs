@@ -2381,4 +2381,146 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             Assert.True(hasAudit);
         }
     }
+
+    [Fact]
+    public async Task PrivilegedWebAppApproval_BlocksSelfApprovalWith403_AllowsSecondSuperAdmin_AndAuditsPolicyToggle()
+    {
+        Guid selfDeviceId;
+        Guid rejectDeviceId;
+        string expectedFp;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            using var k = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            string pem = k.ExportSubjectPublicKeyInfoPem();
+            expectedFp = EnrollmentService.ComputeSigningKeyFingerprint(pem);
+
+            // Create a user matching the bootstrap SuperAdmin username ("secadmin") so we test self-approval blocking!
+            var ownerUser = new UserAccount { Domain = "CORP", SamAccountName = "secadmin", DisplayName = "Security Admin" };
+            var pendingSelf = new PushDevice
+            {
+                DeviceName = "SecAdmin iPhone PWA",
+                PublicKeySpkiPem = pem,
+                SigningKeyFingerprint = expectedFp,
+                DeviceTokenHash = "h-self",
+                Platform = "pwa",
+                ApprovalStatus = "Pending",
+                IsActive = false
+            };
+            var pendingToReject = new PushDevice
+            {
+                DeviceName = "Rogue iPhone PWA",
+                PublicKeySpkiPem = pem,
+                SigningKeyFingerprint = expectedFp,
+                DeviceTokenHash = "h-rej",
+                Platform = "pwa",
+                ApprovalStatus = "Pending",
+                IsActive = false
+            };
+            ownerUser.PushDevices.Add(pendingSelf);
+            ownerUser.PushDevices.Add(pendingToReject);
+            db.Users.Add(ownerUser);
+            await db.SaveChangesAsync();
+            selfDeviceId = pendingSelf.Id;
+            rejectDeviceId = pendingToReject.Id;
+        }
+
+        // 1. Log in as "secadmin" (the device owner) and attempt to approve own device -> MUST FAIL with 403!
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        var dash = await _client.GetFromJsonAsync<JsonElement>("/api/v1/admin/dashboard");
+        Assert.Equal(2, dash.GetProperty("metrics").GetProperty("pendingPushDeviceApprovals").GetInt32());
+
+        using (var selfReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/push-devices/{selfDeviceId}/approve")
+        {
+            Content = JsonContent.Create(new { })
+        })
+        {
+            selfReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var selfResp = await _client.SendAsync(selfReq);
+            Assert.Equal(HttpStatusCode.Forbidden, selfResp.StatusCode);
+        }
+
+        // 2. Policy toggle for AllowPrivilegedWebAppAuthenticators emits SecurityAlert_PrivilegedWebAppPolicyChanged
+        using (var polReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/policies")
+        {
+            Content = JsonContent.Create(new
+            {
+                name = "PrivPwaRule",
+                priority = 5,
+                targetAdGroup = "*",
+                requireForLogon = true,
+                requireForUnlock = true,
+                requireForRdp = true,
+                requireForUac = true,
+                allowUnenrolledGrace = false,
+                bypassBreakGlass = true,
+                failBehavior = "FailClosed",
+                isEnabled = true,
+                allowWebAppAuthenticators = true,
+                allowPrivilegedWebAppAuthenticators = true
+            })
+        })
+        {
+            polReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var polResp = await _client.SendAsync(polReq);
+            Assert.Equal(HttpStatusCode.Created, polResp.StatusCode);
+        }
+
+        // 3. Create a SECOND SuperAdmin ("secadmin2") and approve secadmin's pending device + reject rogue device!
+        using (var createAdminReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/accounts")
+        {
+            Content = JsonContent.Create(new { username = "secadmin2", password = "SecondAdmin!2026Strong", role = "SuperAdmin" })
+        })
+        {
+            createAdminReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var createAdminResp = await _client.SendAsync(createAdminReq);
+            Assert.Equal(HttpStatusCode.Created, createAdminResp.StatusCode);
+        }
+
+        using var secondClient = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
+        await CompleteAdminLoginAndMfaEnrollAsync(secondClient, "secadmin2", "SecondAdmin!2026Strong");
+
+        using (var appReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/push-devices/{selfDeviceId}/approve")
+        {
+            Content = JsonContent.Create(new { })
+        })
+        {
+            appReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var appResp = await secondClient.SendAsync(appReq);
+            Assert.Equal(HttpStatusCode.OK, appResp.StatusCode);
+            var appJson = await appResp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("Approved", appJson.GetProperty("approvalStatus").GetString());
+            Assert.Equal(expectedFp, appJson.GetProperty("signingKeyFingerprint").GetString());
+        }
+
+        using (var rejReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/push-devices/{rejectDeviceId}/reject")
+        {
+            Content = JsonContent.Create(new { })
+        })
+        {
+            rejReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var rejResp = await secondClient.SendAsync(rejReq);
+            Assert.Equal(HttpStatusCode.OK, rejResp.StatusCode);
+        }
+
+        // 4. Verify DB state and all SIEM alerts
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var approvedDev = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.PushDevices, d => d.Id == selfDeviceId);
+            Assert.True(approvedDev.IsActive);
+            Assert.Equal("Approved", approvedDev.ApprovalStatus);
+            Assert.Equal("secadmin2", approvedDev.ApprovedByAdmin);
+
+            var rejectedDev = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstAsync(db.PushDevices, d => d.Id == rejectDeviceId);
+            Assert.False(rejectedDev.IsActive);
+            Assert.Equal("Rejected", rejectedDev.ApprovalStatus);
+
+            Assert.True(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(db.AuditEvents, a => a.EventType == "SecurityAlert_SelfApprovalBlocked"));
+            Assert.True(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(db.AuditEvents, a => a.EventType == "SecurityAlert_PrivilegedWebAppApproved"));
+            Assert.True(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(db.AuditEvents, a => a.EventType == "SecurityAlert_PrivilegedWebAppRejected"));
+            Assert.True(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(db.AuditEvents, a => a.EventType == "SecurityAlert_PrivilegedWebAppPolicyChanged"));
+        }
+    }
 }

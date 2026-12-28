@@ -193,6 +193,27 @@
           </div>
         </div>
 
+        <div id="pendingPwaApprovalsPanel" class="panel hidden">
+          <div class="panel-header">
+            <h2 class="panel-title">Pending privileged web-app approvals</h2>
+            <span class="stat-meta">A second SuperAdmin must compare the signing-key fingerprint out-of-band before approving</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Account</th>
+                  <th>Device</th>
+                  <th>Signing key fingerprint</th>
+                  <th>Requested (UTC)</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="overviewPendingPwaBody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="split-grid">
           <div class="panel">
             <div class="panel-header">
@@ -483,7 +504,10 @@
                 <label class="checkbox-row"><input id="polRequirePushNumberMatch" type="checkbox" checked><span>Require 2-digit number matching on push (always enforced for RDP &amp; remote IPs; unchecking allows one-tap only on local unlock)</span></label>
               </div>
               <div class="field">
-                <label class="checkbox-row"><input id="polAllowWebAppAuth" type="checkbox"><span>Allow web-app authenticators (PWA with DC-verified WebAuthn; never applies to privileged or admin accounts)</span></label>
+                <label class="checkbox-row"><input id="polAllowWebAppAuth" type="checkbox"><span>Allow web-app authenticators (PWA with DC-verified WebAuthn)</span></label>
+              </div>
+              <div class="field">
+                <label class="checkbox-row"><input id="polAllowPrivilegedWebAppAuth" type="checkbox"><span>Allow privileged / Tier-0 accounts to use web-app authenticators (SuperAdmin only; also requires server config switch, separate PwaOrigin host, and second-admin fingerprint approval)</span></label>
               </div>
               <div class="field">
                 <label class="checkbox-row"><input id="polEnabled" type="checkbox" checked><span>Rule enabled</span></label>

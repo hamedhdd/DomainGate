@@ -53,6 +53,7 @@ public static class DatabaseSchemaUpgrader
         new("PolicyRules", "TrustedWindowIncludeLogon", SchemaColumnType.Boolean, false, "0"),
         new("PolicyRules", "RequirePushNumberMatching", SchemaColumnType.Boolean, false, "1"),
         new("PolicyRules", "AllowWebAppAuthenticators", SchemaColumnType.Boolean, false, "0"),
+        new("PolicyRules", "AllowPrivilegedWebAppAuthenticators", SchemaColumnType.Boolean, false, "0"),
 
         // Users
         new("Users", "LoginEnrollmentCodeHash", SchemaColumnType.Text, true),
@@ -76,6 +77,10 @@ public static class DatabaseSchemaUpgrader
         new("PushDevices", "WebAuthnRpId", SchemaColumnType.Text, true, null, 256),
         new("PushDevices", "WebAuthnOrigin", SchemaColumnType.Text, true, null, 256),
         new("PushDevices", "WebAuthnSignCount", SchemaColumnType.Int64, false, "0"),
+        new("PushDevices", "ApprovalStatus", SchemaColumnType.Text, false, "'Approved'", 32),
+        new("PushDevices", "ApprovedByAdmin", SchemaColumnType.Text, true, null, 128),
+        new("PushDevices", "ApprovedAtUtc", SchemaColumnType.DateTimeOffset, true),
+        new("PushDevices", "SigningKeyFingerprint", SchemaColumnType.Text, true, null, 64),
 
         // PushChallenges
         new("PushChallenges", "DecisionTokenIssued", SchemaColumnType.Boolean, false, "0"),

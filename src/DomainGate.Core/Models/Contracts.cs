@@ -137,3 +137,19 @@ public sealed record PkinitIssuanceResult(
     byte[]? CertificateDer,
     DateTimeOffset? NotAfterUtc,
     string Message);
+
+/// <summary>
+/// Server-side security switches loaded from appsettings on the Domain Controller.
+/// Because these live in server configuration (not the Admin Console database), an attacker who
+/// compromises the Admin Console alone cannot flip them on.
+/// </summary>
+public sealed class DomainGateSecurityOptions
+{
+    public bool AllowPrivilegedWebAppAuthenticators { get; set; } = false;
+
+    /// <summary>
+    /// Computed at server startup: true ONLY when DomainGate:Relay:PwaOrigin is configured and its
+    /// hostname differs from DomainGate:Relay:Url.
+    /// </summary>
+    public bool PwaHostedSeparately { get; set; } = false;
+}

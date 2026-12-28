@@ -83,7 +83,8 @@ data class RelayPairResponse(
     val correlationId: String,
     val registeredSigningKeyFingerprint: String? = null,
     val registeredEncryptionKeyFingerprint: String? = null,
-    val encryptedDeviceBearerToken: EncryptedChallengeEnvelope? = null
+    val encryptedDeviceBearerToken: EncryptedChallengeEnvelope? = null,
+    val approvalStatus: String = "Approved"
 )
 
 @Serializable

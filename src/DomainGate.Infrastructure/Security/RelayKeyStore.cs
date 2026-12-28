@@ -11,22 +11,24 @@ using Microsoft.Extensions.Logging;
 namespace DomainGate.Infrastructure.Security;
 
 /// <summary>
-/// Manages DomainGate.Server's two cluster-shared NIST P-256 identity keypairs:
-/// 1. relay-client   - authenticates outbound WSS:443 connections to DomainGate.Relay and signs
-///                     per-device push-token registration proofs.
-/// 2. server-signing - signs every server-&gt;phone RPC response; its public key fingerprint is
-///                     pinned by mobile apps during QR pairing so an untrusted Relay cannot forge replies.
+/// Manages DomainGate.Server's three cluster-shared NIST P-256 identity keypairs:
+/// 1. relay-client        - authenticates outbound WSS:443 connections to DomainGate.Relay and signs
+///                          per-device push-token registration proofs.
+/// 2. server-signing      - signs every server-&gt;phone RPC response; its public key fingerprint is
+///                          pinned by mobile apps during QR pairing so an untrusted Relay cannot forge replies.
+/// 3. server-pairing-ecdh - ECDH P-256 public key embedded in pairing QR codes so mobile apps ECIES-encrypt
+///                          the entire pairing request (code + device keys) end-to-end to the DC, preventing
+///                          a compromised Relay from reading pairing codes or swapping device public keys.
 ///
-/// HA Storage: Both private keys are stored in the shared database (<see cref="RelayIdentityKey"/>)
+/// HA Storage: All private keys are stored in the shared database (<see cref="RelayIdentityKey"/>)
 /// encrypted at rest with <see cref="ISecretProtector"/> (the cluster's HaMasterKeyBase64 / master.key.dpapi),
-/// so every HA Auth Server node presents identical Relay auth and pinned server signing keys.
-/// Existing single-node v2.4.0 installs with local DPAPI key files under data\ are migrated seamlessly
-/// into the database on first startup.
+/// so every HA Auth Server node presents identical Relay auth, server signing, and pairing encryption keys.
 /// </summary>
 public sealed class RelayKeyStore : IDisposable
 {
     public const string RelayClientKeyName = "relay-client";
     public const string ServerSigningKeyName = "server-signing";
+    public const string ServerPairingEcdhKeyName = "server-pairing-ecdh";
 
     private static readonly byte[] LegacyRelayClientEntropy = Encoding.UTF8.GetBytes("DomainGate.RelayClientKey.v2");
     private static readonly byte[] LegacyServerSigningEntropy = Encoding.UTF8.GetBytes("DomainGate.ServerSigningKey.v2");
@@ -36,6 +38,7 @@ public sealed class RelayKeyStore : IDisposable
     private readonly object _sync = new();
     private ECDsa? _relayClientKey;
     private ECDsa? _serverSigningKey;
+    private ECDiffieHellman? _serverPairingEcdhKey;
     private byte[] _choiceFallbackSecret = [];
 
     private string _relayClientPublicKeyPem = string.Empty;
@@ -43,6 +46,8 @@ public sealed class RelayKeyStore : IDisposable
     private byte[] _serverSigningPublicKeySpkiDer = [];
     private string _serverSigningPublicKeyB64 = string.Empty;
     private string _serverSigningKeyFingerprint = string.Empty;
+    private byte[] _serverPairingEncryptionPublicKeySpkiDer = [];
+    private string _serverPairingEncryptionPublicKeyB64 = string.Empty;
 
     public bool IsInitialized { get; private set; }
 
@@ -51,6 +56,8 @@ public sealed class RelayKeyStore : IDisposable
     public byte[] ServerSigningPublicKeySpkiDer { get { EnsureLoaded(); return _serverSigningPublicKeySpkiDer; } }
     public string ServerSigningPublicKeyB64 { get { EnsureLoaded(); return _serverSigningPublicKeyB64; } }
     public string ServerSigningKeyFingerprint { get { EnsureLoaded(); return _serverSigningKeyFingerprint; } }
+    public byte[] ServerPairingEncryptionPublicKeySpkiDer { get { EnsureLoaded(); return _serverPairingEncryptionPublicKeySpkiDer; } }
+    public string ServerPairingEncryptionPublicKeyB64 { get { EnsureLoaded(); return _serverPairingEncryptionPublicKeyB64; } }
 
     public RelayKeyStore(string? legacyDataDirectory = null, bool allowEphemeralFallbackForTests = false)
     {
@@ -77,12 +84,23 @@ public sealed class RelayKeyStore : IDisposable
             db, secretProtector, ServerSigningKeyName,
             legacyFileName: "server-signing.key.dpapi", LegacyServerSigningEntropy, logger, ct);
 
+        var pairingEcdhKey = await LoadOrCreateDbEcdhKeyAsync(
+            db, secretProtector, ServerPairingEcdhKeyName, logger, ct);
+
         lock (_sync)
         {
             _relayClientKey?.Dispose();
             _serverSigningKey?.Dispose();
-            SetKeysLocked(relayKey, signingKey);
+            _serverPairingEcdhKey?.Dispose();
+            SetKeysLocked(relayKey, signingKey, pairingEcdhKey);
         }
+    }
+
+    public byte[] DecryptPairingEnvelope(EncryptedChallengeEnvelope envelope, ReadOnlySpan<byte> aad)
+    {
+        EnsureLoaded();
+        lock (_sync)
+            return RelayCrypto.EciesDecrypt(_serverPairingEcdhKey!, envelope, aad);
     }
 
     public string SignConnectHandshake(string tenantId, long unixSeconds, string nonce)
@@ -192,6 +210,82 @@ public sealed class RelayKeyStore : IDisposable
         }
     }
 
+    private static ECDiffieHellman DecryptRowToEcdh(RelayIdentityKey row, ISecretProtector secretProtector)
+    {
+        var payload = new EncryptedPayload(row.EncryptedPkcs8Base64, row.NonceBase64, row.TagBase64, row.KeyVersion);
+        byte[] pkcs8 = secretProtector.Decrypt(payload);
+        try
+        {
+            var ecdh = ECDiffieHellman.Create();
+            ecdh.ImportPkcs8PrivateKey(pkcs8, out _);
+            if (ecdh.KeySize != 256)
+            {
+                ecdh.Dispose();
+                throw new CryptographicException($"Database relay ECDH key '{row.KeyName}' must be NIST P-256.");
+            }
+            return ecdh;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pkcs8);
+        }
+    }
+
+    private async Task<ECDiffieHellman> LoadOrCreateDbEcdhKeyAsync(
+        DomainGateDbContext db,
+        ISecretProtector secretProtector,
+        string keyName,
+        ILogger? logger,
+        CancellationToken ct)
+    {
+        var existingRow = await db.RelayIdentityKeys.AsNoTracking()
+            .FirstOrDefaultAsync(k => k.KeyName == keyName, ct);
+
+        if (existingRow is not null)
+            return DecryptRowToEcdh(existingRow, secretProtector);
+
+        var candidate = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        byte[] pkcs8 = candidate.ExportPkcs8PrivateKey();
+        try
+        {
+            var enc = secretProtector.Encrypt(pkcs8);
+            var newRow = new RelayIdentityKey
+            {
+                KeyName = keyName,
+                EncryptedPkcs8Base64 = enc.CiphertextBase64,
+                NonceBase64 = enc.NonceBase64,
+                TagBase64 = enc.TagBase64,
+                KeyVersion = enc.KeyVersion,
+                PublicKeySpkiPem = candidate.ExportSubjectPublicKeyInfoPem(),
+                CreatedAtUtc = DateTimeOffset.UtcNow
+            };
+
+            db.RelayIdentityKeys.Add(newRow);
+            try
+            {
+                await db.SaveChangesAsync(ct);
+                logger?.LogInformation("Provisioned new cluster-shared relay pairing ECDH P-256 key '{KeyName}' in database.", keyName);
+                return candidate;
+            }
+            catch (DbUpdateException)
+            {
+                db.Entry(newRow).State = EntityState.Detached;
+                candidate.Dispose();
+
+                var winner = await db.RelayIdentityKeys.AsNoTracking()
+                    .FirstOrDefaultAsync(k => k.KeyName == keyName, ct)
+                    ?? throw new InvalidOperationException($"Failed to load concurrently created relay key '{keyName}'.");
+
+                logger?.LogInformation("Loaded cluster-shared relay key '{KeyName}' created concurrently by peer HA node.", keyName);
+                return DecryptRowToEcdh(winner, secretProtector);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pkcs8);
+        }
+    }
+
     private static ECDsa DecryptRowToEcdsa(RelayIdentityKey row, ISecretProtector secretProtector)
     {
         var payload = new EncryptedPayload(row.EncryptedPkcs8Base64, row.NonceBase64, row.TagBase64, row.KeyVersion);
@@ -270,19 +364,23 @@ public sealed class RelayKeyStore : IDisposable
             }
             var rc = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             var ss = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-            SetKeysLocked(rc, ss);
+            var pe = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+            SetKeysLocked(rc, ss, pe);
         }
     }
 
-    private void SetKeysLocked(ECDsa relayClientKey, ECDsa serverSigningKey)
+    private void SetKeysLocked(ECDsa relayClientKey, ECDsa serverSigningKey, ECDiffieHellman serverPairingEcdhKey)
     {
         _relayClientKey = relayClientKey;
         _serverSigningKey = serverSigningKey;
+        _serverPairingEcdhKey = serverPairingEcdhKey;
         _relayClientPublicKeyPem = _relayClientKey.ExportSubjectPublicKeyInfoPem();
         _serverSigningPublicKeyPem = _serverSigningKey.ExportSubjectPublicKeyInfoPem();
         _serverSigningPublicKeySpkiDer = _serverSigningKey.ExportSubjectPublicKeyInfo();
         _serverSigningPublicKeyB64 = Convert.ToBase64String(_serverSigningPublicKeySpkiDer);
         _serverSigningKeyFingerprint = RelayCrypto.ComputePublicKeyFingerprint(_serverSigningPublicKeySpkiDer);
+        _serverPairingEncryptionPublicKeySpkiDer = _serverPairingEcdhKey.ExportSubjectPublicKeyInfo();
+        _serverPairingEncryptionPublicKeyB64 = Convert.ToBase64String(_serverPairingEncryptionPublicKeySpkiDer);
 
         if (_choiceFallbackSecret.Length > 0)
             CryptographicOperations.ZeroMemory(_choiceFallbackSecret);
@@ -314,8 +412,10 @@ public sealed class RelayKeyStore : IDisposable
         {
             _relayClientKey?.Dispose();
             _serverSigningKey?.Dispose();
+            _serverPairingEcdhKey?.Dispose();
             _relayClientKey = null;
             _serverSigningKey = null;
+            _serverPairingEcdhKey = null;
             if (_choiceFallbackSecret.Length > 0)
             {
                 CryptographicOperations.ZeroMemory(_choiceFallbackSecret);

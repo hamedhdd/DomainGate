@@ -61,6 +61,7 @@ public static class DatabaseSchemaUpgrader
         new("Users", "PushPairingCodeHash", SchemaColumnType.Text, true),
         new("Users", "PushPairingCodeExpiresAtUtc", SchemaColumnType.DateTimeOffset, true),
         new("Users", "PushPairingCodeFailedAttempts", SchemaColumnType.Int32, false, "0"),
+        new("Users", "PushPairingCodeRequiresEncryption", SchemaColumnType.Boolean, false, "0"),
         new("Users", "TemporaryBypassUntilUtc", SchemaColumnType.DateTimeOffset, true),
         new("Users", "TemporaryBypassRemainingUses", SchemaColumnType.Int32, true),
         new("Users", "TemporaryBypassReason", SchemaColumnType.Text, true),

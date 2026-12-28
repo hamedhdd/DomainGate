@@ -60,7 +60,7 @@ public sealed class RelayRpcDispatcher(
         {
             var (status, bodyObj) = action switch
             {
-                "pair" => await HandlePairAsync(req, tenantId, clientIp, correlationId, ct),
+                "pair" => await HandlePairAsync(req, tenantId, clientNonce, clientIp, correlationId, ct),
                 "pending" => await HandlePendingAsync(req, tenantId, clientIp, ct),
                 "respond" => await HandleRespondAsync(req, tenantId, clientIp, correlationId, ct),
                 _ => (StatusCodes.Status400BadRequest, (object)new { message = "Unsupported RPC action.", correlationId })
@@ -83,11 +83,60 @@ public sealed class RelayRpcDispatcher(
         string.IsNullOrWhiteSpace(relayOptions.TenantId) ? "default" : relayOptions.TenantId.Trim();
 
     private async Task<(int Status, object Body)> HandlePairAsync(
-        RelayRpcRequest req, string tenantId, string clientIp, string correlationId, CancellationToken ct)
+        RelayRpcRequest req, string tenantId, string clientNonce, string clientIp, string correlationId, CancellationToken ct)
     {
+        using var scope = scopeFactory.CreateScope();
+        var enrollment = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+        var canonicalizer = scope.ServiceProvider.GetRequiredService<IDomainCanonicalizer>();
+        var rateLimiter = scope.ServiceProvider.GetRequiredService<IRateLimiter>();
+        var policyEngine = scope.ServiceProvider.GetRequiredService<IPolicyEngine>();
+        var audit = scope.ServiceProvider.GetRequiredService<IAuditLogger>();
+
+        var ipRl = rateLimiter.CheckAndConsume($"mobile-pair-ip:{clientIp}", 10, TimeSpan.FromMinutes(15));
+        if (!ipRl.Allowed)
+            return (StatusCodes.Status429TooManyRequests, new { message = "Too many pairing attempts. Try again later.", correlationId });
+
+        bool pairingWasEncrypted = false;
         RelayPairRequest? body;
-        try { body = JsonSerializer.Deserialize<RelayPairRequest>(req.BodyJson, RelayJson.Options); }
-        catch { return (StatusCodes.Status400BadRequest, new { message = "Invalid pairing JSON.", correlationId }); }
+        try
+        {
+            using var outerDoc = JsonDocument.Parse(req.BodyJson);
+            if (outerDoc.RootElement.ValueKind == JsonValueKind.Object &&
+                outerDoc.RootElement.TryGetProperty("encryptedPairEnvelope", out var envEl) &&
+                envEl.ValueKind == JsonValueKind.Object)
+            {
+                var wrapper = JsonSerializer.Deserialize<RelayEncryptedPairRequest>(req.BodyJson, RelayJson.Options);
+                if (wrapper?.EncryptedPairEnvelope is null)
+                    return (StatusCodes.Status400BadRequest, new { message = "Invalid encryptedPairEnvelope.", correlationId });
+
+                byte[] aad = RelayCrypto.BuildPairingRequestAad(tenantId, clientNonce);
+                byte[] plainBytes;
+                try
+                {
+                    plainBytes = relayKeys.DecryptPairingEnvelope(wrapper.EncryptedPairEnvelope, aad);
+                }
+                catch (Exception ex) when (ex is CryptographicException or FormatException or ArgumentException)
+                {
+                    await audit.WriteAsync(new AuditEventEntry(
+                        correlationId, "SecurityAlert_TamperedPairingRequest", "Rejected",
+                        "RELAY", "unknown", "MOBILE", clientIp, LogonScenario.Unknown, "Push",
+                        $"SECURITY ALERT: Rejected encrypted pairing request from {clientIp} — ECIES decryption/AAD verification failed (possible Relay tampering or key swap)."), ct);
+                    return (StatusCodes.Status400BadRequest,
+                        new { message = "Encrypted pairing request failed cryptographic verification.", correlationId });
+                }
+
+                body = JsonSerializer.Deserialize<RelayPairRequest>(plainBytes, RelayJson.Options);
+                pairingWasEncrypted = true;
+            }
+            else
+            {
+                body = JsonSerializer.Deserialize<RelayPairRequest>(req.BodyJson, RelayJson.Options);
+            }
+        }
+        catch
+        {
+            return (StatusCodes.Status400BadRequest, new { message = "Invalid pairing JSON.", correlationId });
+        }
 
         if (body is null ||
             string.IsNullOrWhiteSpace(body.Username) ||
@@ -112,16 +161,6 @@ public sealed class RelayRpcDispatcher(
             return (StatusCodes.Status400BadRequest,
                 new { message = "signingPublicKeySpkiPem is required for native device pairing.", correlationId });
         }
-
-        using var scope = scopeFactory.CreateScope();
-        var enrollment = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
-        var canonicalizer = scope.ServiceProvider.GetRequiredService<IDomainCanonicalizer>();
-        var rateLimiter = scope.ServiceProvider.GetRequiredService<IRateLimiter>();
-        var policyEngine = scope.ServiceProvider.GetRequiredService<IPolicyEngine>();
-
-        var ipRl = rateLimiter.CheckAndConsume($"mobile-pair-ip:{clientIp}", 10, TimeSpan.FromMinutes(15));
-        if (!ipRl.Allowed)
-            return (StatusCodes.Status429TooManyRequests, new { message = "Too many pairing attempts. Try again later.", correlationId });
 
         var normDomain = canonicalizer.Canonicalize(body.Domain);
         var normUser = LogSanitizer.NormalizeUsername(body.Username);
@@ -163,7 +202,7 @@ public sealed class RelayRpcDispatcher(
             // Hardening: Verify WebAuthn create() attestationObject + clientDataJSON on the DC,
             // checking type=="webauthn.create", origin, rpIdHash, UP+UV+AT flags, pairing-code challenge,
             // and extracting the authoritative COSE public key directly from authData.
-            string normPairCode = new string(body.PairingCode.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+            string normPairCode = RelayCrypto.NormalizePairingCodeAscii(body.PairingCode);
             string expectedChallengePayload = $"DGv2|PAIR|{tenantId}|{normPairCode}";
             var regVerifier = scope.ServiceProvider.GetService<IWebAuthnRegistrationVerifier>()
                 ?? new WebAuthnRegistrationVerifier();
@@ -203,25 +242,53 @@ public sealed class RelayRpcDispatcher(
                 effectiveCredId,
                 expectedRpId,
                 expectedOrigin,
-                initialSignCount);
+                initialSignCount,
+                pairingRequestWasEncrypted: pairingWasEncrypted,
+                enforceEncryptedRelayPairing: true);
 
             string routingSecret = relayKeys.SignPushTokenRegistrationProof(tenantId, device.RelayRoutingId);
+
+            // Compute SHA-256 fingerprints of the exact signing & encryption keys stored on the DC
+            // so the phone verifies its own keys were registered (blocks Relay key-swap MITM).
+            byte[] storedSignSpkiDer = ExtractAnySigningSpkiDer(device.PublicKeySpkiPem);
+            byte[] storedEncSpkiDer = TryExtractSpkiDer(device.EncryptionPublicKeySpkiPem)
+                ?? throw new CryptographicException("Stored device encryption key could not be exported.");
+            string registeredSignFp = RelayCrypto.ComputePublicKeyFingerprint(storedSignSpkiDer);
+            string registeredEncFp = RelayCrypto.ComputePublicKeyFingerprint(storedEncSpkiDer);
+
+            // When paired over E2EE envelope, also encrypt the device bearer token to the device's
+            // ECDH key so the untrusted Relay never observes even the bearer token at pairing time.
+            EncryptedChallengeEnvelope? encryptedBearer = null;
+            string responseBearer = bearer;
+            if (pairingWasEncrypted)
+            {
+                byte[] bearerAad = RelayCrypto.BuildPairingResponseBearerAad(tenantId, device.Id, clientNonce);
+                encryptedBearer = RelayCrypto.EciesEncrypt(storedEncSpkiDer, Encoding.UTF8.GetBytes(bearer), bearerAad);
+                responseBearer = string.Empty;
+            }
 
             return (StatusCodes.Status200OK, new RelayPairResponse(
                 device.Id,
                 device.DeviceName,
-                bearer,
+                responseBearer,
                 device.RelayRoutingId,
                 routingSecret,
                 $"{normDomain}\\{normUser}",
                 tenantId,
                 relayKeys.ServerSigningPublicKeyB64,
                 relayKeys.ServerSigningKeyFingerprint,
-                correlationId));
+                correlationId,
+                registeredSignFp,
+                registeredEncFp,
+                encryptedBearer));
         }
         catch (UnauthorizedAccessException ex)
         {
             return (StatusCodes.Status401Unauthorized, new { message = ex.Message, correlationId });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return (StatusCodes.Status400BadRequest, new { message = ex.Message, correlationId });
         }
         catch (ArgumentException ex)
         {
@@ -374,6 +441,21 @@ public sealed class RelayRpcDispatcher(
         }
 
         return (device, false);
+    }
+
+    private static byte[] ExtractAnySigningSpkiDer(string pem)
+    {
+        try
+        {
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportFromPem(pem);
+            return ecdsa.ExportSubjectPublicKeyInfo();
+        }
+        catch (CryptographicException) { }
+
+        using var rsa = RSA.Create();
+        rsa.ImportFromPem(pem);
+        return rsa.ExportSubjectPublicKeyInfo();
     }
 
     private static byte[]? TryExtractSpkiDer(string? pem)

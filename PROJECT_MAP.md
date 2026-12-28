@@ -49,7 +49,7 @@ DomainGate/
 │   │   ├── Persistence/DomainGateDbContext.cs      # EF Core 9 DbContext with unique indexes & SQLite UTC ms converters
 │   │   ├── Persistence/DatabaseSchemaUpgrader.cs   # Multi-provider (SQLite/SQL Server/PostgreSQL) idempotent schema upgrader & startup DbSet guard
 │   │   ├── Persistence/DatabaseStartupRetry.cs     # Boot-time exponential-backoff DB connectivity retry (SQL/Postgres/socket transient errors only)
-│   │   ├── Security/RelayKeyStore.cs               # Cluster-shared DB-encrypted (ISecretProtector) P-256 relay-client & server-signing key manager
+│   │   ├── Security/RelayKeyStore.cs               # Cluster-shared DB-encrypted (ISecretProtector) P-256 relay-client, server-signing & server-pairing-ecdh key manager
 │   ├── DomainGate.Relay/                           # Standalone single-tenant public Relay (outbound WSS:443 router, native RFC 8291/8292 VAPID Web Push, optional FCM HTTP v1 with fcmEnabled status, /wake-stream, strict AllowedPwaCorsOrigins CORS, opt-in EnablePwa=false universal iOS 16.4+ / Android WebAuthn PWA under wwwroot/app/)
 │   │   ├── Persistence/Repositories.cs             # User, PushChallenge, Machine, Policy, and Audit repositories
 │   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS), strict AuthType.Kerberos LdapKerberos (389 Signing+Sealing), tokenGroups nested SIDs & ActiveDirectoryDomainCanonicalizer

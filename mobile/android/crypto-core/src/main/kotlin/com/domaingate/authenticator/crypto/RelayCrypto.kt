@@ -4,9 +4,12 @@ import com.domaingate.authenticator.data.EncryptedChallengeEnvelope
 import com.domaingate.authenticator.data.PairingQrPayload
 import kotlinx.serialization.json.Json
 import java.security.KeyFactory
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.PrivateKey
+import java.security.SecureRandom
 import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import javax.crypto.Cipher
@@ -75,6 +78,81 @@ object RelayCrypto {
         val hex = digest.copyOfRange(0, 16).joinToString("") { "%02X".format(it) }
         val grouped = hex.chunked(4).joinToString("-")
         return "SHA256:$grouped"
+    }
+
+    fun buildPairingRequestAad(tenantId: String, clientNonce: String): ByteArray =
+        "${tenantId.trim()}|PAIR|${clientNonce.trim()}".toByteArray(Charsets.UTF_8)
+
+    fun buildPairingResponseBearerAad(tenantId: String, deviceId: String, clientNonce: String): ByteArray {
+        val compactId = deviceId.replace("-", "").lowercase()
+        return "${tenantId.trim()}|PAIRRES|$compactId|${clientNonce.trim()}".toByteArray(Charsets.UTF_8)
+    }
+
+    fun verifyRegisteredPairKeyFingerprints(
+        returnedSigningFingerprint: String?,
+        returnedEncryptionFingerprint: String?,
+        expectedSigningFingerprint: String,
+        expectedEncryptionFingerprint: String
+    ): Boolean {
+        if (returnedSigningFingerprint.isNullOrBlank() ||
+            returnedEncryptionFingerprint.isNullOrBlank() ||
+            expectedSigningFingerprint.isBlank() ||
+            expectedEncryptionFingerprint.isBlank()
+        ) return false
+
+        return returnedSigningFingerprint.trim().equals(expectedSigningFingerprint.trim(), ignoreCase = true) &&
+            returnedEncryptionFingerprint.trim().equals(expectedEncryptionFingerprint.trim(), ignoreCase = true)
+    }
+
+    /**
+     * End-to-end encrypts plaintext to DomainGate.Server's P-256 ECDH pairing key using
+     * ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM (byte-for-byte identical to .NET RelayCrypto.EciesEncrypt).
+     */
+    fun eciesEncrypt(
+        recipientSpkiDer: ByteArray,
+        plaintext: ByteArray,
+        aad: ByteArray
+    ): EncryptedChallengeEnvelope {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"))
+        val ephemeral = kpg.generateKeyPair()
+        val epkSpkiDer = ephemeral.public.encoded
+
+        val recipientPub = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(recipientSpkiDer))
+        val ka = KeyAgreement.getInstance("ECDH")
+        ka.init(ephemeral.private)
+        ka.doPhase(recipientPub, true)
+        val sharedSecret = ka.generateSecret()
+
+        val infoPrefix = ECIES_INFO_PREFIX.toByteArray(Charsets.UTF_8)
+        val info = ByteArray(infoPrefix.size + epkSpkiDer.size + recipientSpkiDer.size)
+        System.arraycopy(infoPrefix, 0, info, 0, infoPrefix.size)
+        System.arraycopy(epkSpkiDer, 0, info, infoPrefix.size, epkSpkiDer.size)
+        System.arraycopy(recipientSpkiDer, 0, info, infoPrefix.size + epkSpkiDer.size, recipientSpkiDer.size)
+
+        val aesKey = hkdfSha256(sharedSecret, ByteArray(32), info, AES_KEY_BYTES)
+        val nonce = ByteArray(GCM_NONCE_BYTES).also { SecureRandom().nextBytes(it) }
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(GCM_TAG_BYTES * 8, nonce))
+            cipher.updateAAD(aad)
+            val combined = cipher.doFinal(plaintext)
+            require(combined.size >= GCM_TAG_BYTES) { "Invalid AES-GCM output length" }
+            val ctLen = combined.size - GCM_TAG_BYTES
+            val ciphertext = combined.copyOfRange(0, ctLen)
+            val tag = combined.copyOfRange(ctLen, combined.size)
+
+            val enc = Base64.getEncoder()
+            return EncryptedChallengeEnvelope(
+                epkSpkiB64 = enc.encodeToString(epkSpkiDer),
+                nonceB64 = enc.encodeToString(nonce),
+                ciphertextB64 = enc.encodeToString(ciphertext),
+                tagB64 = enc.encodeToString(tag)
+            )
+        } finally {
+            sharedSecret.fill(0)
+            aesKey.fill(0)
+        }
     }
 
     fun verifyUtf8SignatureDerBase64(

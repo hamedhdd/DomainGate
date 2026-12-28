@@ -254,6 +254,85 @@
     }
   }
 
+  function buildPairingRequestAad(tenantId, clientNonce) {
+    return `${String(tenantId).trim()}|PAIR|${String(clientNonce).trim()}`;
+  }
+
+  function buildPairingResponseBearerAad(tenantId, deviceId, clientNonce) {
+    return `${String(tenantId).trim()}|PAIRRES|${normalizeGuidNoHyphens(deviceId)}|${String(clientNonce).trim()}`;
+  }
+
+  function verifyRegisteredPairKeyFingerprints(returnedSignFp, returnedEncFp, expectedSignFp, expectedEncFp) {
+    if (!returnedEncFp || !expectedEncFp) return false;
+    if (String(returnedEncFp).trim().toUpperCase() !== String(expectedEncFp).trim().toUpperCase()) return false;
+    if (expectedSignFp) {
+      if (!returnedSignFp) return false;
+      if (String(returnedSignFp).trim().toUpperCase() !== String(expectedSignFp).trim().toUpperCase()) return false;
+    }
+    return true;
+  }
+
+  /**
+   * End-to-end encrypts UTF-8 plaintext to DomainGate.Server's P-256 ECDH pairing key
+   * using ephemeral P-256 ECDH -> HKDF-SHA256 -> AES-256-GCM (byte-for-byte parity with .NET RelayCrypto.EciesEncrypt).
+   */
+  async function eciesEncrypt(recipientSpkiDerBytes, plaintextUtf8, aadUtf8) {
+    const epkPair = await crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      ['deriveBits']
+    );
+    const epkSpkiDer = new Uint8Array(await crypto.subtle.exportKey('spki', epkPair.publicKey));
+
+    const recipientPubKey = await crypto.subtle.importKey(
+      'spki',
+      recipientSpkiDerBytes,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      []
+    );
+
+    const sharedBits = await crypto.subtle.deriveBits(
+      { name: 'ECDH', public: recipientPubKey },
+      epkPair.privateKey,
+      256
+    );
+
+    const hkdfBase = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+    const info = concatBytes(ECIES_INFO_PREFIX, epkSpkiDer, recipientSpkiDerBytes);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info },
+      hkdfBase,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt']
+    );
+
+    const nonce = new Uint8Array(12);
+    crypto.getRandomValues(nonce);
+    const combined = new Uint8Array(await crypto.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: nonce,
+        additionalData: utf8Bytes(aadUtf8),
+        tagLength: 128
+      },
+      aesKey,
+      utf8Bytes(plaintextUtf8)
+    ));
+
+    if (combined.length < 16) throw new Error('Invalid AES-GCM encryption output.');
+    const ciphertext = combined.slice(0, combined.length - 16);
+    const tag = combined.slice(combined.length - 16);
+
+    return {
+      epkSpkiB64: bytesToBase64(epkSpkiDer),
+      nonceB64: bytesToBase64(nonce),
+      ciphertextB64: bytesToBase64(ciphertext),
+      tagB64: bytesToBase64(tag)
+    };
+  }
+
   /**
    * Decrypts a DomainGate DGv2 P-256 ECIES envelope (ECDH -> HKDF-SHA256 -> AES-256-GCM).
    */
@@ -369,6 +448,10 @@
     generateNonExtractableAccountKeys,
     signApprovalV2,
     verifyServerResponseSignature,
+    buildPairingRequestAad,
+    buildPairingResponseBearerAad,
+    verifyRegisteredPairKeyFingerprints,
+    eciesEncrypt,
     eciesDecrypt,
     decodePairingQrUri
   };

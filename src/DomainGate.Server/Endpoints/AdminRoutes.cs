@@ -1125,7 +1125,8 @@ public static class AdminRoutes
                     Username: user.SamAccountName,
                     PairingCode: result.PairingCode,
                     ServerSignPubKeyB64: relayKeys.ServerSigningPublicKeyB64,
-                    ServerKeyFingerprint: relayKeys.ServerSigningKeyFingerprint);
+                    ServerKeyFingerprint: relayKeys.ServerSigningKeyFingerprint,
+                    ServerEncryptionPublicKeySpkiB64: relayKeys.ServerPairingEncryptionPublicKeyB64);
                 string qrUri = RelayCrypto.EncodePairingQrUri(qrPayload);
                 string? pwaBase = !string.IsNullOrWhiteSpace(relayOptions.PwaOrigin)
                     ? relayOptions.PwaOrigin.Trim().TrimEnd('/')

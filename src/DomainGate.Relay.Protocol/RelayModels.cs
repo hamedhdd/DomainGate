@@ -121,7 +121,11 @@ public sealed record PairingQrPayload(
     string Username,
     string PairingCode,
     string ServerSignPubKeyB64,
-    string ServerKeyFingerprint);
+    string ServerKeyFingerprint,
+    string? ServerEncryptionPublicKeySpkiB64 = null);
+
+public sealed record RelayEncryptedPairRequest(
+    EncryptedChallengeEnvelope EncryptedPairEnvelope);
 
 public sealed record RelayPairRequest(
     string Domain,
@@ -146,7 +150,10 @@ public sealed record RelayPairResponse(
     string TenantId,
     string ServerSignPubKeyB64,
     string ServerKeyFingerprint,
-    string CorrelationId);
+    string CorrelationId,
+    string? RegisteredSigningKeyFingerprint = null,
+    string? RegisteredEncryptionKeyFingerprint = null,
+    EncryptedChallengeEnvelope? EncryptedDeviceBearerToken = null);
 
 public sealed record RelayPendingResponse(
     Guid DeviceId,

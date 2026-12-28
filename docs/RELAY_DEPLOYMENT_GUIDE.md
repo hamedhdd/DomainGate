@@ -4,18 +4,19 @@ Each DomainGate customer or environment deploys its **own isolated, single-tenan
 
 ---
 
-## 1. Zero-Knowledge Security Guarantees
+## 1. Zero-Knowledge Security Guarantees (`v2.8.0+`)
 - **No user data on the Relay:** The Relay stores only the configured `TenantId`, the Auth Server's P-256 `AllowedServerPublicKeyPem`, and an opaque map of `deviceRoutingId -> pushToken`.
+- **End-to-End Encrypted Pairing (`encryptedPairEnvelope`, `v2.8.0+`):** Pairing requests (username, one-time pairing code, and device public keys) are ECIES-encrypted directly to the Domain Controller's QR-pinned `server-pairing-ecdh` P-256 public key with `aad = "{tenantId}|PAIR|{clientNonce}"`, and the returned device bearer token is ECIES-encrypted back to the phone's encryption key. The DC signs SHA-256 fingerprints of the stored signing and encryption keys in the pair response, which the app verifies before completing pairing—stopping a compromised Relay from swapping device keys or reading pairing secrets.
 - **End-to-End Encrypted Challenges (ECIES):** All challenge details (`user`, `machineName`, `clientIp`, `scenario`) are encrypted by the Auth Server to the phone's hardware P-256 ECDH key. The Relay sees only opaque ciphertext.
-- **Server-Signed Responses (`DGv2|RES`):** Every RPC response is signed by the Auth Server's DPAPI-sealed `data\server-signing.key.dpapi`. The Android app pins this key fingerprint from the pairing QR code and rejects any unsigned or tampered response.
-- **Biometric-Bound Approvals (`DGv2`):** Every approval or fraud report is signed inside Android StrongBox/Keystore unlocked by live `BiometricPrompt` (`CryptoObject`).
+- **Server-Signed Responses (`DGv2|RES`):** Every RPC response is signed by the Auth Server's cluster-shared `server-signing` P-256 key. The app pins this key fingerprint from the pairing QR code and rejects any unsigned, tampered, or replayed response.
+- **Biometric-Bound Approvals (`DGv2`):** Every approval or fraud report is signed inside Android StrongBox/Keystore unlocked by live `BiometricPrompt` (`CryptoObject`), or by hardware WebAuthn (`UV=1`) verified directly by the Domain Controller for opt-in PWA authenticators.
 
 ---
 
 ## 2. Step-by-Step Setup (New Dedicated Relay)
 
 ### Step A — Get your Auth Server's Relay Client Public Key
-On `v2.4.1+`, `DomainGate.Server` automatically stores both cluster-shared P-256 identity keys (`relay-client` and `server-signing`) in the shared database (`RelayIdentityKeys` table), encrypted with your cluster master key (`HaMasterKeyBase64` / `master.key.dpapi`). Every HA node automatically shares the exact same keys! (Existing `v2.4.0` installs with local `data\*.key.dpapi` files are migrated seamlessly into the database on first boot.)
+On `v2.8.0+`, `DomainGate.Server` automatically stores all three cluster-shared P-256 identity keys (`relay-client`, `server-signing`, and `server-pairing-ecdh`) in the shared database (`RelayIdentityKeys` table), encrypted with your cluster master key (`HaMasterKeyBase64` / `master.key.dpapi`). Every HA node automatically shares the exact same keys! (Existing installs are upgraded seamlessly on first boot.)
 
 Retrieve `relayClientPublicKeyPem` from the authenticated Admin Console dashboard API (`/api/v1/admin/dashboard` → `relay.relayClientPublicKeyPem`).
 
@@ -112,8 +113,8 @@ gradle :app:assembleRelease -PappId=com.customername.authenticator --no-daemon
 ### Pairing & Everyday Sign-In Flow
 1. In Admin Console → **Users & Factors** → open a user → click **Issue push pairing code** → a scannable **QR code** (`domaingate://pair?d=...`) appears with the server's `SHA256:...` key fingerprint. (An **iPhone / Android PWA Link** is emitted only if the user's matched policy enables **Allow web-app authenticators** AND the user is not a privileged/Tier-0 AD account.)
 2. **Option A — Native Android Authenticator App (`mobile/android`) (Recommended, Mandatory for Admins):**
-   - Open **DomainGate Authenticator** on Android → tap **+** → scan the QR code → verify the fingerprint → tap **Pair this device**.
-   - Hardware StrongBox/TEE keys and signed APK code keep the Relay completely untrusted even if the Relay host is compromised.
+   - Open **DomainGate Authenticator** on Android (`v2.8.0+`) → tap **+** → scan the QR code → verify the fingerprint → tap **Pair this device**.
+   - **End-to-end untrusted Relay from pairing onwards (`v2.8.0+`):** Because pairing requests are ECIES-encrypted to the QR-pinned `server-pairing-ecdh` key (`aad = "{tenantId}|PAIR|{clientNonce}"`), plaintext downgrades are refused for all `v2.8.0+` codes, the DC returns signed SHA-256 fingerprints of the stored device keys plus an ECIES-encrypted bearer token, and the signed APK runs hardware StrongBox/TEE keys locally, the native Android app keeps the Relay genuinely untrusted from pairing onwards. *(Note: Prior to `v2.8.0`, native pairing transmitted device public keys and pairing codes over Relay-terminated TLS, so pairing depended on Relay honesty; if upgrading from `< v2.8.0` after any suspected Relay compromise, revoke and re-pair older devices.)*
 3. **Option B — Universal iPhone (iOS 16.4+) & Android PWA (Opt-In for Non-Privileged Users):**
    - **Security & Trust Model (`v2.7.1+`):**
      - `Relay:EnablePwa` is **`false` by default**. We **strongly recommend** hosting the static PWA (`src/DomainGate.Relay/wwwroot/app/`) on a separate **company-controlled static site** (`DomainGate:Relay:PwaOrigin` on the DC + `Relay:AllowedPwaCorsOrigins` on the Relay, keeping `Relay:EnablePwa = false`) rather than serving it from the public Relay. If you set `Relay:EnablePwa = true`, the Relay delivers the web-app code and becomes **security-critical** (harden the host, use read-only rootfs/containers, and restrict SSH/TLS).

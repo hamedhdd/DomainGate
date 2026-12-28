@@ -97,5 +97,37 @@ class RelayCryptoVectorTest {
         assertEquals(qrObj["pairingCode"]!!.jsonPrimitive.content, decodedQr.pairingCode)
         assertEquals(qrObj["serverKeyFingerprint"]!!.jsonPrimitive.content, decodedQr.serverKeyFingerprint)
     }
+
+    @Test
+    fun verifyEciesEncryptRoundTripAndRegisteredKeyFingerprintConfirmation() {
+        val kpg = java.security.KeyPairGenerator.getInstance("EC")
+        kpg.initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
+        val serverKp = kpg.generateKeyPair()
+        val aad = RelayCrypto.buildPairingRequestAad("corp-prod", "0123456789abcdef0123456789abcdef")
+        val payload = """{"domain":"CORP","username":"alice","pairingCode":"ABCDE-12345"}""".toByteArray(Charsets.UTF_8)
+
+        val env = RelayCrypto.eciesEncrypt(serverKp.public.encoded, payload, aad)
+        val plain = RelayCrypto.eciesDecrypt(serverKp.private, serverKp.public.encoded, env, aad)
+        assertArrayEquals(payload, plain)
+
+        // Tampered AAD (e.g. swapped clientNonce) MUST fail decryption
+        val wrongAad = RelayCrypto.buildPairingRequestAad("corp-prod", "ffffffffffffffffffffffffffffffff")
+        var failed = false
+        try {
+            RelayCrypto.eciesDecrypt(serverKp.private, serverKp.public.encoded, env, wrongAad)
+        } catch (_: Exception) {
+            failed = true
+        }
+        assertTrue("Tampered AAD must fail ECIES decryption", failed)
+
+        // Registered key fingerprint confirmation MUST refuse mismatched signing or encryption keys
+        val fpA = "SHA256:AAAA-BBBB-CCCC-DDDD-1111-2222-3333-4444"
+        val fpB = "SHA256:5555-6666-7777-8888-9999-0000-AAAA-BBBB"
+        val fpEvil = "SHA256:DEAD-BEEF-DEAD-BEEF-DEAD-BEEF-DEAD-BEEF"
+        assertTrue(RelayCrypto.verifyRegisteredPairKeyFingerprints(fpA, fpB, fpA, fpB))
+        assertFalse(RelayCrypto.verifyRegisteredPairKeyFingerprints(fpEvil, fpB, fpA, fpB))
+        assertFalse(RelayCrypto.verifyRegisteredPairKeyFingerprints(fpA, fpEvil, fpA, fpB))
+        assertFalse(RelayCrypto.verifyRegisteredPairKeyFingerprints(null, fpB, fpA, fpB))
+    }
 }
 

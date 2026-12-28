@@ -581,13 +581,19 @@ public sealed class RelayEndToEndTests
             new RelayRpcRequest("pending", null, null, null, "{}", ""), RelayJson.Options);
         Assert.Equal(HttpStatusCode.BadRequest, missingNonceResp.StatusCode);
 
-        // 5c. Valid pairing WITH P-256 ECIES encryption key & fresh clientNonce succeeds and returns signed response bound to clientNonce
+        // 5c. Valid E2EE pairing WITH P-256 ECIES encryptedPairEnvelope & fresh clientNonce succeeds,
+        // returns signed response with registered key fingerprints + ECIES-encrypted deviceBearerToken (empty plaintext bearer!)
         string pairNonce = NewNonce();
         var pairBody = new RelayPairRequest(
             "ABR", "hamed", pairingCode, "Pixel 9 Pro",
             phoneSignKey.ExportSubjectPublicKeyInfoPem(),
             Convert.ToBase64String(phoneEncKey.ExportSubjectPublicKeyInfo()));
-        var pairRpc = new RelayRpcRequest("pair", null, null, null, JsonSerializer.Serialize(pairBody, RelayJson.Options), pairNonce);
+        var pairEncEnv = RelayCrypto.EciesEncrypt(
+            relayKeys.ServerPairingEncryptionPublicKeySpkiDer,
+            Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pairBody, RelayJson.Options)),
+            RelayCrypto.BuildPairingRequestAad(tenantId, pairNonce));
+        var pairRpc = new RelayRpcRequest("pair", null, null, null,
+            JsonSerializer.Serialize(new RelayEncryptedPairRequest(pairEncEnv), RelayJson.Options), pairNonce);
         var pairHttpResp = await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", pairRpc, RelayJson.Options);
         Assert.Equal(HttpStatusCode.OK, pairHttpResp.StatusCode);
 
@@ -598,8 +604,21 @@ public sealed class RelayEndToEndTests
         string expectedPairCanon = RelayCrypto.BuildServerResponseCanonical(tenantId, pairNonce, "pair", "", 200, pairEnvelope.BodyJson);
         Assert.True(RelayCrypto.VerifyUtf8SignatureBase64(relayKeys.ServerSigningPublicKeySpkiDer, expectedPairCanon, pairEnvelope.ServerSignatureBase64!));
 
-        var pairData = JsonSerializer.Deserialize<RelayPairResponse>(pairEnvelope.BodyJson, RelayJson.Options)!;
-        Assert.Equal(relayKeys.ServerSigningKeyFingerprint, pairData.ServerKeyFingerprint);
+        var rawPairData = JsonSerializer.Deserialize<RelayPairResponse>(pairEnvelope.BodyJson, RelayJson.Options)!;
+        Assert.Equal(relayKeys.ServerSigningKeyFingerprint, rawPairData.ServerKeyFingerprint);
+        Assert.Equal(string.Empty, rawPairData.DeviceBearerToken);
+        Assert.NotNull(rawPairData.EncryptedDeviceBearerToken);
+        Assert.True(RelayCrypto.VerifyRegisteredPairKeyFingerprints(
+            rawPairData.RegisteredSigningKeyFingerprint,
+            rawPairData.RegisteredEncryptionKeyFingerprint,
+            RelayCrypto.ComputePublicKeyFingerprint(phoneSignKey.ExportSubjectPublicKeyInfo()),
+            RelayCrypto.ComputePublicKeyFingerprint(phoneEncKey.ExportSubjectPublicKeyInfo())));
+        string decryptedBearer = Encoding.UTF8.GetString(RelayCrypto.EciesDecrypt(
+            phoneEncKey,
+            rawPairData.EncryptedDeviceBearerToken!,
+            RelayCrypto.BuildPairingResponseBearerAad(tenantId, rawPairData.DeviceId, pairNonce)));
+        Assert.False(string.IsNullOrWhiteSpace(decryptedBearer));
+        var pairData = rawPairData with { DeviceBearerToken = decryptedBearer };
 
         // 6. Register FCM token (forged rejected 401; real accepted 200)
         var badTokenReg = await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/push-token",
@@ -763,6 +782,273 @@ public sealed class RelayEndToEndTests
         Assert.Null(tokenStore.Get(pairData.DeviceRoutingId));
 
         // Clean shutdown
+        cts.Cancel();
+        await connector.StopAsync(CancellationToken.None);
+        await relayApp.StopAsync();
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
+
+    [Fact]
+    public async Task RelayMitmKeySwapDuringPairing_ServerRejectsTamperedAndDowngradedRequests_AndClientRefusesMismatchedKeyFingerprints()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-mitm-pair-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "dc.db");
+        string tenantId = "corp-mitm";
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+
+        var relayKeys = new RelayKeyStore(tempDir);
+        var dcServices = new ServiceCollection();
+        dcServices.AddLogging();
+        dcServices.AddDbContext<DomainGateDbContext>(o => o.UseSqlite($"Data Source={dbPath}"));
+        dcServices.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
+        dcServices.AddSingleton<ITokenHasher>(new HmacTokenHasher(RandomNumberGenerator.GetBytes(32)));
+        dcServices.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
+        dcServices.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
+        dcServices.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
+        dcServices.AddSingleton<IWebAuthnAssertionVerifier, DomainGate.Core.Crypto.WebAuthnAssertionVerifier>();
+        dcServices.AddSingleton<IWebAuthnRegistrationVerifier, DomainGate.Core.Crypto.WebAuthnRegistrationVerifier>();
+        dcServices.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
+        dcServices.AddSingleton<IDomainCanonicalizer>(IdentityDomainCanonicalizer.Instance);
+        dcServices.AddScoped<IConsumedTokenStore, EfConsumedTokenStore>();
+        dcServices.AddScoped<IDecisionTokenService>(sp => new HmacDecisionTokenService(RandomNumberGenerator.GetBytes(32), sp.GetRequiredService<IConsumedTokenStore>()));
+        dcServices.AddScoped<IUserRepository, UserRepository>();
+        dcServices.AddScoped<IPushChallengeRepository, PushChallengeRepository>();
+        dcServices.AddScoped<IMachineRepository, MachineRepository>();
+        dcServices.AddScoped<IPolicyRepository, PolicyRepository>();
+        dcServices.AddScoped<ITrustedMachineSessionRepository, TrustedMachineSessionRepository>();
+        dcServices.AddScoped<IAuditRepository, AuditRepository>();
+        dcServices.AddScoped<IAuditLogger, CompositeAuditLogger>();
+        dcServices.AddScoped<IActiveDirectoryService>(_ => new StubAdService(
+            new AdUserInfo("CORP", "bob", "bob@corp.local", "CN=Bob,DC=corp,DC=local", "Bob", [], true)));
+        dcServices.AddScoped<IPolicyEngine, PolicyEngine>();
+        dcServices.AddScoped<MfaOrchestrator>();
+        dcServices.AddScoped<EnrollmentService>();
+        dcServices.AddSingleton(relayKeys);
+
+        // Initialize DB and issue pairing code for bob (sets PushPairingCodeRequiresEncryption = true)
+        string bobPairCode;
+        Guid bobUserId;
+        var relayClientOpts = new RelayClientOptions { Url = "http://127.0.0.1:1", TenantId = tenantId, AllowInsecureHttpForDevelopment = true };
+        dcServices.AddSingleton(relayClientOpts);
+        dcServices.AddSingleton<RelayRpcDispatcher>();
+
+        await using var initSp = dcServices.BuildServiceProvider();
+        using (var scope = initSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            await relayKeys.InitializeFromDatabaseAsync(db, scope.ServiceProvider.GetRequiredService<ISecretProtector>());
+
+            db.PolicyRules.Add(new DomainPolicyRule
+            {
+                Name = "All",
+                Priority = 10,
+                TargetAdGroup = "*",
+                RequireForLogon = true,
+                RequireForRdp = true,
+                RequirePushNumberMatching = true,
+                IsEnabled = true
+            });
+            var bob = new UserAccount { Domain = "CORP", SamAccountName = "bob", DisplayName = "Bob" };
+            db.Users.Add(bob);
+            await db.SaveChangesAsync();
+            bobUserId = bob.Id;
+
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            bobPairCode = (await enroll.IssuePushPairingCodeAsync(bob.Id, 15, "superadmin")).PairingCode;
+        }
+
+        // Start a COMPROMISED test Relay that can tamper with forwarded "pair" RPC frames!
+        string mitmMode = "none";
+        using var attackerSignKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var attackerEncKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        string capturedWireRequestBody = string.Empty;
+        string capturedWireResponseBody = string.Empty;
+
+        var relayOpts = new RelayOptions
+        {
+            TenantId = tenantId,
+            AllowedServerPublicKeyPems = [relayKeys.RelayClientPublicKeyPem],
+            MaxPayloadBytes = 65536,
+            RpcTimeoutSeconds = 10
+        };
+        var relayBuilder = WebApplication.CreateBuilder();
+        relayBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+        relayBuilder.Services.AddSingleton(relayOpts);
+        relayBuilder.Services.AddSingleton<IRelayTokenStore>(new RelayTokenStore(relayOpts));
+        relayBuilder.Services.AddSingleton<IPushNotificationSender>(new RecordingPushSender());
+        relayBuilder.Services.AddSingleton<RelayConnectionPool>();
+
+        await using var relayApp = relayBuilder.Build();
+        relayApp.UseWebSockets();
+        relayApp.MapGet("/v1/connect", async (HttpContext ctx, RelayConnectionPool pool) =>
+        {
+            if (!pool.TryValidateConnectHandshake(
+                ctx.Request.Headers["X-DG-Tenant"],
+                ctx.Request.Headers["X-DG-Timestamp"],
+                ctx.Request.Headers["X-DG-Nonce"],
+                ctx.Request.Headers["X-DG-Signature"]))
+                return Results.Unauthorized();
+            using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+            await pool.HandleServerSocketAsync(ws, ctx.RequestAborted);
+            return Results.Empty;
+        });
+        relayApp.MapPost("/v1/t/{tid}/rpc", async (string tid, HttpContext ctx, RelayConnectionPool pool) =>
+        {
+            var rpcReq = await JsonSerializer.DeserializeAsync<RelayRpcRequest>(ctx.Request.Body, RelayJson.Options, ctx.RequestAborted);
+            var forwarded = rpcReq! with { ClientIp = "198.51.100.50" };
+            capturedWireRequestBody = forwarded.BodyJson;
+
+            if (forwarded.Action == "pair")
+            {
+                if (mitmMode == "downgrade-plaintext-swap")
+                {
+                    // Compromised Relay strips encryptedPairEnvelope and substitutes attacker's keys in plaintext!
+                    var evilPair = new RelayPairRequest(
+                        "CORP", "bob", bobPairCode, "Attacker Phone",
+                        attackerSignKey.ExportSubjectPublicKeyInfoPem(),
+                        Convert.ToBase64String(attackerEncKey.ExportSubjectPublicKeyInfo()));
+                    forwarded = forwarded with { BodyJson = JsonSerializer.Serialize(evilPair, RelayJson.Options) };
+                }
+                else if (mitmMode == "tamper-ciphertext")
+                {
+                    // Compromised Relay flips bytes inside encryptedPairEnvelope
+                    var w = JsonSerializer.Deserialize<RelayEncryptedPairRequest>(forwarded.BodyJson, RelayJson.Options)!;
+                    byte[] ct = Convert.FromBase64String(w.EncryptedPairEnvelope.CiphertextB64);
+                    ct[0] ^= 0xFF;
+                    var badEnv = w.EncryptedPairEnvelope with { CiphertextB64 = Convert.ToBase64String(ct) };
+                    forwarded = forwarded with { BodyJson = JsonSerializer.Serialize(new RelayEncryptedPairRequest(badEnv), RelayJson.Options) };
+                }
+                else if (mitmMode == "swap-client-nonce")
+                {
+                    // Compromised Relay alters clientNonce (breaks ECIES AAD binding!)
+                    forwarded = forwarded with { ClientNonce = NewNonce() };
+                }
+            }
+
+            var (avail, resp) = await pool.ForwardRpcAsync(forwarded, ctx.RequestAborted);
+            if (!avail || resp is null) return Results.StatusCode(503);
+            capturedWireResponseBody = resp.BodyJson;
+            return Results.Json(resp, RelayJson.Options);
+        });
+
+        await relayApp.StartAsync();
+        string relayBaseUrl = relayApp.Services.GetRequiredService<IServer>()
+            .Features.Get<IServerAddressesFeature>()!.Addresses.First();
+
+        // Rebind RelayConnectorHostedService to live test Relay URL
+        relayClientOpts.Url = relayBaseUrl;
+        dcServices.AddSingleton<RelayConnectorHostedService>();
+        await using var dcSp = dcServices.BuildServiceProvider();
+        var connector = dcSp.GetRequiredService<RelayConnectorHostedService>();
+        using var cts = new CancellationTokenSource();
+        await connector.StartAsync(cts.Token);
+        for (int i = 0; i < 50 && !connector.GetStatusSnapshot().Connected; i++) await Task.Delay(100);
+        Assert.True(connector.GetStatusSnapshot().Connected);
+
+        using var phoneHttp = new HttpClient { BaseAddress = new Uri(relayBaseUrl) };
+        using var phoneSignKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var phoneEncKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        string phoneSignFp = RelayCrypto.ComputePublicKeyFingerprint(phoneSignKey.ExportSubjectPublicKeyInfo());
+        string phoneEncFp = RelayCrypto.ComputePublicKeyFingerprint(phoneEncKey.ExportSubjectPublicKeyInfo());
+        string attackerSignFp = RelayCrypto.ComputePublicKeyFingerprint(attackerSignKey.ExportSubjectPublicKeyInfo());
+
+        RelayRpcRequest BuildPhoneEncryptedPair(string nonce)
+        {
+            var reqObj = new RelayPairRequest(
+                "CORP", "bob", bobPairCode, "Bob Pixel 9",
+                phoneSignKey.ExportSubjectPublicKeyInfoPem(),
+                Convert.ToBase64String(phoneEncKey.ExportSubjectPublicKeyInfo()));
+            var env = RelayCrypto.EciesEncrypt(
+                relayKeys.ServerPairingEncryptionPublicKeySpkiDer,
+                Encoding.UTF8.GetBytes(JsonSerializer.Serialize(reqObj, RelayJson.Options)),
+                RelayCrypto.BuildPairingRequestAad(tenantId, nonce));
+            return new RelayRpcRequest("pair", null, null, null,
+                JsonSerializer.Serialize(new RelayEncryptedPairRequest(env), RelayJson.Options), nonce);
+        }
+
+        // ATTACK 1: Compromised Relay downgrades encryptedPairEnvelope to plaintext with attacker's keys -> REJECTED (400)!
+        mitmMode = "downgrade-plaintext-swap";
+        var atk1 = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", BuildPhoneEncryptedPair(NewNonce()), RelayJson.Options))
+            .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
+        Assert.Equal(400, atk1!.StatusCode);
+
+        // ATTACK 2: Compromised Relay tampers with encryptedPairEnvelope ciphertext -> REJECTED (400)!
+        mitmMode = "tamper-ciphertext";
+        var atk2 = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", BuildPhoneEncryptedPair(NewNonce()), RelayJson.Options))
+            .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
+        Assert.Equal(400, atk2!.StatusCode);
+
+        // ATTACK 3: Compromised Relay changes clientNonce (AAD mismatch) -> REJECTED (400)!
+        mitmMode = "swap-client-nonce";
+        var atk3 = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", BuildPhoneEncryptedPair(NewNonce()), RelayJson.Options))
+            .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
+        Assert.Equal(400, atk3!.StatusCode);
+
+        // Confirm SIEM security alerts were recorded and NO attacker device was registered
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PlaintextPairingRejected"));
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_TamperedPairingRequest"));
+            Assert.Equal(0, await db.PushDevices.CountAsync());
+        }
+
+        // CLEAN PASS: Honest forwarding -> Relay NEVER sees pairing code, username, device keys, or bearer token!
+        mitmMode = "none";
+        string cleanNonce = NewNonce();
+        var cleanResp = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc", BuildPhoneEncryptedPair(cleanNonce), RelayJson.Options))
+            .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
+        Assert.Equal(200, cleanResp!.StatusCode);
+        Assert.DoesNotContain(bobPairCode, capturedWireRequestBody, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("BEGIN PUBLIC KEY", capturedWireRequestBody, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("dgd_", capturedWireResponseBody, StringComparison.OrdinalIgnoreCase);
+
+        var pairData = JsonSerializer.Deserialize<RelayPairResponse>(cleanResp.BodyJson, RelayJson.Options)!;
+        Assert.Equal(string.Empty, pairData.DeviceBearerToken);
+        Assert.NotNull(pairData.EncryptedDeviceBearerToken);
+
+        // Phone confirms BOTH registered key fingerprints match its own keys (and refuses any mismatched attacker fingerprint!)
+        Assert.True(RelayCrypto.VerifyRegisteredPairKeyFingerprints(
+            pairData.RegisteredSigningKeyFingerprint, pairData.RegisteredEncryptionKeyFingerprint, phoneSignFp, phoneEncFp));
+        Assert.False(RelayCrypto.VerifyRegisteredPairKeyFingerprints(
+            attackerSignFp, pairData.RegisteredEncryptionKeyFingerprint, phoneSignFp, phoneEncFp));
+
+        // Phone decrypts its bearer token using its own ECDH key (attacker cannot decrypt!)
+        byte[] bearerAad = RelayCrypto.BuildPairingResponseBearerAad(tenantId, pairData.DeviceId, cleanNonce);
+        string realBearer = Encoding.UTF8.GetString(RelayCrypto.EciesDecrypt(phoneEncKey, pairData.EncryptedDeviceBearerToken!, bearerAad));
+        Assert.StartsWith("dgd_", realBearer);
+        Assert.ThrowsAny<CryptographicException>(() =>
+            RelayCrypto.EciesDecrypt(attackerEncKey, pairData.EncryptedDeviceBearerToken!, bearerAad));
+
+        // LEGACY PRE-UPGRADE QR FALLBACK: A pre-v2.8.0 pairing code (PushPairingCodeRequiresEncryption == false)
+        // is allowed plaintext ONCE and emits SecurityAlert_LegacyPlaintextPairingUsed.
+        string legacyCode;
+        using (var scope = dcSp.CreateScope())
+        {
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            legacyCode = (await enroll.IssuePushPairingCodeAsync(bobUserId, 15, "superadmin")).PairingCode;
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var bobRow = await db.Users.FirstAsync(u => u.Id == bobUserId);
+            bobRow.PushPairingCodeRequiresEncryption = false; // Simulate pre-v2.8.0 DB row
+            await db.SaveChangesAsync();
+        }
+        var legacyPlainBody = new RelayPairRequest(
+            "CORP", "bob", legacyCode, "Legacy Pre-2.8 Phone",
+            phoneSignKey.ExportSubjectPublicKeyInfoPem(),
+            Convert.ToBase64String(phoneEncKey.ExportSubjectPublicKeyInfo()));
+        var legacyResp = await (await phoneHttp.PostAsJsonAsync($"/v1/t/{tenantId}/rpc",
+            new RelayRpcRequest("pair", null, null, null, JsonSerializer.Serialize(legacyPlainBody, RelayJson.Options), NewNonce()), RelayJson.Options))
+            .Content.ReadFromJsonAsync<RelayRpcResponse>(RelayJson.Options);
+        Assert.Equal(200, legacyResp!.StatusCode);
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_LegacyPlaintextPairingUsed"));
+        }
+
         cts.Cancel();
         await connector.StopAsync(CancellationToken.None);
         await relayApp.StopAsync();
@@ -1183,13 +1469,23 @@ public sealed class RelayEndToEndTests
         var (adminAttB64, adminRegCdB64) = BuildTestWebAuthnRegistration(
             pwaWebAuthnKey, null, pwaRpId, pwaOrigin, $"DGv2|PAIR|{tenantId}|{normAdminPairCode}", credIdBytes);
 
+        static RelayRpcRequest EncryptPairRpc(RelayKeyStore keys, string tid, RelayPairRequest p, string nonce)
+        {
+            var env = RelayCrypto.EciesEncrypt(
+                keys.ServerPairingEncryptionPublicKeySpkiDer,
+                Encoding.UTF8.GetBytes(JsonSerializer.Serialize(p, RelayJson.Options)),
+                RelayCrypto.BuildPairingRequestAad(tid, nonce));
+            return new RelayRpcRequest("pair", null, null, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayEncryptedPairRequest(env), RelayJson.Options), nonce);
+        }
+
         // 3. PWA pairing MUST be rejected (403) when AllowWebAppAuthenticators == false
         var blockedPairBody = new RelayPairRequest(
             "CORP", "alice", alicePairCode, "iPhone (PWA)", pwaSignPem, pwaEncB64,
             DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin,
             WebAuthnAttestationObjectBase64: aliceAttB64, WebAuthnClientDataJsonBase64: aliceRegCdB64);
         var blockedResp = await dispatcher.DispatchAsync("req-1",
-            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(blockedPairBody, RelayJson.Options), NewNonce()),
+            EncryptPairRpc(relayKeys, tenantId, blockedPairBody, NewNonce()),
             CancellationToken.None);
         Assert.Equal(403, blockedResp.StatusCode);
 
@@ -1208,29 +1504,42 @@ public sealed class RelayEndToEndTests
             DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin,
             WebAuthnAttestationObjectBase64: adminAttB64, WebAuthnClientDataJsonBase64: adminRegCdB64);
         var adminResp = await dispatcher.DispatchAsync("req-2",
-            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(adminPairBody, RelayJson.Options), NewNonce()),
+            EncryptPairRpc(relayKeys, tenantId, adminPairBody, NewNonce()),
             CancellationToken.None);
         Assert.Equal(403, adminResp.StatusCode);
 
         // 6. Standard user with wrong webAuthnOrigin OR missing attestationObject MUST be rejected (400)
         var wrongOrigBody = blockedPairBody with { WebAuthnOrigin = "https://evil-relay.example" };
         var wrongOrigResp = await dispatcher.DispatchAsync("req-3",
-            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(wrongOrigBody, RelayJson.Options), NewNonce()),
+            EncryptPairRpc(relayKeys, tenantId, wrongOrigBody, NewNonce()),
             CancellationToken.None);
         Assert.Equal(400, wrongOrigResp.StatusCode);
 
         var missingAttBody = blockedPairBody with { WebAuthnAttestationObjectBase64 = null, WebAuthnClientDataJsonBase64 = null };
         var missingAttResp = await dispatcher.DispatchAsync("req-3b",
-            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(missingAttBody, RelayJson.Options), NewNonce()),
+            EncryptPairRpc(relayKeys, tenantId, missingAttBody, NewNonce()),
             CancellationToken.None);
         Assert.Equal(400, missingAttResp.StatusCode);
 
-        // 7. Standard user with valid matching attestationObject + clientDataJSON succeeds and persists Platform='pwa' + WebAuthn binding
+        // 7. Standard user with valid encryptedPairEnvelope + attestationObject + clientDataJSON succeeds
+        string okNonce = NewNonce();
         var okPairResp = await dispatcher.DispatchAsync("req-4",
-            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(blockedPairBody, RelayJson.Options), NewNonce()),
+            EncryptPairRpc(relayKeys, tenantId, blockedPairBody, okNonce),
             CancellationToken.None);
         Assert.Equal(200, okPairResp.StatusCode);
-        var paired = JsonSerializer.Deserialize<RelayPairResponse>(okPairResp.BodyJson, RelayJson.Options)!;
+        var rawPaired = JsonSerializer.Deserialize<RelayPairResponse>(okPairResp.BodyJson, RelayJson.Options)!;
+        Assert.Equal(string.Empty, rawPaired.DeviceBearerToken);
+        Assert.NotNull(rawPaired.EncryptedDeviceBearerToken);
+        Assert.True(RelayCrypto.VerifyRegisteredPairKeyFingerprints(
+            rawPaired.RegisteredSigningKeyFingerprint,
+            rawPaired.RegisteredEncryptionKeyFingerprint,
+            RelayCrypto.ComputePublicKeyFingerprint(pwaWebAuthnKey.ExportSubjectPublicKeyInfo()),
+            RelayCrypto.ComputePublicKeyFingerprint(pwaEncKey.ExportSubjectPublicKeyInfo())));
+        string pwaBearer = Encoding.UTF8.GetString(RelayCrypto.EciesDecrypt(
+            pwaEncKey,
+            rawPaired.EncryptedDeviceBearerToken!,
+            RelayCrypto.BuildPairingResponseBearerAad(tenantId, rawPaired.DeviceId, okNonce)));
+        var paired = rawPaired with { DeviceBearerToken = pwaBearer };
 
         using (var scope = dcSp.CreateScope())
         {

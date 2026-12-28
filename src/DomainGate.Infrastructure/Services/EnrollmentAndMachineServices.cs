@@ -164,7 +164,7 @@ public sealed class EnrollmentService
     private static string NormalizeInviteCode(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
-        return new string(raw.Trim().ToUpperInvariant().Where(char.IsLetterOrDigit).ToArray());
+        return new string(raw.Trim().Where(char.IsAsciiLetterOrDigit).ToArray()).ToUpperInvariant();
     }
 
     /// <summary>
@@ -499,6 +499,7 @@ public sealed class EnrollmentService
         user.PushPairingCodeHash = _hasher.Hash(raw);
         user.PushPairingCodeExpiresAtUtc = expires;
         user.PushPairingCodeFailedAttempts = 0;
+        user.PushPairingCodeRequiresEncryption = true;
         await _users.SaveChangesAsync(ct);
 
         string actor = string.IsNullOrWhiteSpace(issuedByAdmin) ? "admin" : LogSanitizer.NormalizeUsername(issuedByAdmin);
@@ -518,6 +519,7 @@ public sealed class EnrollmentService
         user.PushPairingCodeHash = null;
         user.PushPairingCodeExpiresAtUtc = null;
         user.PushPairingCodeFailedAttempts = 0;
+        user.PushPairingCodeRequiresEncryption = false;
         await _users.SaveChangesAsync(ct);
 
         string actor = string.IsNullOrWhiteSpace(revokedByAdmin) ? "admin" : LogSanitizer.NormalizeUsername(revokedByAdmin);
@@ -541,7 +543,9 @@ public sealed class EnrollmentService
         string? webAuthnCredentialId = null,
         string? webAuthnRpId = null,
         string? webAuthnOrigin = null,
-        long initialWebAuthnSignCount = 0)
+        long initialWebAuthnSignCount = 0,
+        bool pairingRequestWasEncrypted = false,
+        bool enforceEncryptedRelayPairing = false)
     {
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(username);
@@ -560,6 +564,27 @@ public sealed class EnrollmentService
                 normDomain, normUser, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
                 "Rejected mobile pairing: no active pairing code or user disabled."), ct);
             throw new UnauthorizedAccessException("Invalid or expired pairing code.");
+        }
+
+        // SECURITY (Relay E2EE Pairing): Refuse plaintext pairing downgrades for all v2.8.0+ pairing codes
+        // issued with a server-pairing-ecdh key. Only pre-upgrade QR codes (PushPairingCodeRequiresEncryption == false)
+        // may fall back to plaintext during the short rollout window, emitting a SIEM SecurityAlert.
+        if (enforceEncryptedRelayPairing && !pairingRequestWasEncrypted)
+        {
+            if (user.PushPairingCodeRequiresEncryption)
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    correlationId, "SecurityAlert_PlaintextPairingRejected", "Rejected",
+                    user.Domain, user.SamAccountName, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
+                    $"SECURITY ALERT: Rejected unencrypted Relay pairing attempt for {user.Domain}\\{user.SamAccountName} from {clientIp}; pairing code requires encryptedPairEnvelope (possible Relay MITM downgrade or outdated app < v2.8.0)."), ct);
+                throw new InvalidOperationException(
+                    "Encrypted pairing is required for this QR code. Update your DomainGate Authenticator app to v2.8.0+ and try again.");
+            }
+
+            await _audit.WriteAsync(new AuditEventEntry(
+                correlationId, "SecurityAlert_LegacyPlaintextPairingUsed", "Warning",
+                user.Domain, user.SamAccountName, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
+                $"SECURITY ALERT: Accepted legacy unencrypted Relay pairing for pre-upgrade QR code ({user.Domain}\\{user.SamAccountName}, IP {clientIp})."), ct);
         }
 
         if (!_hasher.Verify(normCode, user.PushPairingCodeHash!))
@@ -617,6 +642,7 @@ public sealed class EnrollmentService
         user.PushPairingCodeHash = null;
         user.PushPairingCodeExpiresAtUtc = null;
         user.PushPairingCodeFailedAttempts = 0;
+        user.PushPairingCodeRequiresEncryption = false;
 
         string bearer = "dgd_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
         string routingId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();

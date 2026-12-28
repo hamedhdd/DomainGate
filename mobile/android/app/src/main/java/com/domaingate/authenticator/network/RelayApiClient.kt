@@ -58,28 +58,67 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
                 "Server key fingerprint mismatch in QR code."
             }
 
+            val serverPairEncB64 = qr.serverEncryptionPublicKeySpkiB64?.trim()
+            require(!serverPairEncB64.isNullOrBlank()) {
+                "Pairing QR code is missing the server encryption key (requires DomainGate Server v2.8.0+)."
+            }
+            val serverPairEncSpkiDer = Base64.getDecoder().decode(serverPairEncB64)
+
+            val localSignSpkiDer = keyManager.getSigningPublicKeySpkiDer(accountId)
+            val localEncSpkiDer = keyManager.getEncryptionPublicKeySpkiDer(accountId)
+            val localSignFp = RelayCrypto.computePublicKeyFingerprint(localSignSpkiDer)
+            val localEncFp = RelayCrypto.computePublicKeyFingerprint(localEncSpkiDer)
+
             val pairBody = RelayPairRequest(
                 domain = qr.domain,
                 username = qr.username,
                 pairingCode = qr.pairingCode,
                 deviceName = deviceName,
-                signingPublicKeySpkiPem = keyManager.exportSigningPublicKeyPem(accountId),
-                encryptionPublicKeySpkiB64 = keyManager.exportEncryptionPublicKeySpkiB64(accountId)
+                signingPublicKeySpkiPem = RelayCrypto.spkiDerToPem(localSignSpkiDer),
+                encryptionPublicKeySpkiB64 = Base64.getEncoder().encodeToString(localEncSpkiDer)
             )
+            val clientNonce = generateClientNonceHex()
+            val pairPlainBytes = RelayCrypto.json.encodeToString(pairBody).toByteArray(Charsets.UTF_8)
+            val pairAad = RelayCrypto.buildPairingRequestAad(qr.tenantId, clientNonce)
+            val encEnvelope = RelayCrypto.eciesEncrypt(serverPairEncSpkiDer, pairPlainBytes, pairAad)
+            val wrappedBody = RelayEncryptedPairRequest(encEnvelope)
+
             val rpcResp = sendRpc(
                 relayBaseUrl = qr.relayUrl,
                 tenantId = qr.tenantId,
                 action = "pair",
                 deviceId = null,
                 bearerToken = null,
-                bodyJson = RelayCrypto.json.encodeToString(pairBody),
-                pinnedServerSignSpkiDer = pinnedSpkiDer
+                bodyJson = RelayCrypto.json.encodeToString(wrappedBody),
+                pinnedServerSignSpkiDer = pinnedSpkiDer,
+                explicitClientNonce = clientNonce
             )
 
             if (rpcResp.statusCode != 200) {
                 error("Pairing rejected (HTTP ${rpcResp.statusCode}): ${rpcResp.bodyJson}")
             }
-            RelayCrypto.json.decodeFromString<RelayPairResponse>(rpcResp.bodyJson)
+            val parsed = RelayCrypto.json.decodeFromString<RelayPairResponse>(rpcResp.bodyJson)
+
+            // Confirm the Domain Controller actually stored THIS phone's signing & encryption keys (blocks Relay key-swap MITM).
+            if (!RelayCrypto.verifyRegisteredPairKeyFingerprints(
+                    parsed.registeredSigningKeyFingerprint,
+                    parsed.registeredEncryptionKeyFingerprint,
+                    localSignFp,
+                    localEncFp
+                )
+            ) {
+                error("Server registered different device keys than this phone generated — refusing pairing (possible Relay tampering).")
+            }
+
+            val bearerToken = if (parsed.encryptedDeviceBearerToken != null) {
+                val encPriv = keyManager.getEncryptionPrivateKey(accountId)
+                val bearerAad = RelayCrypto.buildPairingResponseBearerAad(parsed.tenantId, parsed.deviceId, clientNonce)
+                String(RelayCrypto.eciesDecrypt(encPriv, localEncSpkiDer, parsed.encryptedDeviceBearerToken, bearerAad), Charsets.UTF_8)
+            } else {
+                parsed.deviceBearerToken
+            }
+            require(bearerToken.isNotBlank()) { "Server response did not contain a valid device bearer token." }
+            parsed.copy(deviceBearerToken = bearerToken)
         }
     }
 
@@ -180,9 +219,10 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
         deviceId: String?,
         bearerToken: String?,
         bodyJson: String,
-        pinnedServerSignSpkiDer: ByteArray
+        pinnedServerSignSpkiDer: ByteArray,
+        explicitClientNonce: String? = null
     ): RelayRpcResponse {
-        val clientNonce = generateClientNonceHex()
+        val clientNonce = explicitClientNonce?.takeIf { it.isNotBlank() } ?: generateClientNonceHex()
         val rpcRequest = RelayRpcRequest(
             action = action,
             deviceId = deviceId,

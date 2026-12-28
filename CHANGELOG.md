@@ -2,6 +2,20 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.8.0] - 2026-12-28
+
+### Security (End-to-End Encrypted Pairing, Registered Key Confirmation & Encrypted Bearer Token)
+- **Closed Relay Key-Swap MITM During Pairing (`RelayKeyStore.cs`, `RelayModels.cs`, `RelayCrypto.cs`, `RelayRpcDispatcher.cs`, `AdminRoutes.cs`, `EnrollmentAndMachineServices.cs`):**
+  - Added a third cluster-shared NIST P-256 ECDH identity key (`server-pairing-ecdh`) persisted in `RelayIdentityKeys` encrypted with the cluster HA master key, and embedded its public key (`serverEncryptionPublicKeySpkiB64`) in every pairing QR code (`PairingQrPayload`) and `pwaPairingUrl`.
+  - Mobile apps (native Android `v2.8.0` and PWA `v2.8.0`) now ECIES-encrypt the entire pairing request (`username`, `pairingCode`, device public keys, and WebAuthn registration data) to `server-pairing-ecdh` with `aad = "{tenantId}|PAIR|{clientNonce}"` and transmit only `{ encryptedPairEnvelope }` through the Relay.
+  - Added `Users.PushPairingCodeRequiresEncryption` (idempotently migrated across SQLite, SQL Server, and PostgreSQL): every `v2.8.0+` pairing code strictly refuses plaintext downgrade (`SecurityAlert_PlaintextPairingRejected`), while in-flight pre-upgrade QR codes remain usable during rollout with a `SecurityAlert_LegacyPlaintextPairingUsed` SIEM alert. Tampered envelopes or swapped `clientNonce` values fail ECIES decryption (`SecurityAlert_TamperedPairingRequest`).
+  - `RelayPairResponse` (signed by `server-signing`) now includes `registeredSigningKeyFingerprint` and `registeredEncryptionKeyFingerprint` (SHA-256 fingerprints of the exact keys persisted by the DC) plus an ECIES-encrypted `encryptedDeviceBearerToken` (`aad = "{tenantId}|PAIRRES|{deviceId:N}|{clientNonce}"`, leaving plaintext `deviceBearerToken` empty). Both Android and PWA refuse pairing if either returned fingerprint does not match the device's own keys.
+  - Native Android pairing now keeps the Relay genuinely untrusted from pairing onwards.
+- **Android & PWA Client Upgrades (`RelayCrypto.kt`, `RelayApiClient.kt`, `HardwareKeyManager.kt`, `Models.kt`, `crypto.js`, `app.js`, `sw.js`):**
+  - Implemented `eciesEncrypt` (P-256 ECDH + HKDF-SHA256 + AES-256-GCM) and `verifyRegisteredPairKeyFingerprints` in both Kotlin (`:crypto-core`, bumped Android app to `2.8.0` / `versionCode 280`) and WebCrypto (`crypto.js`), verified end-to-end across `.NET`, Kotlin, and Chromium Playwright tests.
+- **ASCII-Only Pairing Code Normalization (`RelayCrypto.cs`, `EnrollmentAndMachineServices.cs`, `RelayRpcDispatcher.cs`):** Standardized pairing/invite code cleanup to `char.IsAsciiLetterOrDigit` on the server to match the browser's `/[^A-Za-z0-9]/g` rule identically.
+- **Documentation (`docs/RELAY_DEPLOYMENT_GUIDE.md`, `README.md`, `PROJECT_MAP.md`):** Updated trust-model documentation to note that prior to `v2.8.0` native pairing depended on the Relay too, and explained how `v2.8.0` E2EE pairing makes the Relay untrusted from pairing onwards for the native Android app while keeping the PWA's documented pairing-time limit clear.
+
 ## [2.7.1] - 2026-12-28
 
 ### Security & Added (WebAuthn Registration Verification, Mass PWA Revocation & Trust-Limit Docs)

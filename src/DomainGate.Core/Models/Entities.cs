@@ -26,6 +26,7 @@ public sealed class UserAccount
     public string? PushPairingCodeHash { get; set; }
     public DateTimeOffset? PushPairingCodeExpiresAtUtc { get; set; }
     public int PushPairingCodeFailedAttempts { get; set; }
+    public bool PushPairingCodeRequiresEncryption { get; set; }
 
     // Helpdesk temporary MFA bypass (one-time or time-limited, fully audited with granting admin & ticket reason).
     public DateTimeOffset? TemporaryBypassUntilUtc { get; set; }

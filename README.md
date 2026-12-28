@@ -48,7 +48,7 @@ Windows Endpoint (LogonUI / ConsentUI)
 
 DomainGate Central Auth Server (.NET 9 / Windows Service / Kestrel)
   ├─ DomainGate.Core           (SOLID interfaces, TOTP, Argon2id, ECDSA P-256 DGv2, Rate Limiter, Policy Engine)
-  ├─ DomainGate.Relay.Protocol (Shared DGv2 wire contracts, P-256 ECIES encryption, server-signed responses)
+  ├─ DomainGate.Relay.Protocol (Shared DGv2 wire contracts, P-256 ECIES pairing/challenge encryption, key-fingerprint confirmation, server-signed responses)
   ├─ DomainGate.Infrastructure (EF Core SQLite/SQL Server/PostgreSQL, AES-256-GCM+DPAPI vault, RelayKeyStore, LDAPS AD)
   ├─ DomainGate.Server         (Auth API, Outbound-Only WSS:443 RelayConnector, Admin Console)
   ├─ DomainGate.Relay          (Standalone single-tenant zero-knowledge public Relay + FCM HTTP v1 wake-up sender)

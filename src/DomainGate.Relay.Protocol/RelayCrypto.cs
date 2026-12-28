@@ -148,6 +148,34 @@ public static class RelayCrypto
         return sorted.Select(n => n.ToString("D2")).ToArray();
     }
 
+    public static string NormalizePairingCodeAscii(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        return new string(raw.Trim().Where(char.IsAsciiLetterOrDigit).ToArray()).ToUpperInvariant();
+    }
+
+    public static byte[] BuildPairingRequestAad(string tenantId, string clientNonce) =>
+        Encoding.UTF8.GetBytes($"{tenantId.Trim()}|PAIR|{clientNonce.Trim()}");
+
+    public static byte[] BuildPairingResponseBearerAad(string tenantId, Guid deviceId, string clientNonce) =>
+        Encoding.UTF8.GetBytes($"{tenantId.Trim()}|PAIRRES|{deviceId:N}|{clientNonce.Trim()}");
+
+    public static bool VerifyRegisteredPairKeyFingerprints(
+        string? returnedSigningFingerprint,
+        string? returnedEncryptionFingerprint,
+        string expectedSigningFingerprint,
+        string expectedEncryptionFingerprint)
+    {
+        if (string.IsNullOrWhiteSpace(returnedSigningFingerprint) ||
+            string.IsNullOrWhiteSpace(returnedEncryptionFingerprint) ||
+            string.IsNullOrWhiteSpace(expectedSigningFingerprint) ||
+            string.IsNullOrWhiteSpace(expectedEncryptionFingerprint))
+            return false;
+
+        return string.Equals(returnedSigningFingerprint.Trim(), expectedSigningFingerprint.Trim(), StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(returnedEncryptionFingerprint.Trim(), expectedEncryptionFingerprint.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
     public static string ComputeSha256Hex(string utf8Text) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(utf8Text))).ToLowerInvariant();
 

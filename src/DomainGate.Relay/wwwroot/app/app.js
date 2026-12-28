@@ -6,7 +6,7 @@
   const Store = window.DGStore;
 
   const state = {
-    config: { tenantId: 'default', vapidPublicKey: '', version: '2.7.1', relayApiBaseUrl: '' },
+    config: { tenantId: 'default', vapidPublicKey: '', version: '2.8.0', relayApiBaseUrl: '' },
     accounts: [],
     activeTab: 'accounts',
     mode: 'install-gate', // install-gate | biometric-gate | main | pair | approval | result
@@ -337,8 +337,8 @@
   }
 
   // ---- Relay DGv2 Signed RPC Client ----
-  async function sendSignedRpc(relayBaseUrl, tenantId, action, deviceId, bearerToken, bodyObj, pinnedSpkiDerBytes) {
-    const clientNonce = C.randomClientNonceHex();
+  async function sendSignedRpc(relayBaseUrl, tenantId, action, deviceId, bearerToken, bodyObj, pinnedSpkiDerBytes, explicitClientNonce) {
+    const clientNonce = explicitClientNonce || C.randomClientNonceHex();
     const base = String(relayBaseUrl || window.location.origin).trim().replace(/\/+$/, '');
     const url = `${base}/v1/t/${encodeURIComponent(tenantId)}/rpc`;
     const bodyJson = JSON.stringify(bodyObj || {});
@@ -820,6 +820,11 @@
         throw new Error('Server key fingerprint mismatch in QR code.');
       }
 
+      if (!qr.serverEncryptionPublicKeySpkiB64) {
+        throw new Error('Pairing QR code is missing the server encryption key (requires DomainGate Server v2.8.0+).');
+      }
+      const serverPairEncSpki = C.base64ToBytes(qr.serverEncryptionPublicKeySpkiB64);
+
       // Provision a per-account hardware-backed WebAuthn signing credential verified directly by the Domain Controller.
       // Challenge is bound to the normalized pairing code; attestationObject + clientDataJSON are sent so the DC
       // verifies type=="webauthn.create", origin, rpIdHash, UV, and extracts the COSE public key authoritatively.
@@ -853,8 +858,16 @@
       }
 
       let signingPublicKeySpkiPem = '';
+      let localSignFp = '';
       if (typeof webAuthnCred.response.getPublicKey === 'function') {
-        try { signingPublicKeySpkiPem = C.extractWebAuthnPublicKeySpkiPem(webAuthnCred); } catch {}
+        try {
+          const spkiBuf = webAuthnCred.response.getPublicKey();
+          if (spkiBuf && spkiBuf.byteLength > 0) {
+            const spkiBytes = new Uint8Array(spkiBuf);
+            signingPublicKeySpkiPem = C.spkiDerToPem(spkiBytes);
+            localSignFp = await C.computePublicKeyFingerprint(spkiBytes);
+          }
+        } catch {}
       }
       const webAuthnCredentialIdBytes = new Uint8Array(webAuthnCred.rawId);
       const webAuthnCredentialId = C.bytesToBase64Url(webAuthnCredentialIdBytes);
@@ -862,26 +875,35 @@
       const webAuthnClientDataJsonBase64 = C.bytesToBase64(new Uint8Array(webAuthnCred.response.clientDataJSON));
 
       const encKeys = await C.generateNonExtractableEncryptionKey();
+      const localEncFp = await C.computePublicKeyFingerprint(encKeys.encryptionPublicKeySpkiDer);
+
+      const pairPayloadObj = {
+        domain: qr.domain,
+        username: qr.username,
+        pairingCode: qr.pairingCode,
+        deviceName: deviceLabel,
+        signingPublicKeySpkiPem,
+        encryptionPublicKeySpkiB64: encKeys.encryptionPublicKeySpkiB64,
+        devicePlatform: 'pwa',
+        webAuthnCredentialId,
+        webAuthnOrigin: window.location.origin,
+        webAuthnAttestationObjectBase64,
+        webAuthnClientDataJsonBase64
+      };
+
+      const clientNonce = C.randomClientNonceHex();
+      const pairAad = C.buildPairingRequestAad(qr.tenantId, clientNonce);
+      const encryptedPairEnvelope = await C.eciesEncrypt(serverPairEncSpki, JSON.stringify(pairPayloadObj), pairAad);
+
       const rpcResp = await sendSignedRpc(
         qr.relayUrl,
         qr.tenantId,
         'pair',
         null,
         null,
-        {
-          domain: qr.domain,
-          username: qr.username,
-          pairingCode: qr.pairingCode,
-          deviceName: deviceLabel,
-          signingPublicKeySpkiPem,
-          encryptionPublicKeySpkiB64: encKeys.encryptionPublicKeySpkiB64,
-          devicePlatform: 'pwa',
-          webAuthnCredentialId,
-          webAuthnOrigin: window.location.origin,
-          webAuthnAttestationObjectBase64,
-          webAuthnClientDataJsonBase64
-        },
-        pinnedSpki
+        { encryptedPairEnvelope },
+        pinnedSpki,
+        clientNonce
       );
 
       if (rpcResp.statusCode !== 200) {
@@ -894,6 +916,29 @@
       }
 
       const pairData = JSON.parse(rpcResp.bodyJson);
+      if (!C.verifyRegisteredPairKeyFingerprints(
+        pairData.registeredSigningKeyFingerprint,
+        pairData.registeredEncryptionKeyFingerprint,
+        localSignFp,
+        localEncFp
+      )) {
+        throw new Error('Server registered different device keys than this device generated — refusing pairing.');
+      }
+
+      let deviceBearerToken = pairData.deviceBearerToken || '';
+      if (pairData.encryptedDeviceBearerToken) {
+        const bearerAad = C.buildPairingResponseBearerAad(pairData.tenantId, pairData.deviceId, clientNonce);
+        deviceBearerToken = await C.eciesDecrypt(
+          encKeys.encryptionPrivateKey,
+          encKeys.encryptionPublicKeySpkiDer,
+          pairData.encryptedDeviceBearerToken,
+          bearerAad
+        );
+      }
+      if (!deviceBearerToken) {
+        throw new Error('Server response did not include a valid device bearer token.');
+      }
+
       const accountRecord = {
         id: crypto.randomUUID ? crypto.randomUUID() : C.randomClientNonceHex(),
         relayUrl: String(qr.relayUrl).trim().replace(/\/+$/, ''),
@@ -903,7 +948,7 @@
         userDisplay: pairData.user,
         deviceId: pairData.deviceId,
         deviceName: pairData.deviceName,
-        deviceBearerToken: pairData.deviceBearerToken,
+        deviceBearerToken,
         deviceRoutingId: pairData.deviceRoutingId,
         routingSecret: pairData.routingSecret,
         serverSignPubKeyB64: pairData.serverSignPubKeyB64,
@@ -1367,7 +1412,7 @@
       const cfgResp = await fetch(cfgPath, { cache: 'no-store' });
       if (cfgResp.ok) {
         state.config = await cfgResp.json();
-        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.7.1'}`;
+        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.8.0'}`;
       }
     } catch {}
 

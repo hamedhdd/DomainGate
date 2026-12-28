@@ -121,11 +121,14 @@ class HardwareKeyManager(private val context: Context) {
         }
     }
 
-    fun exportSigningPublicKeyPem(accountId: String): String {
+    fun getSigningPublicKeySpkiDer(accountId: String): ByteArray {
         val cert = keyStore.getCertificate(signAlias(accountId))
             ?: error("Signing key missing for account $accountId")
-        return RelayCrypto.spkiDerToPem(cert.publicKey.encoded)
+        return cert.publicKey.encoded
     }
+
+    fun exportSigningPublicKeyPem(accountId: String): String =
+        RelayCrypto.spkiDerToPem(getSigningPublicKeySpkiDer(accountId))
 
     fun exportEncryptionPublicKeySpkiB64(accountId: String): String =
         Base64.getEncoder().encodeToString(getEncryptionPublicKeySpkiDer(accountId))

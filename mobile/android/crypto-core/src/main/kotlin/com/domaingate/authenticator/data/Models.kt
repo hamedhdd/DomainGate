@@ -11,7 +11,13 @@ data class PairingQrPayload(
     val username: String,
     val pairingCode: String,
     val serverSignPubKeyB64: String,
-    val serverKeyFingerprint: String
+    val serverKeyFingerprint: String,
+    val serverEncryptionPublicKeySpkiB64: String? = null
+)
+
+@Serializable
+data class RelayEncryptedPairRequest(
+    val encryptedPairEnvelope: EncryptedChallengeEnvelope
 )
 
 @Serializable
@@ -67,14 +73,17 @@ data class RelayPairRequest(
 data class RelayPairResponse(
     val deviceId: String,
     val deviceName: String,
-    val deviceBearerToken: String,
+    val deviceBearerToken: String = "",
     val deviceRoutingId: String,
     val routingSecret: String,
     val user: String,
     val tenantId: String,
     val serverSignPubKeyB64: String,
     val serverKeyFingerprint: String,
-    val correlationId: String
+    val correlationId: String,
+    val registeredSigningKeyFingerprint: String? = null,
+    val registeredEncryptionKeyFingerprint: String? = null,
+    val encryptedDeviceBearerToken: EncryptedChallengeEnvelope? = null
 )
 
 @Serializable

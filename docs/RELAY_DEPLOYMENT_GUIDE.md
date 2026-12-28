@@ -109,10 +109,9 @@ gradle :app:assembleRelease -PappId=com.customername.authenticator --no-daemon
 ### Pairing & Everyday Sign-In Flow
 1. In Admin Console → **Users & Factors** → open a user → click **Issue push pairing code** → a scannable **QR code** (`domaingate://pair?d=...`) and an **iPhone / Android PWA Link** (`https://<relay>/app/#pair=...`) appear with the server's `SHA256:...` key fingerprint.
 2. **Option A — Universal iPhone (iOS 16.4+) & Android PWA (Zero App Store / Zero Firebase):**
-   - Open `https://relay.yourdomain.com/app/` (or open the `#pair=...` link directly) on iPhone Safari or Android Chrome.
-   - **On iPhone:** Tap **Share → Add to Home Screen**, then open **DomainGate** from the Home Screen icon (required by Apple for background Web Push).
-   - Tap **+** → scan the QR code (or confirm the opened link) → tap **Pair this device** → tap **Enable** for Web Push notifications (delivered natively via `DomainGate.Relay`'s built-in RFC 8291/8292 VAPID sender to Apple `web.push.apple.com` and Google `fcm.googleapis.com` with zero Apple/Firebase credentials!).
-   - Optionally enable **Biometric confirmation** in **Diagnostics** to require Face ID / Touch ID / Fingerprint via WebAuthn before approving sign-ins.
+   - Open `https://relay.yourdomain.com/app/` on iPhone Safari or Android Chrome — **browser-tab mode is blocked by default** and immediately presents the **Install DomainGate app** prompt (Android) or **Safari → Share → Add to Home Screen** steps (iPhone).
+   - Launch **DomainGate** from the Home Screen icon → tap **Enable Face ID / Fingerprint** (mandatory WebAuthn platform biometrics are required before pairing or approving sign-ins).
+   - Tap **+** → scan the QR code (or paste the URI) → verify biometrics to pair → tap **Enable** for Web Push notifications (delivered natively via `DomainGate.Relay`'s built-in RFC 8291/8292 VAPID sender to Apple `web.push.apple.com` and Google `fcm.googleapis.com` with zero Apple/Firebase credentials).
    - *Security note:* Because the Relay serves the PWA JavaScript, harden the Relay host (read-only filesystem / strict SSH keys) and prefer the native Android app for Tier-0 Domain Admins.
 3. **Option B — Native Android Authenticator App (`mobile/android`):**
    - Open **DomainGate Authenticator** on Android → tap **+** → scan the QR code → verify the fingerprint → tap **Pair this device**.

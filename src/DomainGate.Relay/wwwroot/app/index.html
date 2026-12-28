@@ -15,9 +15,108 @@
   <link rel="stylesheet" href="/app/styles.css" />
 </head>
 <body>
-  <div id="appShell" class="app-shell">
+  <div id="appShell" class="app-shell shell-fullscreen">
+    <!-- MANDATORY INSTALL GATE (blocks browser-tab usage completely) -->
+    <main id="viewInstallGate" class="view gate-view">
+      <div class="gate-hero">
+        <div class="gate-icon gate-icon-shield" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12,2L4,5V11.09C4,16.14 7.41,20.85 12,22C16.59,20.85 20,16.14 20,11.09V5L12,2ZM13.5,16H10.5L11.1,12.2C10.1,11.8 9.5,10.9 9.5,9.8C9.5,8.4 10.6,7.3 12,7.3C13.4,7.3 14.5,8.4 14.5,9.8C14.5,10.9 13.9,11.8 12.9,12.2L13.5,16Z" />
+          </svg>
+        </div>
+        <h1 class="gate-title">Install DomainGate Authenticator</h1>
+        <p class="gate-desc">Browser tab mode is disabled. Install DomainGate to your phone's Home Screen so persistent keys, lock-screen push alerts, and biometrics work reliably.</p>
+      </div>
+
+      <!-- Native one-tap install card (Android Chrome / Edge / supported browsers) -->
+      <section id="installNativeCard" class="card hidden">
+        <h2 class="card-title">Install app on this device</h2>
+        <p id="installNativeDesc" class="card-copy">Tap below to install DomainGate Authenticator directly onto your Home Screen, then launch it from the installed app icon.</p>
+        <button id="btnTriggerInstall" type="button" class="btn btn-primary btn-full">Install DomainGate app</button>
+        <p id="installNativeStatus" class="card-copy hidden"></p>
+      </section>
+
+      <!-- iOS Safari guided install steps -->
+      <section id="installIosCard" class="card hidden">
+        <h2 class="card-title">Install on iPhone or iPad</h2>
+        <ol class="step-list">
+          <li class="step-item">
+            <span class="step-num">1</span>
+            <span>Open this page in <strong>Safari</strong> and tap the <strong>Share</strong> button
+              <span class="inline-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+                  <polyline points="16 6 12 2 8 6" />
+                  <line x1="12" y1="2" x2="12" y2="15" />
+                </svg>
+              </span>
+              in the bottom toolbar.</span>
+          </li>
+          <li class="step-item">
+            <span class="step-num">2</span>
+            <span>Scroll down and tap <strong>Add to Home Screen</strong>, then tap <strong>Add</strong>.</span>
+          </li>
+          <li class="step-item">
+            <span class="step-num">3</span>
+            <span>Close this browser tab and open <strong>DomainGate</strong> from your Home Screen icon.</span>
+          </li>
+        </ol>
+      </section>
+
+      <!-- Generic / Android manual fallback steps -->
+      <section id="installManualCard" class="card">
+        <h2 class="card-title">Install from your browser menu</h2>
+        <ol class="step-list">
+          <li class="step-item">
+            <span class="step-num">1</span>
+            <span>Open your browser menu (three dots in Chrome or Edge).</span>
+          </li>
+          <li class="step-item">
+            <span class="step-num">2</span>
+            <span>Tap <strong>Install app</strong> or <strong>Add to Home screen</strong> and confirm.</span>
+          </li>
+          <li class="step-item">
+            <span class="step-num">3</span>
+            <span>Launch <strong>DomainGate</strong> from your Home Screen icon.</span>
+          </li>
+        </ol>
+      </section>
+
+      <!-- Preserved pairing link notice if user clicked #pair=... before installing -->
+      <section id="installPendingPairCard" class="notice hidden">
+        <p class="notice-title">Pairing link detected</p>
+        <p class="notice-desc">Copy this pairing URI before installing, then paste it (or scan the QR code) after opening the installed app.</p>
+        <button id="btnCopyPendingPair" type="button" class="btn btn-outline btn-full">Copy pairing URI</button>
+      </section>
+
+      <p class="gate-footnote">Requires an installed Home Screen app and device biometrics (Face ID, Touch ID, or fingerprint).</p>
+    </main>
+
+    <!-- MANDATORY BIOMETRIC GATE (blocks installed app until WebAuthn platform biometrics are verified) -->
+    <main id="viewBiometricGate" class="view gate-view hidden">
+      <div class="gate-hero">
+        <div class="gate-icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 11c0 3.517-1.009 6.799-2.753 9.571m-3.44-2.04l.054-.09A13.916 13.916 0 0 0 8 11a4 4 0 1 1 8 0c0 1.017-.07 2.019-.203 3m-2.118 6.844A21.88 21.88 0 0 0 15.171 17m3.839 1.132c.645-2.266.99-4.659.99-7.132A8 8 0 0 0 8 4.07M3 15.364c.64-1.319 1-2.8 1-4.364 0-1.457.39-2.823 1.07-4" />
+          </svg>
+        </div>
+        <h1 id="bioGateTitle" class="gate-title">Biometrics required</h1>
+        <p id="bioGateDesc" class="gate-desc">DomainGate Authenticator requires Face ID, Touch ID, or device fingerprint verification before pairing or approving Windows sign-ins.</p>
+      </div>
+
+      <section class="card">
+        <h2 id="bioGateCardTitle" class="card-title">Set up device biometric lock</h2>
+        <p id="bioGateCardCopy" class="card-copy">Tap below to bind your device's built-in biometric authenticator. Every sign-in approval will require a live biometric check.</p>
+        <p id="bioGateError" class="form-error hidden"></p>
+        <button id="btnEnableMandatoryBio" type="button" class="btn btn-primary btn-full">Enable Face ID / Fingerprint</button>
+        <button id="btnRecheckBio" type="button" class="btn btn-outline btn-full hidden">Recheck device biometrics</button>
+      </section>
+
+      <p class="gate-footnote">Devices without Face ID, Touch ID, fingerprint, or secure screen lock cannot use DomainGate Authenticator.</p>
+    </main>
+
     <!-- ACCOUNTS VIEW -->
-    <main id="viewAccounts" class="view">
+    <main id="viewAccounts" class="view hidden">
       <header class="top-header">
         <div class="brand-lockup">
           <div class="brand-mark" aria-hidden="true">
@@ -38,17 +137,6 @@
         </button>
       </header>
 
-      <!-- iOS Add to Home Screen onboarding card (shown only in iOS Safari browser tab) -->
-      <section id="iosInstallCard" class="notice notice-warn hidden" aria-label="Install on iPhone">
-        <p class="notice-title">Add to Home Screen for iPhone push alerts</p>
-        <p class="notice-desc">Apple enables background Web Push notifications only after you open DomainGate from your Home Screen.</p>
-        <ol class="ios-steps">
-          <li>Tap the Share button in Safari</li>
-          <li>Select Add to Home Screen, then tap Add</li>
-          <li>Reopen DomainGate from the Home Screen icon</li>
-        </ol>
-      </section>
-
       <!-- Push notification activation notice -->
       <section id="pushEnableNotice" class="notice notice-warn hidden">
         <div class="notice-row">
@@ -66,7 +154,7 @@
       <!-- Empty state -->
       <section id="emptyAccountsCard" class="card">
         <h2 class="card-title">No accounts paired yet</h2>
-        <p class="card-copy">Tap the + button above to scan the pairing QR code from your DomainGate Admin Console or Self-Service Portal. Your browser generates non-extractable P-256 keys stored locally on this device.</p>
+        <p class="card-copy">Tap the + button above to scan the pairing QR code from your DomainGate Admin Console or Self-Service Portal. Your device generates non-extractable P-256 keys protected by mandatory biometrics.</p>
       </section>
 
       <!-- Active accounts controls -->
@@ -103,7 +191,11 @@
           </div>
           <div class="detail-row">
             <span class="detail-k">Installed mode</span>
-            <span id="diagStandalone" class="detail-v">Browser tab</span>
+            <span id="diagStandalone" class="detail-v">Installed app</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Biometric lock</span>
+            <span id="diagBiometric" class="detail-v">Required and active</span>
           </div>
           <div class="detail-row">
             <span class="detail-k">Persistent vault</span>
@@ -111,19 +203,7 @@
           </div>
         </div>
         <button id="btnDiagEnablePush" type="button" class="btn btn-outline btn-full hidden">Enable Web Push notifications</button>
-      </section>
-
-      <section id="biometricCard" class="card">
-        <div class="toggle-row">
-          <div>
-            <h2 class="card-title">Biometric confirmation</h2>
-            <p id="biometricDesc" class="card-copy">Require Face ID, Touch ID, or device fingerprint before approving sign-ins.</p>
-          </div>
-          <label class="switch" aria-label="Require biometric confirmation">
-            <input id="toggleBiometric" type="checkbox" />
-            <span class="switch-track"></span>
-          </label>
-        </div>
+        <button id="btnReenrollBio" type="button" class="btn btn-outline btn-full">Re-verify biometric lock</button>
         <p id="biometricStatus" class="form-error hidden"></p>
       </section>
 
@@ -192,7 +272,7 @@
           <input id="inputDeviceLabel" type="text" class="input" maxlength="64" autocomplete="off" />
         </div>
         <p id="pairSubmitError" class="form-error hidden"></p>
-        <button id="btnConfirmPair" type="button" class="btn btn-primary btn-full">Pair this device</button>
+        <button id="btnConfirmPair" type="button" class="btn btn-primary btn-full">Verify biometrics and pair</button>
       </div>
 
       <button id="btnCancelPair" type="button" class="btn btn-outline btn-full">Cancel</button>
@@ -247,7 +327,7 @@
       <p id="approvalError" class="form-error hidden"></p>
 
       <div class="deny-actions">
-        <button id="btnApproveFallback" type="button" class="btn btn-approve btn-full hidden">Approve sign-in</button>
+        <button id="btnApproveFallback" type="button" class="btn btn-approve btn-full hidden">Approve with biometrics</button>
         <div class="deny-pair">
           <button id="btnDeny" type="button" class="btn btn-outline">Deny</button>
           <button id="btnFraud" type="button" class="btn btn-danger">This wasn't me</button>
@@ -267,7 +347,7 @@
   </div>
 
   <!-- BOTTOM NAVIGATION -->
-  <nav id="bottomNav" class="bottom-nav" aria-label="Main navigation">
+  <nav id="bottomNav" class="bottom-nav hidden" aria-label="Main navigation">
     <div class="bottom-nav-inner">
       <button id="navAccounts" type="button" class="nav-tab active" aria-current="page">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

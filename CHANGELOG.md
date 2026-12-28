@@ -2,6 +2,15 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.6.1] - 2026-12-28
+
+### Security & Changed (Mandatory Installed PWA & Biometric Enforcement)
+- **Strict Home-Screen Install Gate (`wwwroot/app/index.html`, `app.js`, `styles.css`):**
+  - Blocked browser-tab usage of the DomainGate Authenticator PWA completely (`!isStandaloneMode()`). Opening `/app/` in a normal browser tab now immediately presents an install gate: capturing `beforeinstallprompt` at script load for a one-tap **Install DomainGate app** prompt on Android Chrome/Edge, and a 3-step visual **Safari → Share → Add to Home Screen** guide on iPhone/iPad (with one-tap copy if opened from a `#pair=...` link).
+- **Mandatory Platform Biometrics (`app.js`, `index.html`, `sw.js`):**
+  - Removed the optional biometric toggle and enforced WebAuthn platform biometrics (`Face ID`, `Touch ID`, or device fingerprint with `userVerification: "required"`) as a hard prerequisite inside the installed PWA.
+  - Devices without platform biometrics enabled are blocked on `viewBiometricGate` until biometrics are configured; pairing accounts, approving/denying sign-ins, and removing accounts all strictly require live biometric verification.
+
 ## [2.6.0] - 2026-12-28
 
 ### Added (Universal iOS 16.4+ & Android PWA + Native VAPID Web Push)

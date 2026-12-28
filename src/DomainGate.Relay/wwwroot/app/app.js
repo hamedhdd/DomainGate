@@ -1,4 +1,4 @@
-/* DomainGate Authenticator PWA — Universal iOS (16.4+) & Android DGv2 Controller */
+/* DomainGate Authenticator PWA — Strict Standalone + Mandatory Biometrics Controller */
 (function () {
   'use strict';
 
@@ -6,11 +6,13 @@
   const Store = window.DGStore;
 
   const state = {
-    config: { tenantId: 'default', vapidPublicKey: '', version: '2.6.0' },
+    config: { tenantId: 'default', vapidPublicKey: '', version: '2.6.1' },
     accounts: [],
     activeTab: 'accounts',
-    mode: 'main', // main | pair | approval | result
+    mode: 'install-gate', // install-gate | biometric-gate | main | pair | approval | result
     parsedQr: null,
+    pendingInitialPairUri: '',
+    pendingInitialChallengeId: '',
     activeChallenge: null,
     pendingRemoval: null,
     isBusy: false,
@@ -21,11 +23,22 @@
     cameraRafId: null,
     swRegistration: null,
     webPushSubscribed: false,
-    biometricEnabled: false,
+    deferredInstallPrompt: null,
+    biometricsSupported: false,
+    biometricsEnrolled: false,
     webauthnCredId: null
   };
 
   const $ = (id) => document.getElementById(id);
+
+  // Capture beforeinstallprompt immediately at script load so early browser install prompts are never missed
+  window.addEventListener('beforeinstallprompt', (ev) => {
+    ev.preventDefault();
+    state.deferredInstallPrompt = ev;
+    if (document.readyState !== 'loading' && !isStandaloneMode()) {
+      renderInstallGate();
+    }
+  });
 
   function isIosDevice() {
     const ua = navigator.userAgent || '';
@@ -33,7 +46,13 @@
   }
 
   function isStandaloneMode() {
-    return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    return window.matchMedia('(display-mode: standalone)').matches ||
+      window.matchMedia('(display-mode: fullscreen)').matches ||
+      window.navigator.standalone === true;
+  }
+
+  function isAppUnlockedAndReady() {
+    return isStandaloneMode() && state.biometricsSupported && state.biometricsEnrolled && state.webauthnCredId != null;
   }
 
   function defaultDeviceLabel() {
@@ -41,7 +60,7 @@
     if (/iPhone/i.test(ua)) return 'iPhone (PWA)';
     if (/iPad/i.test(ua)) return 'iPad (PWA)';
     if (/Android/i.test(ua)) return 'Android (PWA)';
-    return 'Web Authenticator (PWA)';
+    return 'Installed Authenticator (PWA)';
   }
 
   function formatScenario(scenario) {
@@ -54,14 +73,26 @@
     }
   }
 
-  // ---- View Switching ----
-  function setMode(nextMode) {
+  // ---- View Switching & Mandatory Gate Enforcement ----
+  function setMode(requestedMode) {
+    let nextMode = requestedMode;
+
+    // Hard security gate 1: browser tab mode is never allowed to access authenticator functionality.
+    if (!isStandaloneMode()) {
+      nextMode = 'install-gate';
+    } else if (!isAppUnlockedAndReady()) {
+      // Hard security gate 2: installed app cannot run without platform biometrics enrolled.
+      nextMode = 'biometric-gate';
+    }
+
     state.mode = nextMode;
     stopCamera();
     if (nextMode !== 'approval') clearCountdown();
 
     const shell = $('appShell');
     const nav = $('bottomNav');
+    $('viewInstallGate').classList.toggle('hidden', nextMode !== 'install-gate');
+    $('viewBiometricGate').classList.toggle('hidden', nextMode !== 'biometric-gate');
     $('viewAccounts').classList.toggle('hidden', !(nextMode === 'main' && state.activeTab === 'accounts'));
     $('viewDiagnostics').classList.toggle('hidden', !(nextMode === 'main' && state.activeTab === 'diagnostics'));
     $('viewPair').classList.toggle('hidden', nextMode !== 'pair');
@@ -78,6 +109,175 @@
     $('navDiagnostics').setAttribute('aria-current', state.activeTab === 'diagnostics' ? 'page' : 'false');
   }
 
+  // ---- Gate 1: Install Gate UI ----
+  function renderInstallGate() {
+    const ios = isIosDevice();
+    const hasNativePrompt = Boolean(state.deferredInstallPrompt);
+
+    $('installNativeCard').classList.toggle('hidden', !hasNativePrompt);
+    $('installIosCard').classList.toggle('hidden', !ios);
+    $('installManualCard').classList.toggle('hidden', ios || hasNativePrompt);
+
+    if (state.pendingInitialPairUri) {
+      $('installPendingPairCard').classList.remove('hidden');
+    } else {
+      $('installPendingPairCard').classList.add('hidden');
+    }
+
+    setMode('install-gate');
+  }
+
+  async function triggerNativeInstallPrompt() {
+    const promptEv = state.deferredInstallPrompt;
+    if (!promptEv) {
+      $('installNativeCard').classList.add('hidden');
+      $('installManualCard').classList.remove('hidden');
+      return;
+    }
+
+    const btn = $('btnTriggerInstall');
+    const status = $('installNativeStatus');
+    btn.disabled = true;
+    try {
+      await promptEv.prompt();
+      const choice = await promptEv.userChoice;
+      if (choice && choice.outcome === 'accepted') {
+        state.deferredInstallPrompt = null;
+        btn.textContent = 'Installing…';
+        status.textContent = 'App installed. Close this browser tab and open DomainGate from your Home Screen icon.';
+        status.classList.remove('hidden');
+      } else {
+        btn.disabled = false;
+        status.textContent = 'Installation is required before DomainGate Authenticator can be used.';
+        status.classList.remove('hidden');
+      }
+    } catch {
+      btn.disabled = false;
+      $('installManualCard').classList.remove('hidden');
+    }
+  }
+
+  // ---- Gate 2: Mandatory WebAuthn Platform Biometrics ----
+  async function checkPlatformBiometricsSupport() {
+    if (!window.PublicKeyCredential || !navigator.credentials || typeof navigator.credentials.create !== 'function') {
+      return { apiPresent: false, uvpaReady: false };
+    }
+    if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAsync === 'function') {
+      try {
+        const uvpaReady = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAsync();
+        return { apiPresent: true, uvpaReady: Boolean(uvpaReady) };
+      } catch {
+        return { apiPresent: true, uvpaReady: false };
+      }
+    }
+    return { apiPresent: true, uvpaReady: true };
+  }
+
+  async function refreshBiometricGateState() {
+    const bio = await checkPlatformBiometricsSupport();
+    state.biometricsSupported = bio.apiPresent;
+    const savedCredId = await Store.getSetting('webauthnCredId');
+    state.webauthnCredId = savedCredId instanceof Uint8Array && savedCredId.length > 0 ? savedCredId : null;
+    state.biometricsEnrolled = Boolean(bio.apiPresent && state.webauthnCredId);
+
+    const errEl = $('bioGateError');
+    errEl.classList.add('hidden');
+
+    if (!bio.apiPresent) {
+      $('bioGateTitle').textContent = 'Device biometrics unavailable';
+      $('bioGateDesc').textContent = 'DomainGate Authenticator requires a browser and device that support WebAuthn Face ID, Touch ID, or fingerprint verification.';
+      $('bioGateCardTitle').textContent = 'Biometrics not supported here';
+      $('bioGateCardCopy').textContent = 'Open DomainGate in Safari on iOS 16.4+ or Chrome on Android with screen lock and biometrics enabled.';
+      $('btnEnableMandatoryBio').classList.add('hidden');
+      $('btnRecheckBio').classList.remove('hidden');
+      $('diagBiometric').textContent = 'Unavailable (blocked)';
+    } else if (!state.biometricsEnrolled) {
+      $('bioGateTitle').textContent = 'Biometrics required';
+      $('bioGateDesc').textContent = 'DomainGate Authenticator requires Face ID, Touch ID, or device fingerprint verification before pairing or approving Windows sign-ins.';
+      $('bioGateCardTitle').textContent = 'Set up device biometric lock';
+      $('bioGateCardCopy').textContent = bio.uvpaReady
+        ? 'Tap below to bind your device\'s built-in biometric authenticator. Every sign-in approval and account pairing will require a live biometric check.'
+        : 'Enable Face ID, Touch ID, or fingerprint screen lock in your phone Settings, then tap below to activate biometric protection.';
+      $('btnEnableMandatoryBio').classList.remove('hidden');
+      $('btnRecheckBio').classList.toggle('hidden', bio.uvpaReady);
+      $('diagBiometric').textContent = 'Setup required';
+    } else {
+      $('diagBiometric').textContent = 'Required and active';
+    }
+  }
+
+  async function enrollMandatoryBiometricGate() {
+    const bio = await checkPlatformBiometricsSupport();
+    if (!bio.apiPresent) {
+      state.biometricsSupported = false;
+      state.biometricsEnrolled = false;
+      await refreshBiometricGateState();
+      setMode('biometric-gate');
+      throw new Error('Platform biometrics are not supported on this device.');
+    }
+
+    const challenge = new Uint8Array(32);
+    const userId = new Uint8Array(16);
+    crypto.getRandomValues(challenge);
+    crypto.getRandomValues(userId);
+
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        rp: { name: 'DomainGate Authenticator', id: window.location.hostname },
+        user: { id: userId, name: 'domaingate-biometric-lock', displayName: 'DomainGate Biometric Lock' },
+        challenge,
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          userVerification: 'required',
+          residentKey: 'discouraged'
+        },
+        timeout: 60000
+      }
+    });
+
+    if (!cred || !cred.rawId) {
+      throw new Error('Biometric setup did not complete.');
+    }
+
+    const rawId = new Uint8Array(cred.rawId);
+    await Store.setSetting('webauthnCredId', rawId);
+    await Store.setSetting('biometricEnabled', true);
+    state.webauthnCredId = rawId;
+    state.biometricsSupported = true;
+    state.biometricsEnrolled = true;
+    $('diagBiometric').textContent = 'Required and active';
+  }
+
+  async function requireMandatoryBiometricVerification() {
+    if (!isStandaloneMode()) {
+      setMode('install-gate');
+      throw new Error('Install DomainGate Authenticator to your Home Screen first.');
+    }
+    if (!state.biometricsSupported || !state.biometricsEnrolled || !state.webauthnCredId) {
+      await refreshBiometricGateState();
+      setMode('biometric-gate');
+      throw new Error('Biometric setup is required before continuing.');
+    }
+
+    const challenge = new Uint8Array(32);
+    crypto.getRandomValues(challenge);
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        rpId: window.location.hostname,
+        challenge,
+        allowCredentials: [{ type: 'public-key', id: state.webauthnCredId }],
+        userVerification: 'required',
+        timeout: 60000
+      }
+    });
+    if (!assertion) {
+      throw new Error('Biometric verification failed.');
+    }
+    return true;
+  }
+
+  // ---- Banner & Result Views ----
   function showAccountsBanner(msg, isError) {
     const el = $('accountsBanner');
     if (!msg) {
@@ -249,13 +449,10 @@
 
   // ---- Web Push (W3C VAPID — iOS 16.4+ & Android) ----
   function pushSupportedInCurrentContext() {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
-      return false;
-    }
-    if (isIosDevice() && !isStandaloneMode()) {
-      return false;
-    }
-    return true;
+    return isStandaloneMode() &&
+      ('serviceWorker' in navigator) &&
+      ('PushManager' in window) &&
+      ('Notification' in window);
   }
 
   async function registerServiceWorker() {
@@ -345,28 +542,22 @@
   }
 
   function updatePushUiState() {
-    const iosNeedsInstall = isIosDevice() && !isStandaloneMode();
-    $('iosInstallCard').classList.toggle('hidden', !iosNeedsInstall);
-
     const hasAccounts = state.accounts.length > 0;
     const perm = 'Notification' in window ? Notification.permission : 'unsupported';
-    const needsEnable = hasAccounts && !iosNeedsInstall && pushSupportedInCurrentContext() && !state.webPushSubscribed;
+    const needsEnable = hasAccounts && pushSupportedInCurrentContext() && !state.webPushSubscribed;
 
     $('pushEnableNotice').classList.toggle('hidden', !needsEnable);
     if (perm === 'denied') {
-      $('pushEnableDesc').textContent = 'Notifications are blocked in browser settings. Re-enable notifications for this site to receive lock-screen alerts.';
+      $('pushEnableDesc').textContent = 'Notifications are blocked in device settings. Re-enable notifications for DomainGate to receive lock-screen alerts.';
       $('btnEnablePush').classList.add('hidden');
     } else {
       $('pushEnableDesc').textContent = 'Enable Web Push so sign-in alerts arrive while your phone is locked.';
       $('btnEnablePush').classList.remove('hidden');
     }
 
-    // Diagnostics screen fields
-    $('diagStandalone').textContent = isStandaloneMode() ? 'Installed Home Screen app' : 'Browser tab';
+    $('diagStandalone').textContent = 'Installed Home Screen app';
     $('diagNotifPerm').textContent = perm === 'granted' ? 'Granted' : (perm === 'denied' ? 'Blocked in settings' : (perm === 'default' ? 'Not requested yet' : 'Unsupported'));
-    if (iosNeedsInstall) {
-      $('diagPushState').textContent = 'Add to Home Screen required (iOS)';
-    } else if (!hasAccounts) {
+    if (!hasAccounts) {
       $('diagPushState').textContent = 'Idle (pair an account first)';
     } else if (state.webPushSubscribed) {
       $('diagPushState').textContent = 'Web Push (VAPID) active';
@@ -375,70 +566,7 @@
     } else {
       $('diagPushState').textContent = 'Not subscribed — tap Enable below';
     }
-    $('btnDiagEnablePush').classList.toggle('hidden', !(hasAccounts && !iosNeedsInstall && pushSupportedInCurrentContext() && !state.webPushSubscribed && perm !== 'denied'));
-  }
-
-  // ---- Optional Local WebAuthn Biometric Confirmation Gate ----
-  async function initBiometricPreference() {
-    const available = !!(window.PublicKeyCredential &&
-      typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAsync === 'function' &&
-      await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAsync().catch(() => false));
-
-    const toggle = $('toggleBiometric');
-    const savedEnabled = await Store.getSetting('biometricEnabled');
-    const savedCredId = await Store.getSetting('webauthnCredId');
-
-    state.webauthnCredId = savedCredId || null;
-    state.biometricEnabled = Boolean(available && savedEnabled && state.webauthnCredId);
-    toggle.checked = state.biometricEnabled;
-    toggle.disabled = !available;
-    if (!available) {
-      $('biometricDesc').textContent = 'Platform biometrics (Face ID, Touch ID, or fingerprint) are not available in this browser.';
-    }
-  }
-
-  async function enrollLocalBiometricGate() {
-    const challenge = new Uint8Array(32);
-    const userId = new Uint8Array(16);
-    crypto.getRandomValues(challenge);
-    crypto.getRandomValues(userId);
-
-    const cred = await navigator.credentials.create({
-      publicKey: {
-        rp: { name: 'DomainGate Authenticator', id: window.location.hostname },
-        user: { id: userId, name: 'domaingate-local-unlock', displayName: 'DomainGate Local Approval Lock' },
-        challenge,
-        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
-        authenticatorSelection: {
-          authenticatorAttachment: 'platform',
-          userVerification: 'required',
-          residentKey: 'discouraged'
-        },
-        timeout: 60000
-      }
-    });
-
-    const rawId = new Uint8Array(cred.rawId);
-    await Store.setSetting('webauthnCredId', rawId);
-    await Store.setSetting('biometricEnabled', true);
-    state.webauthnCredId = rawId;
-    state.biometricEnabled = true;
-  }
-
-  async function requireBiometricVerificationIfEnabled() {
-    if (!state.biometricEnabled || !state.webauthnCredId) return true;
-    const challenge = new Uint8Array(32);
-    crypto.getRandomValues(challenge);
-    await navigator.credentials.get({
-      publicKey: {
-        rpId: window.location.hostname,
-        challenge,
-        allowCredentials: [{ type: 'public-key', id: state.webauthnCredId }],
-        userVerification: 'required',
-        timeout: 60000
-      }
-    });
-    return true;
+    $('btnDiagEnablePush').classList.toggle('hidden', !(hasAccounts && pushSupportedInCurrentContext() && !state.webPushSubscribed && perm !== 'denied'));
   }
 
   // ---- Accounts Rendering ----
@@ -462,7 +590,7 @@
 
       const badge = document.createElement('span');
       badge.className = 'tag-muted';
-      badge.textContent = 'WebCrypto P-256';
+      badge.textContent = 'Biometric P-256';
 
       head.appendChild(userSpan);
       head.appendChild(badge);
@@ -511,12 +639,16 @@
   function openRemoveDialog(acct) {
     state.pendingRemoval = acct;
     $('removeDialogTitle').textContent = `Remove ${acct.userDisplay}`;
-    $('removeDialogCopy').textContent = 'This removes the local non-extractable keys from this browser. You will need a new pairing QR code to enroll again.';
+    $('removeDialogCopy').textContent = 'This removes the local non-extractable keys from this app. You will need a new pairing QR code to enroll again.';
     $('removeDialog').classList.remove('hidden');
   }
 
   // ---- Pairing Flow & Camera QR Scanner ----
   function openPairScreen(initialUri) {
+    if (!isAppUnlockedAndReady()) {
+      setMode('main');
+      return;
+    }
     state.parsedQr = null;
     $('pairParseError').classList.add('hidden');
     $('pairSubmitError').classList.add('hidden');
@@ -598,9 +730,7 @@
             try {
               const codes = await barcodeDetector.detect(video);
               if (codes && codes.length > 0) rawText = codes[0].rawValue;
-            } catch {
-              // Fall back to jsQR below
-            }
+            } catch {}
           }
           if (!rawText && typeof window.jsQR === 'function') {
             canvas.width = video.videoWidth;
@@ -646,17 +776,20 @@
   }
 
   async function confirmPairDevice() {
-    if (!state.parsedQr || state.isBusy) return;
+    if (!state.parsedQr || state.isBusy || !isAppUnlockedAndReady()) return;
     const qr = state.parsedQr;
     const deviceLabel = ($('inputDeviceLabel').value || defaultDeviceLabel()).trim();
 
     state.isBusy = true;
     const btn = $('btnConfirmPair');
     btn.disabled = true;
-    btn.textContent = 'Generating keys and pairing…';
+    btn.textContent = 'Verifying biometrics and pairing…';
     $('pairSubmitError').classList.add('hidden');
 
     try {
+      // Mandatory live biometric confirmation before provisioning pairing keys
+      await requireMandatoryBiometricVerification();
+
       const pinnedSpki = C.base64ToBytes(qr.serverSignPubKeyB64);
       const computedFp = await C.computePublicKeyFingerprint(pinnedSpki);
       if (computedFp.toUpperCase() !== String(qr.serverKeyFingerprint).trim().toUpperCase()) {
@@ -730,7 +863,7 @@
     } finally {
       state.isBusy = false;
       btn.disabled = false;
-      btn.textContent = 'Pair this device';
+      btn.textContent = 'Verify biometrics and pair';
     }
   }
 
@@ -743,6 +876,10 @@
   }
 
   function openApprovalScreen(challengeUi) {
+    if (!isAppUnlockedAndReady()) {
+      setMode('main');
+      return;
+    }
     state.activeChallenge = challengeUi;
     const d = challengeUi.details;
     const badge = $('approvalBadge');
@@ -811,7 +948,7 @@
   }
 
   async function handleDecision(approved, matchNumber, fraudReported) {
-    if (!state.activeChallenge || state.isBusy) return;
+    if (!state.activeChallenge || state.isBusy || !isAppUnlockedAndReady()) return;
     const challengeUi = state.activeChallenge;
     const d = challengeUi.details;
 
@@ -826,7 +963,9 @@
     $('approvalError').classList.add('hidden');
 
     try {
-      await requireBiometricVerificationIfEnabled();
+      // Mandatory live biometric check on every single sign-in decision
+      await requireMandatoryBiometricVerification();
+
       const resp = await submitSignedDecision(challengeUi, approved, String(matchNumber || '').trim(), fraudReported);
 
       if (navigator.serviceWorker && navigator.serviceWorker.controller) {
@@ -843,7 +982,6 @@
           approved ? 'Windows will complete sign-in automatically.' : 'This sign-in attempt has been blocked.'
         );
       } else {
-        // v2.5.2 single-try enforcement: clear challenge immediately on signed rejection (e.g., wrong number)
         showResult(
           'danger',
           resp.message || 'Wrong number — sign-in blocked. Try again on Windows.',
@@ -851,7 +989,7 @@
         );
       }
     } catch (err) {
-      $('approvalError').textContent = err.message || 'Unable to submit signed decision.';
+      $('approvalError').textContent = err.message || 'Biometric verification or decision submission failed.';
       $('approvalError').classList.remove('hidden');
       setApprovalControlsEnabled(true);
     } finally {
@@ -861,6 +999,7 @@
 
   // ---- Polling & Notification Launch ----
   async function loadSpecificOrPendingChallenge(targetChallengeId, interactive) {
+    if (!isAppUnlockedAndReady()) return;
     if (state.accounts.length === 0) {
       if (targetChallengeId) {
         showResult('neutral', 'No paired account on this device.', 'Pair your organization account first to review sign-in requests.');
@@ -897,7 +1036,6 @@
     }
 
     if (normTarget) {
-      // Strict challenge match: NEVER substitute a different pending sign-in when opened for a specific notification
       if (matched) {
         state.lastAutoOpenedChallengeId = matched.details.challengeId;
         openApprovalScreen(matched);
@@ -922,7 +1060,11 @@
   function startForegroundPolling() {
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollTimer = setInterval(() => {
-      if (document.visibilityState === 'visible' && state.mode === 'main' && !state.isBusy && state.accounts.length > 0) {
+      if (document.visibilityState === 'visible' &&
+          isAppUnlockedAndReady() &&
+          state.mode === 'main' &&
+          !state.isBusy &&
+          state.accounts.length > 0) {
         loadSpecificOrPendingChallenge('', false);
       }
     }, 3500);
@@ -930,6 +1072,7 @@
 
   // ---- Diagnostics ----
   async function runDiagnostics() {
+    if (!isAppUnlockedAndReady()) return;
     const container = $('diagRelayResults');
     container.replaceChildren();
     const persisted = await Store.isStoragePersisted();
@@ -966,8 +1109,87 @@
     btn.textContent = 'Test Relay reachability';
   }
 
-  // ---- Bootstrap ----
+  async function finishUnlockedBootstrap() {
+    state.accounts = await Store.listAccounts();
+    renderAccounts();
+    if (state.accounts.length > 0) {
+      registerWebPushForAccounts(false);
+    }
+
+    if (state.pendingInitialPairUri) {
+      const uri = state.pendingInitialPairUri;
+      state.pendingInitialPairUri = '';
+      openPairScreen(uri);
+    } else if (state.pendingInitialChallengeId) {
+      const cid = state.pendingInitialChallengeId;
+      state.pendingInitialChallengeId = '';
+      await loadSpecificOrPendingChallenge(cid, false);
+    } else {
+      setMode('main');
+    }
+    startForegroundPolling();
+  }
+
+  // ---- Event Wiring ----
   function wireEvents() {
+    window.addEventListener('appinstalled', () => {
+      state.deferredInstallPrompt = null;
+      const status = $('installNativeStatus');
+      status.textContent = 'Installed. Open DomainGate from your Home Screen icon to continue.';
+      status.classList.remove('hidden');
+    });
+
+    $('btnTriggerInstall').addEventListener('click', () => triggerNativeInstallPrompt());
+    $('btnCopyPendingPair').addEventListener('click', async () => {
+      if (!state.pendingInitialPairUri) return;
+      try {
+        await navigator.clipboard.writeText(state.pendingInitialPairUri);
+        $('btnCopyPendingPair').textContent = 'Pairing URI copied';
+      } catch {
+        $('btnCopyPendingPair').textContent = 'Copy unavailable — scan QR after install';
+      }
+    });
+
+    // Mandatory Biometric Gate actions
+    $('btnEnableMandatoryBio').addEventListener('click', async () => {
+      const btn = $('btnEnableMandatoryBio');
+      const err = $('bioGateError');
+      err.classList.add('hidden');
+      btn.disabled = true;
+      btn.textContent = 'Waiting for Face ID / Fingerprint…';
+      try {
+        await enrollMandatoryBiometricGate();
+        await finishUnlockedBootstrap();
+      } catch (ex) {
+        err.textContent = ex.message || 'Biometric setup was cancelled or unavailable. Biometrics are required to use DomainGate.';
+        err.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Enable Face ID / Fingerprint';
+      }
+    });
+
+    $('btnRecheckBio').addEventListener('click', async () => {
+      await refreshBiometricGateState();
+      if (isAppUnlockedAndReady()) {
+        await finishUnlockedBootstrap();
+      } else {
+        setMode('biometric-gate');
+      }
+    });
+
+    $('btnReenrollBio').addEventListener('click', async () => {
+      const status = $('biometricStatus');
+      status.classList.add('hidden');
+      try {
+        await enrollMandatoryBiometricGate();
+        showAccountsBanner('Biometric lock re-verified and active.', false);
+      } catch (ex) {
+        status.textContent = ex.message || 'Biometric re-verification was cancelled.';
+        status.classList.remove('hidden');
+      }
+    });
+
     $('btnAddAccount').addEventListener('click', () => openPairScreen(''));
     $('btnCheckNow').addEventListener('click', () => loadSpecificOrPendingChallenge('', true));
     $('btnEnablePush').addEventListener('click', () => registerWebPushForAccounts(true));
@@ -1020,41 +1242,28 @@
       state.pendingRemoval = null;
       $('removeDialog').classList.add('hidden');
       if (!target) return;
-      await Store.removeAccount(target.id);
-      state.accounts = await Store.listAccounts();
-      renderAccounts();
-      showAccountsBanner(`Removed ${target.userDisplay}.`, false);
-    });
-
-    $('toggleBiometric').addEventListener('change', async (ev) => {
-      const status = $('biometricStatus');
-      status.classList.add('hidden');
-      if (ev.target.checked) {
-        try {
-          await enrollLocalBiometricGate();
-        } catch (err) {
-          ev.target.checked = false;
-          state.biometricEnabled = false;
-          status.textContent = err.message || 'Biometric enrollment was cancelled.';
-          status.classList.remove('hidden');
-        }
-      } else {
-        state.biometricEnabled = false;
-        await Store.setSetting('biometricEnabled', false);
+      try {
+        await requireMandatoryBiometricVerification();
+        await Store.removeAccount(target.id);
+        state.accounts = await Store.listAccounts();
+        renderAccounts();
+        showAccountsBanner(`Removed ${target.userDisplay}.`, false);
+      } catch (ex) {
+        showAccountsBanner(ex.message || 'Biometric verification is required to remove an account.', true);
       }
     });
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', (event) => {
         const msg = event.data;
-        if (msg && msg.type === 'DG_OPEN_CHALLENGE') {
+        if (msg && msg.type === 'DG_OPEN_CHALLENGE' && isAppUnlockedAndReady()) {
           loadSpecificOrPendingChallenge(msg.challengeId || '', false);
         }
       });
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && state.mode === 'main' && state.accounts.length > 0) {
+      if (document.visibilityState === 'visible' && isAppUnlockedAndReady() && state.mode === 'main' && state.accounts.length > 0) {
         loadSpecificOrPendingChallenge('', false);
       }
     });
@@ -1063,42 +1272,47 @@
   async function init() {
     wireEvents();
 
+    // Capture and immediately scrub deep-link pairing fragment or notification challenge param
+    if (window.location.hash && window.location.hash.startsWith('#pair=')) {
+      const decoded = C.decodePairingQrUri(window.location.hash);
+      state.pendingInitialPairUri = decoded
+        ? decodeURIComponent(window.location.hash.slice(6))
+        : '';
+      history.replaceState(null, '', '/app/');
+    } else {
+      const params = new URLSearchParams(window.location.search);
+      const cid = params.get('challenge');
+      if (cid) {
+        state.pendingInitialChallengeId = cid;
+        history.replaceState(null, '', '/app/');
+      }
+    }
+
     try {
       const cfgResp = await fetch('/app/config.json', { cache: 'no-store' });
       if (cfgResp.ok) {
         state.config = await cfgResp.json();
-        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.6.0'}`;
+        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.6.1'}`;
       }
-    } catch {
-      // Offline launch uses cached shell
-    }
+    } catch {}
 
+    // Always register Service Worker first so browsers recognize installability and fire beforeinstallprompt immediately
     await registerServiceWorker();
-    await initBiometricPreference();
-    state.accounts = await Store.listAccounts();
-    renderAccounts();
 
-    if (state.accounts.length > 0) {
-      registerWebPushForAccounts(false);
+    // Gate 1: Strict Home Screen / Standalone installation requirement — browser tab mode is blocked
+    if (!isStandaloneMode()) {
+      renderInstallGate();
+      return;
     }
 
-    // Handle deep-link pairing fragment (#pair=...) and immediately scrub it from browser history
-    if (window.location.hash && window.location.hash.startsWith('#pair=')) {
-      const rawFragment = window.location.hash;
-      history.replaceState(null, '', '/app/');
-      openPairScreen(rawFragment);
-    } else {
-      const params = new URLSearchParams(window.location.search);
-      const challengeParam = params.get('challenge');
-      if (challengeParam) {
-        history.replaceState(null, '', '/app/');
-        await loadSpecificOrPendingChallenge(challengeParam, false);
-      } else {
-        setMode('main');
-      }
+    // Gate 2: Mandatory platform biometric enrollment requirement
+    await refreshBiometricGateState();
+    if (!isAppUnlockedAndReady()) {
+      setMode('biometric-gate');
+      return;
     }
 
-    startForegroundPolling();
+    await finishUnlockedBootstrap();
   }
 
   document.addEventListener('DOMContentLoaded', init);

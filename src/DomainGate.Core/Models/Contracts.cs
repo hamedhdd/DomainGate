@@ -140,6 +140,29 @@ public sealed record PkinitIssuanceResult(
     string Message);
 
 /// <summary>
+/// Three-state Active Directory privilege classification so transient AD outages or incomplete
+/// group resolution fail closed for the current request without mutating/demoting device state.
+/// </summary>
+public enum AccountPrivilegeStatus
+{
+    NotPrivileged = 0,
+    Privileged = 1,
+    Unknown = 2
+}
+
+/// <summary>
+/// Single-lookup evaluation of both web-app authenticator policy eligibility and account privilege
+/// status, avoiding duplicate AD queries and eliminating TOCTOU windows between the two checks.
+/// </summary>
+public sealed record WebAppAuthenticatorEvaluation(
+    bool Allowed,
+    AccountPrivilegeStatus PrivilegeStatus)
+{
+    public bool IsDefinitelyPrivileged => PrivilegeStatus == AccountPrivilegeStatus.Privileged;
+    public bool IsPrivilegeUnknown => PrivilegeStatus == AccountPrivilegeStatus.Unknown;
+}
+
+/// <summary>
 /// Server-side security switches loaded from appsettings on the Domain Controller.
 /// Because these live in server configuration (not the Admin Console database), an attacker who
 /// compromises the Admin Console alone cannot flip them on.

@@ -104,7 +104,7 @@ public sealed class PolicyEngine : IPolicyEngine
         }
     }
 
-    public async Task<bool> IsPrivilegedAccountAsync(
+    public async Task<AccountPrivilegeStatus> GetAccountPrivilegeStatusAsync(
         string domain,
         string username,
         CancellationToken ct = default)
@@ -112,19 +112,66 @@ public sealed class PolicyEngine : IPolicyEngine
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(username);
         if (string.IsNullOrWhiteSpace(normDomain) || string.IsNullOrWhiteSpace(normUser))
-            return true;
+            return AccountPrivilegeStatus.Unknown;
 
         try
         {
             var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
-            if (adUser is null || !adUser.TokenGroupsResolved)
-                return true;
-
-            return PrivilegedAccountEvaluator.IsPrivileged(adUser, _extraPrivilegedGroups);
+            return ClassifyPrivilegeStatus(adUser);
         }
         catch
         {
-            return true;
+            return AccountPrivilegeStatus.Unknown;
+        }
+    }
+
+    public async Task<bool> IsPrivilegedAccountAsync(
+        string domain,
+        string username,
+        CancellationToken ct = default)
+        => await GetAccountPrivilegeStatusAsync(domain, username, ct) != AccountPrivilegeStatus.NotPrivileged;
+
+    public async Task<WebAppAuthenticatorEvaluation> EvaluateWebAppAuthenticatorAsync(
+        string domain,
+        string username,
+        CancellationToken ct = default)
+    {
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normUser = LogSanitizer.NormalizeUsername(username);
+        if (string.IsNullOrWhiteSpace(normDomain) || string.IsNullOrWhiteSpace(normUser))
+            return new WebAppAuthenticatorEvaluation(false, AccountPrivilegeStatus.Unknown);
+
+        try
+        {
+            // Single AD lookup for both policy evaluation and privilege classification
+            // (eliminates TOCTOU race between the two checks and saves a directory round trip).
+            var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
+            var privStatus = ClassifyPrivilegeStatus(adUser);
+            if (adUser is null || privStatus == AccountPrivilegeStatus.Unknown)
+                return new WebAppAuthenticatorEvaluation(false, AccountPrivilegeStatus.Unknown);
+
+            if (!adUser.IsEnabled)
+                return new WebAppAuthenticatorEvaluation(false, privStatus);
+
+            var rules = await _policies.ListEnabledOrderedAsync(ct);
+            var matched = FindMatchingRule(rules, adUser);
+            if (matched is null || !matched.AllowWebAppAuthenticators)
+                return new WebAppAuthenticatorEvaluation(false, privStatus);
+
+            if (privStatus == AccountPrivilegeStatus.Privileged)
+            {
+                bool allowed = _securityOptions.AllowPrivilegedWebAppAuthenticators
+                    && matched.AllowPrivilegedWebAppAuthenticators
+                    && _securityOptions.PwaHostedSeparately;
+                return new WebAppAuthenticatorEvaluation(allowed, privStatus);
+            }
+
+            return new WebAppAuthenticatorEvaluation(true, AccountPrivilegeStatus.NotPrivileged);
+        }
+        catch
+        {
+            // Fail closed on AD lookup errors while signalling Unknown so callers never demote devices.
+            return new WebAppAuthenticatorEvaluation(false, AccountPrivilegeStatus.Unknown);
         }
     }
 
@@ -132,35 +179,20 @@ public sealed class PolicyEngine : IPolicyEngine
         string domain,
         string username,
         CancellationToken ct = default)
+        => (await EvaluateWebAppAuthenticatorAsync(domain, username, ct)).Allowed;
+
+    private AccountPrivilegeStatus ClassifyPrivilegeStatus(AdUserInfo? adUser)
     {
-        var normDomain = _domainCanonicalizer.Canonicalize(domain);
-        var normUser = LogSanitizer.NormalizeUsername(username);
-        if (string.IsNullOrWhiteSpace(normDomain) || string.IsNullOrWhiteSpace(normUser))
-            return false;
+        if (adUser is null)
+            return AccountPrivilegeStatus.Unknown;
 
-        try
-        {
-            var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
-            if (adUser is null || !adUser.IsEnabled || !adUser.TokenGroupsResolved)
-                return false;
+        if (PrivilegedAccountEvaluator.IsPrivileged(adUser, _extraPrivilegedGroups))
+            return AccountPrivilegeStatus.Privileged;
 
-            var rules = await _policies.ListEnabledOrderedAsync(ct);
-            var matched = FindMatchingRule(rules, adUser);
-            if (matched is null || !matched.AllowWebAppAuthenticators)
-                return false;
+        if (!adUser.TokenGroupsResolved)
+            return AccountPrivilegeStatus.Unknown;
 
-            if (PrivilegedAccountEvaluator.IsPrivileged(adUser, _extraPrivilegedGroups))
-                return _securityOptions.AllowPrivilegedWebAppAuthenticators
-                    && matched.AllowPrivilegedWebAppAuthenticators
-                    && _securityOptions.PwaHostedSeparately;
-
-            return true;
-        }
-        catch
-        {
-            // Fail closed on AD lookup errors.
-            return false;
-        }
+        return AccountPrivilegeStatus.NotPrivileged;
     }
 
     private static bool IsLocalConsoleClientIp(string? clientIp)

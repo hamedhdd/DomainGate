@@ -2128,6 +2128,202 @@ public sealed class RelayEndToEndTests
         try { Directory.Delete(tempDir, recursive: true); } catch { }
     }
 
+    [Fact]
+    public async Task WebAppAuthenticator_TransientAdOutage_Returns503WithoutDemotingNormalUserDevice_AndRecoversImmediately()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-ad-hiccup-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "dc.db");
+        string tenantId = "corp-hiccup";
+        string pwaOrigin = "https://mfa.corp.example";
+        string pwaRpId = "mfa.corp.example";
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+
+        var securityOptions = new DomainGateSecurityOptions
+        {
+            AllowPrivilegedWebAppAuthenticators = true,
+            PwaHostedSeparately = true
+        };
+
+        var relayKeys = new RelayKeyStore(tempDir);
+        var normalAlice = new AdUserInfo("CORP", "alice", "alice@corp.local", "Alice Normal", "CN=Alice,OU=Users,DC=corp,DC=local",
+            ["CN=Domain Users,CN=Users,DC=corp,DC=local", "S-1-5-21-100-200-300-513"],
+            IsEnabled: true, TokenGroupsResolved: true, AdminCount: 0, ObjectSid: "S-1-5-21-100-200-300-1105");
+        var toggleAd = new ToggleableAdService(normalAlice);
+
+        var dcServices = new ServiceCollection();
+        dcServices.AddLogging();
+        dcServices.AddDbContext<DomainGateDbContext>(o => o.UseSqlite($"Data Source={dbPath}"));
+        dcServices.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
+        dcServices.AddSingleton<ITokenHasher>(new HmacTokenHasher(RandomNumberGenerator.GetBytes(32)));
+        dcServices.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
+        dcServices.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
+        dcServices.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
+        dcServices.AddSingleton<IWebAuthnAssertionVerifier, DomainGate.Core.Crypto.WebAuthnAssertionVerifier>();
+        dcServices.AddSingleton<IWebAuthnRegistrationVerifier, DomainGate.Core.Crypto.WebAuthnRegistrationVerifier>();
+        dcServices.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
+        dcServices.AddSingleton<IDomainCanonicalizer>(IdentityDomainCanonicalizer.Instance);
+        dcServices.AddSingleton(securityOptions);
+        dcServices.AddScoped<IConsumedTokenStore, EfConsumedTokenStore>();
+        dcServices.AddScoped<IDecisionTokenService>(sp => new HmacDecisionTokenService(RandomNumberGenerator.GetBytes(32), sp.GetRequiredService<IConsumedTokenStore>()));
+        dcServices.AddScoped<IUserRepository, UserRepository>();
+        dcServices.AddScoped<IPushChallengeRepository, PushChallengeRepository>();
+        dcServices.AddScoped<IMachineRepository, MachineRepository>();
+        dcServices.AddScoped<IPolicyRepository, PolicyRepository>();
+        dcServices.AddScoped<ITrustedMachineSessionRepository, TrustedMachineSessionRepository>();
+        dcServices.AddScoped<IAuditRepository, AuditRepository>();
+        dcServices.AddScoped<IAuditLogger, CompositeAuditLogger>();
+        dcServices.AddSingleton<IActiveDirectoryService>(toggleAd);
+        dcServices.AddScoped<IPolicyEngine>(sp => new PolicyEngine(
+            sp.GetRequiredService<IUserRepository>(),
+            sp.GetRequiredService<IPolicyRepository>(),
+            sp.GetRequiredService<IActiveDirectoryService>(),
+            sp.GetRequiredService<IAuditLogger>(),
+            sp.GetRequiredService<IDomainCanonicalizer>(),
+            sp.GetRequiredService<ITrustedMachineSessionRepository>(),
+            null,
+            sp.GetRequiredService<DomainGateSecurityOptions>()));
+        dcServices.AddScoped<MfaOrchestrator>();
+        dcServices.AddScoped<EnrollmentService>();
+        dcServices.AddSingleton(relayKeys);
+        dcServices.AddSingleton(new RelayClientOptions { Url = "https://relay.corp.example", TenantId = tenantId, PwaOrigin = pwaOrigin });
+        dcServices.AddSingleton<RelayRpcDispatcher>();
+
+        await using var dcSp = dcServices.BuildServiceProvider();
+        string pairCode;
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            await relayKeys.InitializeFromDatabaseAsync(db, scope.ServiceProvider.GetRequiredService<ISecretProtector>());
+            db.PolicyRules.Add(new DomainPolicyRule
+            {
+                Name = "AllUsers", Priority = 10, TargetAdGroup = "*",
+                RequireForLogon = true, RequireForUnlock = true, RequireForRdp = true,
+                AllowWebAppAuthenticators = true, AllowPrivilegedWebAppAuthenticators = true, IsEnabled = true
+            });
+            var alice = new UserAccount { Domain = "CORP", SamAccountName = "alice", DisplayName = "Alice Normal" };
+            db.Users.Add(alice);
+            await db.SaveChangesAsync();
+            pairCode = (await scope.ServiceProvider.GetRequiredService<EnrollmentService>()
+                .IssuePushPairingCodeAsync(alice.Id, 15, "superadmin")).PairingCode;
+        }
+
+        var dispatcher = dcSp.GetRequiredService<RelayRpcDispatcher>();
+        using var pwaSignKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var pwaEncKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        byte[] credIdBytes = RandomNumberGenerator.GetBytes(32);
+        string credId = RelayCrypto.Base64UrlEncode(credIdBytes);
+        string normCode = RelayCrypto.NormalizePairingCodeAscii(pairCode);
+        var (attB64, regCdB64) = BuildTestWebAuthnRegistration(
+            pwaSignKey, null, pwaRpId, pwaOrigin, $"DGv2|PAIR|{tenantId}|{normCode}", credIdBytes);
+
+        string pairNonce = NewNonce();
+        var pairPayload = new RelayPairRequest(
+            "CORP", "alice", pairCode, "Alice PWA", pwaSignKey.ExportSubjectPublicKeyInfoPem(),
+            Convert.ToBase64String(pwaEncKey.ExportSubjectPublicKeyInfo()),
+            DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin,
+            WebAuthnAttestationObjectBase64: attB64, WebAuthnClientDataJsonBase64: regCdB64);
+        var env = RelayCrypto.EciesEncrypt(
+            relayKeys.ServerPairingEncryptionPublicKeySpkiDer,
+            Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pairPayload, RelayJson.Options)),
+            RelayCrypto.BuildPairingRequestAad(tenantId, pairNonce));
+
+        var pairResp = await dispatcher.DispatchAsync("h-pair",
+            new RelayRpcRequest("pair", null, null, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayEncryptedPairRequest(env), RelayJson.Options), pairNonce),
+            CancellationToken.None);
+        Assert.Equal(200, pairResp.StatusCode);
+        var pairData = JsonSerializer.Deserialize<RelayPairResponse>(pairResp.BodyJson, RelayJson.Options)!;
+        string deviceBearer = Encoding.UTF8.GetString(RelayCrypto.EciesDecrypt(
+            pwaEncKey, pairData.EncryptedDeviceBearerToken!,
+            RelayCrypto.BuildPairingResponseBearerAad(tenantId, pairData.DeviceId, pairNonce)));
+
+        PushInitiationResult init;
+        string challengeNonce;
+        using (var scope = dcSp.CreateScope())
+        {
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            init = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "alice", "WS-01", "10.0.0.20", LogonScenario.RemoteDesktop, "corr-hiccup-init"));
+            Assert.True(init.Succeeded);
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            challengeNonce = (await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == init.ChallengeId)).ChallengeNonce;
+        }
+
+        // 1. Simulate transient AD outage -> pending & respond MUST return 503 ("Directory unavailable, try again."),
+        // single AD lookup per request, and MUST NOT demote alice's normal web-app device to Pending!
+        toggleAd.ThrowOutage = true;
+        toggleAd.CallCount = 0;
+
+        var pendingDuringOutage = await dispatcher.DispatchAsync("h-pend-outage",
+            new RelayRpcRequest("pending", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10", "{}", NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(503, pendingDuringOutage.StatusCode);
+        Assert.Equal(1, toggleAd.CallCount); // Single AD lookup (no double lookup!)
+
+        string canon = RelayCrypto.BuildApprovalPayloadV2(tenantId, init.ChallengeId, challengeNonce, init.MatchNumber, approved: true);
+        var (ad1, cd1, sig1) = BuildTestWebAuthnAssertion(pwaSignKey, null, pwaRpId, pwaOrigin, canon, flags: 0x05, signCount: 1);
+        toggleAd.CallCount = 0;
+        var respondDuringOutage = await dispatcher.DispatchAsync("h-resp-outage",
+            new RelayRpcRequest("respond", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayRespondRequest(init.ChallengeId, true, init.MatchNumber, sig1, false, ad1, cd1), RelayJson.Options),
+                NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(503, respondDuringOutage.StatusCode);
+        Assert.Contains("Directory unavailable", respondDuringOutage.BodyJson, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, toggleAd.CallCount);
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var dev = await db.PushDevices.AsNoTracking().FirstAsync(d => d.Id == pairData.DeviceId);
+            Assert.True(dev.IsActive);
+            Assert.Equal("Approved", dev.ApprovalStatus);
+            Assert.False(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PrivilegedWebAppRequiresApproval"));
+
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            var initOutage = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "alice", "WS-01", "10.0.0.20", LogonScenario.RemoteDesktop, "corr-outage-init"));
+            Assert.False(initOutage.Succeeded);
+            Assert.Equal("Directory unavailable, try again.", initOutage.Message);
+
+            // Also verify incomplete tokenGroups resolves to AccountPrivilegeStatus.Unknown (not demoted!)
+            toggleAd.ThrowOutage = false;
+            toggleAd.CurrentUser = normalAlice with { TokenGroupsResolved = false };
+            var policyEngine = scope.ServiceProvider.GetRequiredService<IPolicyEngine>();
+            Assert.Equal(AccountPrivilegeStatus.Unknown, await policyEngine.GetAccountPrivilegeStatusAsync("CORP", "alice"));
+        }
+
+        var respondIncompleteGroups = await dispatcher.DispatchAsync("h-resp-tokengroups",
+            new RelayRpcRequest("respond", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayRespondRequest(init.ChallengeId, true, init.MatchNumber, sig1, false, ad1, cd1), RelayJson.Options),
+                NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(503, respondIncompleteGroups.StatusCode);
+
+        // 2. AD recovers -> alice's device works immediately with HTTP 200 and zero admin intervention!
+        toggleAd.CurrentUser = normalAlice;
+        var recoverResp = await dispatcher.DispatchAsync("h-resp-recover",
+            new RelayRpcRequest("respond", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayRespondRequest(init.ChallengeId, true, init.MatchNumber, sig1, false, ad1, cd1), RelayJson.Options),
+                NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(200, recoverResp.StatusCode);
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var dev = await db.PushDevices.AsNoTracking().FirstAsync(d => d.Id == pairData.DeviceId);
+            Assert.True(dev.IsActive);
+            Assert.Equal("Approved", dev.ApprovalStatus);
+            Assert.False(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PrivilegedWebAppRequiresApproval"));
+        }
+
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
+
     private static (string AttestationObjectB64, string ClientDataB64) BuildTestWebAuthnRegistration(
         ECDsa? ecKey,
         RSA? rsaKey,
@@ -2305,6 +2501,21 @@ public sealed class RelayEndToEndTests
     {
         public Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default) =>
             throw new InvalidOperationException("Simulated AD LDAP outage");
+    }
+
+    private sealed class ToggleableAdService(AdUserInfo? initialUser) : IActiveDirectoryService
+    {
+        public AdUserInfo? CurrentUser { get; set; } = initialUser;
+        public bool ThrowOutage { get; set; }
+        public int CallCount { get; set; }
+
+        public Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default)
+        {
+            CallCount++;
+            if (ThrowOutage)
+                throw new InvalidOperationException("Simulated transient AD hiccup");
+            return Task.FromResult(CurrentUser);
+        }
     }
 
     private sealed class RecordingPushSender : IPushNotificationSender

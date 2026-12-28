@@ -152,11 +152,25 @@ public interface IPolicyEngine
         string username,
         CancellationToken ct = default)
         => Task.FromResult(false);
-    Task<bool> IsPrivilegedAccountAsync(
+    Task<AccountPrivilegeStatus> GetAccountPrivilegeStatusAsync(
         string domain,
         string username,
         CancellationToken ct = default)
-        => Task.FromResult(false);
+        => Task.FromResult(AccountPrivilegeStatus.NotPrivileged);
+    async Task<WebAppAuthenticatorEvaluation> EvaluateWebAppAuthenticatorAsync(
+        string domain,
+        string username,
+        CancellationToken ct = default)
+    {
+        bool allowed = await ShouldAllowWebAppAuthenticatorAsync(domain, username, ct);
+        var priv = await GetAccountPrivilegeStatusAsync(domain, username, ct);
+        return new WebAppAuthenticatorEvaluation(allowed && priv != AccountPrivilegeStatus.Unknown, priv);
+    }
+    async Task<bool> IsPrivilegedAccountAsync(
+        string domain,
+        string username,
+        CancellationToken ct = default)
+        => await GetAccountPrivilegeStatusAsync(domain, username, ct) != AccountPrivilegeStatus.NotPrivileged;
 }
 
 public interface IRateLimiter

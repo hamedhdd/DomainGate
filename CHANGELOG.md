@@ -2,6 +2,15 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.9.2] - 2026-12-28
+
+### Fixed & Hardened (3-State AD Privilege Check & Single-Lookup Web-App Evaluation)
+- **Prevent Transient AD Hiccups from Demoting Normal Users' Web-App Devices (`Contracts.cs`, `Abstractions.cs`, `PolicyEngine.cs`, `MfaOrchestrator.cs`, `RelayRpcDispatcher.cs`):**
+  - Added three-state `AccountPrivilegeStatus` (`NotPrivileged`, `Privileged`, `Unknown`) and unified `WebAppAuthenticatorEvaluation` (`EvaluateWebAppAuthenticatorAsync`) performing **one single Active Directory lookup** for both policy eligibility and privilege classification—eliminating the TOCTOU window between the two checks and halving AD LDAP round trips on `pair`, `pending`, `respond`, and `InitiatePushAsync`.
+  - On `Unknown` (AD outage, unreachable DC, or unreadable `tokenGroups` without explicit privileged indicators), `RelayRpcDispatcher` and `MfaOrchestrator` fail closed for **only that request** (HTTP `503 Service Unavailable`, `"Directory unavailable, try again."`) without modifying `PushDevice.IsActive` or `ApprovalStatus`. Only a definite `Privileged` classification demotes an unapproved web-app device to `Pending`.
+- **Tests & Documentation (`RelayEndToEndTests.cs`, `docs/RELAY_DEPLOYMENT_GUIDE.md`, `README.md`, `PROJECT_MAP.md`):**
+  - Added `WebAppAuthenticator_TransientAdOutage_Returns503WithoutDemotingNormalUserDevice_AndRecoversImmediately` verifying single AD lookup, `503` without demotion on both AD exceptions and incomplete `tokenGroups`, and immediate HTTP `200` recovery once AD returns.
+
 ## [2.9.1] - 2026-12-28
 
 ### Security & Fixed (Post-Pairing Privilege Elevation Enforcement & AD SID Self-Approval Check)

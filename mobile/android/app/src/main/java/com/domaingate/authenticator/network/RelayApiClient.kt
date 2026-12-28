@@ -110,10 +110,11 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
                 error("Server registered different device keys than this phone generated — refusing pairing (possible Relay tampering).")
             }
 
-            val bearerToken = if (parsed.encryptedDeviceBearerToken != null) {
+            val encBearer = parsed.encryptedDeviceBearerToken
+            val bearerToken = if (encBearer != null) {
                 val encPriv = keyManager.getEncryptionPrivateKey(accountId)
                 val bearerAad = RelayCrypto.buildPairingResponseBearerAad(parsed.tenantId, parsed.deviceId, clientNonce)
-                String(RelayCrypto.eciesDecrypt(encPriv, localEncSpkiDer, parsed.encryptedDeviceBearerToken, bearerAad), Charsets.UTF_8)
+                String(RelayCrypto.eciesDecrypt(encPriv, localEncSpkiDer, encBearer, bearerAad), Charsets.UTF_8)
             } else {
                 parsed.deviceBearerToken
             }

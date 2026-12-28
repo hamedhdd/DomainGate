@@ -182,13 +182,24 @@ if (relayOptions.EnablePwa)
         .Split('+')[0];
 
     app.MapGet("/", () => Results.Redirect("/app/", permanent: false));
-    app.MapGet("/app", () => Results.Redirect("/app/", permanent: false));
     app.MapGet("/app/config.json", (RelayOptions opts, VapidKeyStore vapid) => Results.Ok(new
     {
         tenantId = opts.TenantId,
         vapidPublicKey = vapid.PublicKeyBase64Url,
         version = relayAppVersion
     }));
+
+    // Exact-path redirect for "/app" (without trailing slash) so minimal-API routing never loops on "/app/".
+    app.Use(async (ctx, next) =>
+    {
+        if (HttpMethods.IsGet(ctx.Request.Method) &&
+            string.Equals(ctx.Request.Path.Value, "/app", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.Response.Redirect("/app/", permanent: false);
+            return;
+        }
+        await next();
+    });
 
     string pwaRoot = Path.Combine(app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot"), "app");
     if (Directory.Exists(pwaRoot))

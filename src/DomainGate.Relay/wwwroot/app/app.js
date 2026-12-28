@@ -396,6 +396,17 @@
     if (rpcResp.statusCode === 401 && acct.approvalStatus === 'Pending') {
       return [];
     }
+    if (rpcResp.statusCode === 403) {
+      let msg = '';
+      try { msg = JSON.parse(rpcResp.bodyJson || '{}').message || ''; } catch {}
+      if (/administrator approval/i.test(msg)) {
+        acct.approvalStatus = 'Pending';
+        await Store.upsertAccount(acct);
+        renderAccounts();
+        return [];
+      }
+      throw new Error(msg || 'Unable to fetch sign-in requests (HTTP 403).');
+    }
     if (rpcResp.statusCode !== 200) {
       throw new Error(`Unable to fetch sign-in requests (HTTP ${rpcResp.statusCode}).`);
     }
@@ -473,6 +484,12 @@
     );
 
     const parsed = JSON.parse(rpcResp.bodyJson || '{}');
+    if (rpcResp.statusCode === 403 && /administrator approval/i.test(parsed.message || '')) {
+      acct.approvalStatus = 'Pending';
+      await Store.upsertAccount(acct);
+      renderAccounts();
+      throw new Error(parsed.message || 'This device needs administrator approval.');
+    }
     if (rpcResp.statusCode !== 200 && rpcResp.statusCode !== 400) {
       throw new Error(parsed.message || `Server returned HTTP ${rpcResp.statusCode}.`);
     }

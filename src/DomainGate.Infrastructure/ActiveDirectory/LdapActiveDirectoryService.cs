@@ -222,7 +222,7 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             _options.BaseDn,
             filter,
             SearchScope.Subtree,
-            "sAMAccountName", "userPrincipalName", "displayName", "distinguishedName", "memberOf", "userAccountControl", "adminCount");
+            "sAMAccountName", "userPrincipalName", "displayName", "distinguishedName", "memberOf", "userAccountControl", "adminCount", "objectSid");
 
         var response = (SearchResponse)connection.SendRequest(searchRequest);
         if (response.Entries.Count == 0)
@@ -234,6 +234,13 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
         string display = GetSingleAttr(entry, "displayName") ?? sam;
         string? dn = entry.DistinguishedName;
         int adminCount = int.TryParse(GetSingleAttr(entry, "adminCount"), out int ac) ? ac : 0;
+        string? objectSid = null;
+        if (entry.Attributes.Contains("objectSid") && entry.Attributes["objectSid"].Count > 0)
+        {
+            var rawSid = entry.Attributes["objectSid"].GetValues(typeof(byte[]));
+            if (rawSid.Length > 0 && rawSid[0] is byte[] sidBytes)
+                objectSid = TryFormatBinarySid(sidBytes);
+        }
 
         bool isEnabled = true;
         if (int.TryParse(GetSingleAttr(entry, "userAccountControl"), out int uac))
@@ -305,7 +312,8 @@ public sealed class LdapActiveDirectoryService : IActiveDirectoryService
             groups.ToList(),
             isEnabled,
             tokenGroupsResolved,
-            adminCount);
+            adminCount,
+            objectSid);
     }
 
     public Task<IReadOnlyList<AdUserSummary>> ListGroupMembersAsync(string groupNameOrDn, int maxResults = 500, CancellationToken ct = default)
@@ -541,6 +549,11 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
             groups.Add("S-1-5-32-550");
         }
 
+        uint localRid = normUser.Equals("administrator", StringComparison.OrdinalIgnoreCase)
+            ? 500u
+            : 1000u + (BitConverter.ToUInt32(System.Security.Cryptography.SHA256.HashData(
+                Encoding.UTF8.GetBytes($"{normDomain}\\{normUser}")), 0) % 900_000u);
+
         var info = new AdUserInfo(
             normDomain,
             normUser,
@@ -550,7 +563,8 @@ public sealed class LocalDirectoryService : IActiveDirectoryService
             groups,
             IsEnabled: true,
             TokenGroupsResolved: true,
-            AdminCount: localAdminCount);
+            AdminCount: localAdminCount,
+            ObjectSid: $"S-1-5-21-0-0-0-{localRid}");
 
         return Task.FromResult<AdUserInfo?>(info);
     }

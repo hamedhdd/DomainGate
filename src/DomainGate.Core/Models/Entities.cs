@@ -121,6 +121,15 @@ public sealed class PushDevice
 
     public bool IsWebAppAuthenticator =>
         string.Equals(Platform, "pwa", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True only when a second administrator explicitly verified and approved this device.
+    /// Devices paired while unprivileged (or prior to v2.9.0) have an empty ApprovedByAdmin and
+    /// must not be usable for privileged accounts until approved.
+    /// </summary>
+    public bool HasSecondAdminApproval =>
+        !string.IsNullOrWhiteSpace(ApprovedByAdmin) &&
+        string.Equals(ApprovalStatus, "Approved", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class PushChallenge

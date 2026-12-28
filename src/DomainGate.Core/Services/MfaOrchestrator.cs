@@ -290,13 +290,31 @@ public sealed class MfaOrchestrator
         }
 
         // Enforce policy for web-app authenticators: if the user only has PWA devices and policy does not permit
-        // web-app authenticators (e.g., privileged accounts or opt-in disabled), fail push initiation cleanly.
+        // web-app authenticators (e.g., privileged accounts or opt-in disabled), or if the account is privileged
+        // and the web-app device was never approved by a second admin (e.g. paired before promotion or pre-v2.9.0),
+        // drop ineligible web-app devices cleanly. Check privilege ONCE (not per device).
         bool allowWebApp = _policyEngine is null || await _policyEngine.ShouldAllowWebAppAuthenticatorAsync(domain, username, ct);
+        bool hasActiveWebApp = user.PushDevices.Any(d => d.IsActive && d.IsWebAppAuthenticator);
+        bool isPrivileged = allowWebApp && hasActiveWebApp && _policyEngine is not null
+            && await _policyEngine.IsPrivilegedAccountAsync(domain, username, ct);
+
         var eligibleDevices = user.PushDevices
-            .Where(d => d.IsActive && (allowWebApp || !d.IsWebAppAuthenticator))
+            .Where(d => d.IsActive
+                && (!d.IsWebAppAuthenticator
+                    || (allowWebApp && (!isPrivileged || d.HasSecondAdminApproval))))
             .ToList();
         if (eligibleDevices.Count == 0)
         {
+            if (allowWebApp && isPrivileged && hasActiveWebApp)
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "PushInitiate", "WebAppAuthenticatorRequiresApproval", domain, username,
+                    LogSanitizer.Sanitize(request.MachineName, 128), LogSanitizer.Sanitize(request.ClientIp, 64),
+                    request.Scenario, nameof(MfaFactorType.Push),
+                    "User's active web-app authenticator(s) were never approved by a second administrator for a privileged account."), ct);
+                return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "This device needs administrator approval.");
+            }
+
             await _audit.WriteAsync(new AuditEventEntry(
                 request.CorrelationId, "PushInitiate", "WebAppAuthenticatorDisallowed", domain, username,
                 LogSanitizer.Sanitize(request.MachineName, 128), LogSanitizer.Sanitize(request.ClientIp, 64),
@@ -478,6 +496,7 @@ public sealed class MfaOrchestrator
         if (device is null)
             return (false, "Unrecognized or revoked device.");
 
+        bool isPrivilegedWebApp = false;
         if (device.IsWebAppAuthenticator)
         {
             // SECURITY: Policy enforcement on every PWA decision (defends against role elevation to Domain Admin after pairing).
@@ -489,6 +508,24 @@ public sealed class MfaOrchestrator
                     challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
                     $"Refused web-app authenticator decision from device {device.Id:N}: account is not permitted to use PWA authenticators."), ct);
                 return (false, "Web-app authenticators are not permitted for this account.");
+            }
+
+            // SECURITY: If the user became privileged after pairing (or paired prior to v2.9.0),
+            // a web-app device without explicit second-admin approval must be moved to Pending and blocked.
+            isPrivilegedWebApp = _policyEngine is not null
+                && await _policyEngine.IsPrivilegedAccountAsync(challenge.User.Domain, challenge.User.SamAccountName, ct);
+            if (isPrivilegedWebApp && !device.HasSecondAdminApproval)
+            {
+                device.IsActive = false;
+                device.ApprovalStatus = "Pending";
+                await _pushChallenges.SaveChangesAsync(ct);
+
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "SecurityAlert_PrivilegedWebAppRequiresApproval", "PendingApproval",
+                    challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    $"Account became privileged; web-app device '{LogSanitizer.Sanitize(device.DeviceName, 64)}' ({device.Id:N}) needs second-admin approval and has been set to Pending."), ct);
+                return (false, "This device needs administrator approval.");
             }
 
             // SECURITY: Every PWA decision MUST carry a fresh hardware WebAuthn assertion (UV=1) bound to the exact
@@ -668,9 +705,7 @@ public sealed class MfaOrchestrator
                 : $"Approved with biometric confirmation via device '{LogSanitizer.Sanitize(device.DeviceName, 64)}'."), ct);
 
         // SIEM alerting for every privileged account approval completed via a web-app authenticator.
-        if (device.IsWebAppAuthenticator &&
-            _policyEngine is not null &&
-            await _policyEngine.IsPrivilegedAccountAsync(challenge.User.Domain, challenge.User.SamAccountName, ct))
+        if (isPrivilegedWebApp)
         {
             await _audit.WriteAsync(new AuditEventEntry(
                 request.CorrelationId, "SecurityAlert_PrivilegedWebAppApproval", "Approved",

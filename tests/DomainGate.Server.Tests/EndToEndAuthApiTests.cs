@@ -2523,4 +2523,106 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
             Assert.True(await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(db.AuditEvents, a => a.EventType == "SecurityAlert_PrivilegedWebAppPolicyChanged"));
         }
     }
+
+    [Fact]
+    public async Task PrivilegedWebAppApproval_ComparesDomainAndAdObjectSid_AllowsDifferentDomainSameSam_BlocksSameSidAlias()
+    {
+        var adLookup = new Dictionary<string, AdUserInfo>(StringComparer.OrdinalIgnoreCase)
+        {
+            // Device owner in CORP with ObjectSid S-1-5-21-100-200-300-1105
+            ["CORP\\jsmith"] = new AdUserInfo("CORP", "jsmith", "john.smith@contoso.com", "John Smith",
+                "CN=John Smith,CN=Users,DC=corp,DC=local", ["CN=Domain Admins,CN=Users,DC=corp,DC=local"],
+                IsEnabled: true, TokenGroupsResolved: true, AdminCount: 1, ObjectSid: "S-1-5-21-100-200-300-1105"),
+            // Alternative UPN alias resolving to the EXACT SAME AD ObjectSid
+            ["CORP\\john.smith@contoso.com"] = new AdUserInfo("CORP", "jsmith", "john.smith@contoso.com", "John Smith",
+                "CN=John Smith,CN=Users,DC=corp,DC=local", ["CN=Domain Admins,CN=Users,DC=corp,DC=local"],
+                IsEnabled: true, TokenGroupsResolved: true, AdminCount: 1, ObjectSid: "S-1-5-21-100-200-300-1105"),
+            // A distinct second AD SuperAdmin with a different ObjectSid
+            ["CORP\\secadmin2"] = new AdUserInfo("CORP", "secadmin2", "secadmin2@corp.local", "Second Admin",
+                "CN=Second Admin,CN=Users,DC=corp,DC=local", ["CN=Domain Admins,CN=Users,DC=corp,DC=local"],
+                IsEnabled: true, TokenGroupsResolved: true, AdminCount: 1, ObjectSid: "S-1-5-21-100-200-300-1106")
+        };
+
+        await using var sidFactory = _factory.WithWebHostBuilder(b =>
+        {
+            b.ConfigureServices(services =>
+            {
+                services.AddScoped<DomainGate.Core.Interfaces.IActiveDirectoryService>(_ => new SidMapAdService(adLookup));
+            });
+        });
+
+        Guid devForOtherDom, devForSidTest;
+        string otherDomToken, sameDomToken, aliasSidToken, secondAdToken;
+        using (var scope = sidFactory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var sessions = scope.ServiceProvider.GetRequiredService<DomainGate.Server.Security.AdminSessionStore>();
+            using var k = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            string pem = k.ExportSubjectPublicKeyInfoPem();
+            string fp = EnrollmentService.ComputeSigningKeyFingerprint(pem);
+
+            var owner = new UserAccount { Domain = "CORP", SamAccountName = "jsmith", DisplayName = "John Smith" };
+            var d1 = new PushDevice
+            {
+                DeviceName = "JSmith iPhone 1", PublicKeySpkiPem = pem, SigningKeyFingerprint = fp,
+                DeviceTokenHash = "h-otherdom", Platform = "pwa", ApprovalStatus = "Pending", IsActive = false
+            };
+            var d2 = new PushDevice
+            {
+                DeviceName = "JSmith iPhone 2", PublicKeySpkiPem = pem, SigningKeyFingerprint = fp,
+                DeviceTokenHash = "h-sidtest", Platform = "pwa", ApprovalStatus = "Pending", IsActive = false
+            };
+            owner.PushDevices.Add(d1);
+            owner.PushDevices.Add(d2);
+            db.Users.Add(owner);
+
+            var adminOtherDom = new AdminAccount { Username = "OTHERDOM\\jsmith", PasswordHash = "AD_MANAGED", Role = "SuperAdmin", AuthSource = "ActiveDirectory", IsActive = true, IsMfaEnrolled = true };
+            var adminSameDom = new AdminAccount { Username = "CORP\\jsmith", PasswordHash = "AD_MANAGED", Role = "SuperAdmin", AuthSource = "ActiveDirectory", IsActive = true, IsMfaEnrolled = true };
+            var adminAliasSid = new AdminAccount { Username = "john.smith@contoso.com", PasswordHash = "AD_MANAGED", Role = "SuperAdmin", AuthSource = "ActiveDirectory", IsActive = true, IsMfaEnrolled = true };
+            var adminSecondAd = new AdminAccount { Username = "CORP\\secadmin2", PasswordHash = "AD_MANAGED", Role = "SuperAdmin", AuthSource = "ActiveDirectory", IsActive = true, IsMfaEnrolled = true };
+            db.AdminAccounts.AddRange(adminOtherDom, adminSameDom, adminAliasSid, adminSecondAd);
+            await db.SaveChangesAsync();
+
+            devForOtherDom = d1.Id;
+            devForSidTest = d2.Id;
+            otherDomToken = sessions.CreateSession(adminOtherDom.Id, adminOtherDom.Username, "SuperAdmin", mfaVerified: true);
+            sameDomToken = sessions.CreateSession(adminSameDom.Id, adminSameDom.Username, "SuperAdmin", mfaVerified: true);
+            aliasSidToken = sessions.CreateSession(adminAliasSid.Id, adminAliasSid.Username, "SuperAdmin", mfaVerified: true);
+            secondAdToken = sessions.CreateSession(adminSecondAd.Id, adminSecondAd.Username, "SuperAdmin", mfaVerified: true);
+        }
+
+        using var rawClient = sidFactory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = false });
+
+        async Task<HttpResponseMessage> PostApproveAsync(Guid deviceId, string sessionToken)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/admin/push-devices/{deviceId}/approve")
+            {
+                Content = JsonContent.Create(new { })
+            };
+            req.Headers.Add("X-DomainGate-Csrf", "1");
+            req.Headers.Add("Cookie", $"{DomainGate.Server.Security.AdminSessionStore.CookieName}={sessionToken}");
+            return await rawClient.SendAsync(req);
+        }
+
+        // 1. OTHERDOM\jsmith approving CORP\jsmith -> ALLOWED (200 OK; different domain, not self-approval)
+        Assert.Equal(HttpStatusCode.OK, (await PostApproveAsync(devForOtherDom, otherDomToken)).StatusCode);
+
+        // 2. CORP\jsmith approving CORP\jsmith -> BLOCKED (403 Forbidden)
+        Assert.Equal(HttpStatusCode.Forbidden, (await PostApproveAsync(devForSidTest, sameDomToken)).StatusCode);
+
+        // 3. AD alias john.smith@contoso.com (different username, SAME AD ObjectSid) approving CORP\jsmith -> BLOCKED (403 Forbidden)
+        Assert.Equal(HttpStatusCode.Forbidden, (await PostApproveAsync(devForSidTest, aliasSidToken)).StatusCode);
+
+        // 4. Distinct AD SuperAdmin CORP\secadmin2 (different ObjectSid) approving CORP\jsmith -> ALLOWED (200 OK)
+        Assert.Equal(HttpStatusCode.OK, (await PostApproveAsync(devForSidTest, secondAdToken)).StatusCode);
+    }
+
+    private sealed class SidMapAdService(Dictionary<string, AdUserInfo> map) : DomainGate.Core.Interfaces.IActiveDirectoryService
+    {
+        public Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default)
+        {
+            string key = $"{domain.Trim().ToUpperInvariant()}\\{username.Trim()}";
+            return Task.FromResult(map.TryGetValue(key, out var u) ? u : null);
+        }
+    }
 }

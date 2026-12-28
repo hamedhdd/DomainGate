@@ -15,7 +15,8 @@ public sealed record AdUserInfo(
     IReadOnlyList<string> MemberOfGroups,
     bool IsEnabled,
     bool TokenGroupsResolved = true,
-    int AdminCount = 0);
+    int AdminCount = 0,
+    string? ObjectSid = null);
 
 public sealed record AdUserSummary(
     string Domain,

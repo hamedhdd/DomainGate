@@ -2,6 +2,21 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.9.1] - 2026-12-28
+
+### Security & Fixed (Post-Pairing Privilege Elevation Enforcement & AD SID Self-Approval Check)
+- **Close Post-Pairing Privilege Elevation Bypass (`Entities.cs`, `MfaOrchestrator.cs`, `RelayRpcDispatcher.cs`, `app.js`, `sw.js`):**
+  - Added `PushDevice.HasSecondAdminApproval` (`ApprovedByAdmin` non-empty and `ApprovalStatus == "Approved"`).
+  - Updated `MfaOrchestrator.InitiatePushAsync` to check `IsPrivilegedAccountAsync` once per request and drop any active web-app device lacking second-admin approval (catching both users promoted after pairing and pre-`v2.9.0` web-app devices).
+  - Updated `RelayRpcDispatcher` (`pending` & `respond`) and `MfaOrchestrator.RespondToPushAsync` so an unapproved web-app device whose owner became privileged is automatically deactivated (`IsActive = false`, `ApprovalStatus = "Pending"`, `SigningKeyFingerprint` populated), audited with `SecurityAlert_PrivilegedWebAppRequiresApproval`, and refused with HTTP `403` (`"This device needs administrator approval."`).
+  - Updated the PWA (`app.js`, `sw.js` -> `domaingate-pwa-v2.9.1`) to immediately transition the account card to **"Waiting for administrator approval"** showing its `SHA256:...` fingerprint when HTTP `403` requires administrator approval.
+- **Domain-Qualified & AD `objectSid` Self-Approval Matching (`Contracts.cs`, `LdapActiveDirectoryService.cs`, `AdminRoutes.cs`):**
+  - Added `ObjectSid` to `AdUserInfo` (populated from LDAP `objectSid` binary SID in `LdapActiveDirectoryService` and deterministic synthetic SID in `LocalDirectoryService`).
+  - Replaced SAM-only `ExtractSamFromAdminUsername` with `IsSelfApprovalAsync` comparing canonicalized `Domain\SamAccountName` (so `OTHERDOM\jsmith` is not falsely blocked from approving `CORP\jsmith`) AND comparing AD `objectSid` / resolved canonical identity for AD-backed console accounts (blocking UPN/alias self-approval under different usernames).
+- **Documentation & Tests (`docs/RELAY_DEPLOYMENT_GUIDE.md`, `README.md`, `PROJECT_MAP.md`, `RelayEndToEndTests.cs`, `EndToEndAuthApiTests.cs`):**
+  - Documented post-pairing promotion downgrade to `Pending` and the operational rule that dual control assumes distinct individuals (never share SuperAdmin or break-glass accounts).
+  - Added automated tests covering post-pairing privilege elevation (`403` -> `Pending` -> second-admin approval -> `200` + `SecurityAlert_PrivilegedWebAppApproval`) and domain + AD `objectSid` self-approval enforcement.
+
 ## [2.9.0] - 2026-12-28
 
 ### Security & Added (Dual-Gated Privileged Web-App Authenticators & Second-Admin Approval)

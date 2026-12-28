@@ -333,6 +333,11 @@ public sealed class RelayRpcDispatcher(
                 return (StatusCodes.Status403Forbidden,
                     new { message = "Web-app authenticators are not permitted for this account by policy." });
             }
+
+            var pendingBlock = await TryBlockUnapprovedPrivilegedWebAppAsync(
+                scope.ServiceProvider, device, policyEngine, clientIp, Guid.NewGuid().ToString("N")[..12], ct);
+            if (pendingBlock is not null)
+                return (StatusCodes.Status403Forbidden, new { message = pendingBlock });
         }
 
         var challenges = scope.ServiceProvider.GetRequiredService<IPushChallengeRepository>();
@@ -407,6 +412,14 @@ public sealed class RelayRpcDispatcher(
                 return (StatusCodes.Status403Forbidden,
                     new RelayRespondResponse(false, "Web-app authenticators are not permitted for this account.", correlationId));
             }
+
+            var pendingBlock = await TryBlockUnapprovedPrivilegedWebAppAsync(
+                scope.ServiceProvider, device, policyEngine, clientIp, correlationId, ct);
+            if (pendingBlock is not null)
+            {
+                return (StatusCodes.Status403Forbidden,
+                    new RelayRespondResponse(false, pendingBlock, correlationId));
+            }
         }
 
         var orchestrator = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
@@ -425,6 +438,45 @@ public sealed class RelayRpcDispatcher(
 
         return (accepted ? StatusCodes.Status200OK : StatusCodes.Status400BadRequest,
             new RelayRespondResponse(accepted, message, correlationId));
+    }
+
+    /// <summary>
+    /// Enforces second-admin approval when an account became privileged after pairing (or paired prior to v2.9.0):
+    /// deactivates the unapproved web-app device, transitions it to Pending with its signing-key fingerprint
+    /// populated for out-of-band review, writes SecurityAlert_PrivilegedWebAppRequiresApproval, and returns the 403 error message.
+    /// </summary>
+    private static async Task<string?> TryBlockUnapprovedPrivilegedWebAppAsync(
+        IServiceProvider sp,
+        PushDevice device,
+        IPolicyEngine policyEngine,
+        string clientIp,
+        string correlationId,
+        CancellationToken ct)
+    {
+        if (!device.IsWebAppAuthenticator || device.User is null || device.HasSecondAdminApproval)
+            return null;
+
+        if (!await policyEngine.IsPrivilegedAccountAsync(device.User.Domain, device.User.SamAccountName, ct))
+            return null;
+
+        var db = sp.GetRequiredService<DomainGateDbContext>();
+        device.IsActive = false;
+        device.ApprovalStatus = "Pending";
+        if (string.IsNullOrWhiteSpace(device.SigningKeyFingerprint) && !string.IsNullOrWhiteSpace(device.PublicKeySpkiPem))
+        {
+            try { device.SigningKeyFingerprint = EnrollmentService.ComputeSigningKeyFingerprint(device.PublicKeySpkiPem); }
+            catch { /* keep existing */ }
+        }
+        await db.SaveChangesAsync(ct);
+
+        var audit = sp.GetRequiredService<IAuditLogger>();
+        await audit.WriteAsync(new AuditEventEntry(
+            correlationId, "SecurityAlert_PrivilegedWebAppRequiresApproval", "PendingApproval",
+            device.User.Domain, device.User.SamAccountName,
+            "MOBILE", clientIp, LogonScenario.Unknown, nameof(MfaFactorType.Push),
+            $"Account became privileged; web-app device '{LogSanitizer.Sanitize(device.DeviceName, 64)}' ({device.Id:N}, key {device.SigningKeyFingerprint ?? "n/a"}) needs second-admin approval and has been set to Pending."), ct);
+
+        return "This device needs administrator approval.";
     }
 
     private static async Task<(PushDevice? Device, bool RateLimited)> AuthenticateDeviceAsync(

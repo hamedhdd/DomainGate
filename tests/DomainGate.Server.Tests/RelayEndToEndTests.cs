@@ -1899,6 +1899,235 @@ public sealed class RelayEndToEndTests
         try { Directory.Delete(tempDir, recursive: true); } catch { }
     }
 
+    [Fact]
+    public async Task PrivilegedWebApp_UserPromotedAfterPairing_Gets403_MovesToPending_AndWorksAfterSecondAdminApproval()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-promo-pwa-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "dc.db");
+        string tenantId = "corp-promo-pwa";
+        string pwaOrigin = "https://mfa.corp.example";
+        string pwaRpId = "mfa.corp.example";
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+
+        var securityOptions = new DomainGateSecurityOptions
+        {
+            AllowPrivilegedWebAppAuthenticators = true,
+            PwaHostedSeparately = true
+        };
+
+        var relayKeys = new RelayKeyStore(tempDir);
+        // Start alice as a NORMAL (unprivileged) user
+        var adUsers = new Dictionary<string, AdUserInfo>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["alice"] = new AdUserInfo("CORP", "alice", "alice@corp.local", "Alice Normal", "CN=Alice,OU=Users,DC=corp,DC=local",
+                ["CN=Domain Users,CN=Users,DC=corp,DC=local", "S-1-5-21-100-200-300-513"],
+                IsEnabled: true, TokenGroupsResolved: true, AdminCount: 0, ObjectSid: "S-1-5-21-100-200-300-1105")
+        };
+
+        var dcServices = new ServiceCollection();
+        dcServices.AddLogging();
+        dcServices.AddDbContext<DomainGateDbContext>(o => o.UseSqlite($"Data Source={dbPath}"));
+        dcServices.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
+        dcServices.AddSingleton<ITokenHasher>(new HmacTokenHasher(RandomNumberGenerator.GetBytes(32)));
+        dcServices.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
+        dcServices.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
+        dcServices.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
+        dcServices.AddSingleton<IWebAuthnAssertionVerifier, DomainGate.Core.Crypto.WebAuthnAssertionVerifier>();
+        dcServices.AddSingleton<IWebAuthnRegistrationVerifier, DomainGate.Core.Crypto.WebAuthnRegistrationVerifier>();
+        dcServices.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
+        dcServices.AddSingleton<IDomainCanonicalizer>(IdentityDomainCanonicalizer.Instance);
+        dcServices.AddSingleton(securityOptions);
+        dcServices.AddScoped<IConsumedTokenStore, EfConsumedTokenStore>();
+        dcServices.AddScoped<IDecisionTokenService>(sp => new HmacDecisionTokenService(RandomNumberGenerator.GetBytes(32), sp.GetRequiredService<IConsumedTokenStore>()));
+        dcServices.AddScoped<IUserRepository, UserRepository>();
+        dcServices.AddScoped<IPushChallengeRepository, PushChallengeRepository>();
+        dcServices.AddScoped<IMachineRepository, MachineRepository>();
+        dcServices.AddScoped<IPolicyRepository, PolicyRepository>();
+        dcServices.AddScoped<ITrustedMachineSessionRepository, TrustedMachineSessionRepository>();
+        dcServices.AddScoped<IAuditRepository, AuditRepository>();
+        dcServices.AddScoped<IAuditLogger, CompositeAuditLogger>();
+        dcServices.AddScoped<IActiveDirectoryService>(_ => new MapAdService(adUsers));
+        dcServices.AddScoped<IPolicyEngine>(sp => new PolicyEngine(
+            sp.GetRequiredService<IUserRepository>(),
+            sp.GetRequiredService<IPolicyRepository>(),
+            sp.GetRequiredService<IActiveDirectoryService>(),
+            sp.GetRequiredService<IAuditLogger>(),
+            sp.GetRequiredService<IDomainCanonicalizer>(),
+            sp.GetRequiredService<ITrustedMachineSessionRepository>(),
+            null,
+            sp.GetRequiredService<DomainGateSecurityOptions>()));
+        dcServices.AddScoped<MfaOrchestrator>();
+        dcServices.AddScoped<EnrollmentService>();
+        dcServices.AddSingleton(relayKeys);
+        dcServices.AddSingleton(new RelayClientOptions { Url = "https://relay.corp.example", TenantId = tenantId, PwaOrigin = pwaOrigin });
+        dcServices.AddSingleton<RelayRpcDispatcher>();
+
+        await using var dcSp = dcServices.BuildServiceProvider();
+        string pairCode;
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            await relayKeys.InitializeFromDatabaseAsync(db, scope.ServiceProvider.GetRequiredService<ISecretProtector>());
+
+            db.PolicyRules.Add(new DomainPolicyRule
+            {
+                Name = "AllWithPrivPwa",
+                Priority = 10,
+                TargetAdGroup = "*",
+                RequireForLogon = true,
+                RequireForUnlock = true,
+                RequireForRdp = true,
+                RequirePushNumberMatching = false,
+                AllowWebAppAuthenticators = true,
+                AllowPrivilegedWebAppAuthenticators = true,
+                IsEnabled = true
+            });
+
+            var alice = new UserAccount { Domain = "CORP", SamAccountName = "alice", DisplayName = "Alice Normal" };
+            db.Users.Add(alice);
+            await db.SaveChangesAsync();
+
+            pairCode = (await scope.ServiceProvider.GetRequiredService<EnrollmentService>()
+                .IssuePushPairingCodeAsync(alice.Id, 15, "superadmin")).PairingCode;
+        }
+
+        // 1. Pair web-app device while alice is a NORMAL user -> auto-Approved, ApprovedByAdmin is null
+        var dispatcher = dcSp.GetRequiredService<RelayRpcDispatcher>();
+        using var pwaSignKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var pwaEncKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        string pwaSignPem = pwaSignKey.ExportSubjectPublicKeyInfoPem();
+        string pwaEncB64 = Convert.ToBase64String(pwaEncKey.ExportSubjectPublicKeyInfo());
+        byte[] credIdBytes = RandomNumberGenerator.GetBytes(32);
+        string credId = RelayCrypto.Base64UrlEncode(credIdBytes);
+        string normCode = RelayCrypto.NormalizePairingCodeAscii(pairCode);
+        var (attB64, regCdB64) = BuildTestWebAuthnRegistration(
+            pwaSignKey, null, pwaRpId, pwaOrigin, $"DGv2|PAIR|{tenantId}|{normCode}", credIdBytes);
+
+        string pairNonce = NewNonce();
+        var pairPayload = new RelayPairRequest(
+            "CORP", "alice", pairCode, "Alice iPhone PWA", pwaSignPem, pwaEncB64,
+            DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin,
+            WebAuthnAttestationObjectBase64: attB64, WebAuthnClientDataJsonBase64: regCdB64);
+        var env = RelayCrypto.EciesEncrypt(
+            relayKeys.ServerPairingEncryptionPublicKeySpkiDer,
+            Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pairPayload, RelayJson.Options)),
+            RelayCrypto.BuildPairingRequestAad(tenantId, pairNonce));
+
+        var pairResp = await dispatcher.DispatchAsync("promo-pair",
+            new RelayRpcRequest("pair", null, null, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayEncryptedPairRequest(env), RelayJson.Options), pairNonce),
+            CancellationToken.None);
+        Assert.Equal(200, pairResp.StatusCode);
+        var pairData = JsonSerializer.Deserialize<RelayPairResponse>(pairResp.BodyJson, RelayJson.Options)!;
+        Assert.Equal("Approved", pairData.ApprovalStatus);
+
+        string deviceBearer = Encoding.UTF8.GetString(RelayCrypto.EciesDecrypt(
+            pwaEncKey,
+            pairData.EncryptedDeviceBearerToken!,
+            RelayCrypto.BuildPairingResponseBearerAad(tenantId, pairData.DeviceId, pairNonce)));
+
+        // Initiate a challenge BEFORE promotion so we can test the respond path right after promotion
+        PushInitiationResult prePromoInit;
+        string prePromoNonce;
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var dev = await db.PushDevices.AsNoTracking().FirstAsync(d => d.Id == pairData.DeviceId);
+            Assert.True(dev.IsActive);
+            Assert.Null(dev.ApprovedByAdmin);
+
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            prePromoInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "alice", "WS-01", "10.0.0.20", LogonScenario.RemoteDesktop, "corr-pre-promo"));
+            Assert.True(prePromoInit.Succeeded);
+            prePromoNonce = (await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == prePromoInit.ChallengeId)).ChallengeNonce;
+        }
+
+        // 2. Promote alice to Domain Admins (with both switches ON and PwaHostedSeparately = true)
+        adUsers["alice"] = new AdUserInfo("CORP", "alice", "alice@corp.local", "Alice Promoted", "CN=Alice,OU=Users,DC=corp,DC=local",
+            ["CN=Domain Users,CN=Users,DC=corp,DC=local", "CN=Domain Admins,CN=Users,DC=corp,DC=local", "S-1-5-21-100-200-300-512"],
+            IsEnabled: true, TokenGroupsResolved: true, AdminCount: 1, ObjectSid: "S-1-5-21-100-200-300-1105");
+
+        // 2a. Starting a new push drops the unapproved web-app device (does NOT create a challenge)
+        using (var scope = dcSp.CreateScope())
+        {
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            var blockedInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "alice", "DC-01", "10.0.0.20", LogonScenario.RemoteDesktop, "corr-post-promo-init"));
+            Assert.False(blockedInit.Succeeded);
+            Assert.Contains("administrator approval", blockedInit.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 2b. Approving via the unapproved web-app device MUST return 403, set device to inactive Pending,
+        // and write SecurityAlert_PrivilegedWebAppRequiresApproval!
+        string canonBlocked = RelayCrypto.BuildApprovalPayloadV2(tenantId, prePromoInit.ChallengeId, prePromoNonce, prePromoInit.MatchNumber, approved: true);
+        var (adB, cdB, sigB) = BuildTestWebAuthnAssertion(pwaSignKey, null, pwaRpId, pwaOrigin, canonBlocked, flags: 0x05, signCount: 1);
+        var blockedResp = await dispatcher.DispatchAsync("promo-respond-blocked",
+            new RelayRpcRequest("respond", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayRespondRequest(prePromoInit.ChallengeId, true, prePromoInit.MatchNumber, sigB, false, adB, cdB), RelayJson.Options),
+                NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(403, blockedResp.StatusCode);
+        var blockedBody = JsonSerializer.Deserialize<RelayRespondResponse>(blockedResp.BodyJson, RelayJson.Options)!;
+        Assert.False(blockedBody.Accepted);
+        Assert.Equal("This device needs administrator approval.", blockedBody.Message);
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var dev = await db.PushDevices.AsNoTracking().FirstAsync(d => d.Id == pairData.DeviceId);
+            Assert.False(dev.IsActive);
+            Assert.Equal("Pending", dev.ApprovalStatus);
+            Assert.False(string.IsNullOrWhiteSpace(dev.SigningKeyFingerprint));
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PrivilegedWebAppRequiresApproval"));
+        }
+
+        // 3. After a DIFFERENT SuperAdmin approves the Pending device, push initiation & approval work again!
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var dev = await db.PushDevices.FirstAsync(d => d.Id == pairData.DeviceId);
+            dev.IsActive = true;
+            dev.ApprovalStatus = "Approved";
+            dev.ApprovedByAdmin = "CORP\\secadmin2";
+            dev.ApprovedAtUtc = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        }
+
+        PushInitiationResult postApproveInit;
+        string postApproveNonce;
+        using (var scope = dcSp.CreateScope())
+        {
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            postApproveInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "alice", "DC-01", "", LogonScenario.WorkstationUnlock, "corr-post-approve"));
+            Assert.True(postApproveInit.Succeeded);
+            Assert.True(postApproveInit.RequireNumberMatch); // Forced for privileged account
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            postApproveNonce = (await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == postApproveInit.ChallengeId)).ChallengeNonce;
+        }
+
+        string canonOk = RelayCrypto.BuildApprovalPayloadV2(tenantId, postApproveInit.ChallengeId, postApproveNonce, postApproveInit.MatchNumber, approved: true);
+        var (adOk, cdOk, sigOk) = BuildTestWebAuthnAssertion(pwaSignKey, null, pwaRpId, pwaOrigin, canonOk, flags: 0x05, signCount: 2);
+        var okResp = await dispatcher.DispatchAsync("promo-respond-ok",
+            new RelayRpcRequest("respond", pairData.DeviceId.ToString(), deviceBearer, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayRespondRequest(postApproveInit.ChallengeId, true, postApproveInit.MatchNumber, sigOk, false, adOk, cdOk), RelayJson.Options),
+                NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(200, okResp.StatusCode);
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.EventType == "SecurityAlert_PrivilegedWebAppApproval"));
+        }
+
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
+
     private static (string AttestationObjectB64, string ClientDataB64) BuildTestWebAuthnRegistration(
         ECDsa? ecKey,
         RSA? rsaKey,

@@ -1426,6 +1426,9 @@ public static class AdminRoutes
             Guid deviceId,
             HttpContext http,
             DomainGateDbContext db,
+            IActiveDirectoryService adService,
+            DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            IDomainCanonicalizer domainCanonicalizer,
             IAuditLogger audit,
             CancellationToken ct) =>
         {
@@ -1439,8 +1442,7 @@ public static class AdminRoutes
             if (!string.Equals(dev.ApprovalStatus, "Pending", StringComparison.OrdinalIgnoreCase))
                 return Results.Conflict(new { error = $"Device cannot be approved (current status: {dev.ApprovalStatus})." });
 
-            string approverSam = ExtractSamFromAdminUsername(session.Username);
-            if (string.Equals(approverSam, dev.User.SamAccountName, StringComparison.OrdinalIgnoreCase))
+            if (await IsSelfApprovalAsync(session, dev.User, db, adService, adOptions, domainCanonicalizer, ct))
             {
                 await audit.WriteAsync(new AuditEventEntry(
                     http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_SelfApprovalBlocked", "Denied",
@@ -1890,16 +1892,115 @@ public static class AdminRoutes
         });
     }
 
-    private static string ExtractSamFromAdminUsername(string adminUsername)
+    private static async Task<bool> IsSelfApprovalAsync(
+        AdminSessionInfo session,
+        UserAccount deviceOwner,
+        DomainGateDbContext db,
+        IActiveDirectoryService adService,
+        DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+        IDomainCanonicalizer domainCanonicalizer,
+        CancellationToken ct)
     {
-        string trimmed = (adminUsername ?? string.Empty).Trim();
-        int slash = trimmed.LastIndexOf('\\');
-        if (slash >= 0 && slash < trimmed.Length - 1)
-            trimmed = trimmed[(slash + 1)..];
-        int at = trimmed.IndexOf('@');
-        if (at > 0)
-            trimmed = trimmed[..at];
-        return LogSanitizer.NormalizeUsername(trimmed);
+        string ownerDomain = domainCanonicalizer.Canonicalize(deviceOwner.Domain);
+        string ownerSam = LogSanitizer.NormalizeUsername(deviceOwner.SamAccountName);
+
+        var approverAdmin = await db.AdminAccounts.AsNoTracking()
+            .FirstOrDefaultAsync(a => a.Id == session.AdminId, ct);
+        bool isAdAdmin = approverAdmin is not null &&
+            string.Equals(approverAdmin.AuthSource, "ActiveDirectory", StringComparison.OrdinalIgnoreCase);
+
+        string rawApprover = (session.Username ?? string.Empty).Trim();
+        string? explicitDomain = null;
+        string approverSam;
+        bool isUpn = false;
+
+        int slash = rawApprover.IndexOf('\\');
+        if (slash > 0 && slash < rawApprover.Length - 1)
+        {
+            explicitDomain = domainCanonicalizer.Canonicalize(rawApprover[..slash]);
+            approverSam = LogSanitizer.NormalizeUsername(rawApprover[(slash + 1)..]);
+        }
+        else
+        {
+            int at = rawApprover.IndexOf('@');
+            if (at > 0 && at < rawApprover.Length - 1)
+            {
+                isUpn = true;
+                explicitDomain = domainCanonicalizer.Canonicalize(rawApprover[(at + 1)..]);
+                approverSam = LogSanitizer.NormalizeUsername(rawApprover[..at]);
+            }
+            else
+            {
+                approverSam = LogSanitizer.NormalizeUsername(rawApprover);
+            }
+        }
+
+        // 1. Domain-qualified comparison (allows OTHERDOM\jsmith to approve CORP\jsmith while blocking CORP\jsmith).
+        if (!string.IsNullOrEmpty(explicitDomain))
+        {
+            if (string.Equals(explicitDomain, ownerDomain, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(approverSam, ownerSam, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        else if (isAdAdmin)
+        {
+            // Bare AD console username belongs to the configured default AD domain.
+            string defaultDomain = domainCanonicalizer.Canonicalize(adOptions.DefaultDomain);
+            if (string.Equals(defaultDomain, ownerDomain, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(approverSam, ownerSam, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        else
+        {
+            // Bare local console admin (no domain): block exact SAM match against the device owner.
+            if (string.Equals(approverSam, ownerSam, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        // 2. For AD-backed console accounts, compare AD objectSid (and canonical resolved Domain\SamAccountName)
+        // so alternative UPN suffixes or aliases resolving to the same AD user cannot self-approve.
+        if (isAdAdmin)
+        {
+            try
+            {
+                string defaultDomain = domainCanonicalizer.Canonicalize(adOptions.DefaultDomain);
+                string lookupDomain = isUpn
+                    ? (adOptions.IsManagedDomain(explicitDomain) ? explicitDomain! : defaultDomain)
+                    : (!string.IsNullOrEmpty(explicitDomain) ? explicitDomain : defaultDomain);
+                string lookupUser = isUpn ? rawApprover : approverSam;
+
+                var approverAd = await adService.ResolveUserAsync(lookupDomain, lookupUser, ct);
+                var ownerAd = await adService.ResolveUserAsync(ownerDomain, ownerSam, ct);
+                if (approverAd is not null && ownerAd is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(approverAd.ObjectSid) &&
+                        !string.IsNullOrWhiteSpace(ownerAd.ObjectSid) &&
+                        string.Equals(approverAd.ObjectSid, ownerAd.ObjectSid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+
+                    string resolvedApproverDomain = domainCanonicalizer.Canonicalize(approverAd.Domain);
+                    string resolvedOwnerDomain = domainCanonicalizer.Canonicalize(ownerAd.Domain);
+                    if (string.Equals(resolvedApproverDomain, resolvedOwnerDomain, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(LogSanitizer.NormalizeUsername(approverAd.SamAccountName),
+                            LogSanitizer.NormalizeUsername(ownerAd.SamAccountName), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // Transient AD lookup failure falls back to the domain+SAM check above.
+            }
+        }
+
+        return false;
     }
 
     private static string SafeComputeDeviceKeyFingerprint(string? spkiPem)

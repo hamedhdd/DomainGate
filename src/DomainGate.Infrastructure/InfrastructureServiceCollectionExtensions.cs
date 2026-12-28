@@ -31,6 +31,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
         services.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
         services.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
+        services.AddSingleton<IWebAuthnAssertionVerifier, WebAuthnAssertionVerifier>();
         services.AddSingleton<IRateLimiter, EfRateLimiter>();
         services.AddSingleton<IUserMachineFailureTracker, EfUserMachineFailureTracker>();
 
@@ -156,7 +157,14 @@ public static class InfrastructureServiceCollectionExtensions
 
         services.AddScoped<IMfaFactorProvider, TotpFactorProvider>();
         services.AddScoped<IMfaFactorProvider, RecoveryCodeFactorProvider>();
-        services.AddScoped<IPolicyEngine, PolicyEngine>();
+        services.AddScoped<IPolicyEngine>(sp => new PolicyEngine(
+            sp.GetRequiredService<IUserRepository>(),
+            sp.GetRequiredService<IPolicyRepository>(),
+            sp.GetRequiredService<IActiveDirectoryService>(),
+            sp.GetRequiredService<IAuditLogger>(),
+            sp.GetRequiredService<IDomainCanonicalizer>(),
+            sp.GetRequiredService<ITrustedMachineSessionRepository>(),
+            adOptions.ExtraPrivilegedGroups));
         services.AddScoped<MfaOrchestrator>();
         services.AddScoped<EnrollmentService>();
         services.AddScoped<MachineRegistrationService>();

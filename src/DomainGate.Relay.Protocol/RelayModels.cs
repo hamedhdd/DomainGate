@@ -129,7 +129,10 @@ public sealed record RelayPairRequest(
     string PairingCode,
     string? DeviceName,
     string SigningPublicKeySpkiPem,
-    string? EncryptionPublicKeySpkiB64 = null);
+    string? EncryptionPublicKeySpkiB64 = null,
+    string? DevicePlatform = null,
+    string? WebAuthnCredentialId = null,
+    string? WebAuthnOrigin = null);
 
 public sealed record RelayPairResponse(
     Guid DeviceId,
@@ -160,7 +163,9 @@ public sealed record RelayRespondRequest(
     bool Approved,
     string? MatchNumber,
     string SignatureBase64,
-    bool FraudReported = false);
+    bool FraudReported = false,
+    string? WebAuthnAuthenticatorDataBase64 = null,
+    string? WebAuthnClientDataJsonBase64 = null);
 
 public sealed record RelayRespondResponse(
     bool Accepted,

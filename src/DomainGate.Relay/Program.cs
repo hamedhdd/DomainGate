@@ -117,6 +117,32 @@ builder.Services.AddRateLimiter(opt =>
             }));
 });
 
+string[] normalizedCorsOrigins = (relayOptions.AllowedPwaCorsOrigins ?? [])
+    .Select(o =>
+    {
+        if (string.IsNullOrWhiteSpace(o)) return null;
+        if (!Uri.TryCreate(o.Trim(), UriKind.Absolute, out var uri)) return null;
+        bool validScheme = uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)
+            || (relayOptions.AllowInsecureWebPushEndpointsForTests && uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase));
+        return validScheme ? uri.GetLeftPart(UriPartial.Authority).TrimEnd('/') : null;
+    })
+    .Where(o => !string.IsNullOrEmpty(o))
+    .Distinct(StringComparer.OrdinalIgnoreCase)
+    .ToArray()!;
+
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("pwa-cors", policy =>
+    {
+        if (normalizedCorsOrigins.Length > 0)
+        {
+            policy.WithOrigins(normalizedCorsOrigins)
+                .WithMethods("GET", "POST", "OPTIONS")
+                .WithHeaders("Content-Type");
+        }
+    });
+});
+
 builder.Services.AddSingleton(relayOptions);
 builder.Services.AddSingleton<IRelayTokenStore, RelayTokenStore>();
 builder.Services.AddSingleton<VapidKeyStore>();
@@ -139,6 +165,10 @@ var startedAtUtc = DateTimeOffset.UtcNow;
 
 // Must run before rate limiting and route handlers so RemoteIpAddress reflects real phone IPs behind TLS proxy.
 app.UseForwardedHeaders();
+if (normalizedCorsOrigins.Length > 0)
+{
+    app.UseCors();
+}
 app.UseRateLimiter();
 
 // Strict security headers on every response (with strict no-unsafe-inline CSP for PWA routes)
@@ -228,7 +258,8 @@ app.UseWebSockets(new WebSocketOptions
 });
 
 // Minimal public liveness probe — intentionally omits tenantId, device counts, and server topology.
-app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
+var healthEp = app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
+if (normalizedCorsOrigins.Length > 0) healthEp.RequireCors("pwa-cors");
 
 // Operator diagnostics — strictly served ONLY on the dedicated loopback-only InternalStatusPort (when > 0)
 // and rejects any request carrying forwarding headers (X-Forwarded-For, X-Original-For, X-Real-IP, Forwarded).
@@ -251,10 +282,13 @@ app.MapGet("/internal/status", (
         status = "healthy",
         service = "DomainGate.Relay",
         tenantId = opts.TenantId,
+        enablePwa = opts.EnablePwa,
+        pwaCorsOriginsCount = normalizedCorsOrigins.Length,
         connectedServers = pool.ConnectedServerCount,
         connectedPhoneWakeStreams = pool.ConnectedPhoneWakeStreamCount,
         registeredDevices = tokens.Count,
         pushProvider = push.ProviderName,
+        fcmEnabled = push.IsFcmConfigured,
         allowedServerKeys = opts.GetAllAllowedServerPublicKeyPems().Count,
         uptimeSeconds = (long)(DateTimeOffset.UtcNow - startedAtUtc).TotalSeconds
     });
@@ -309,7 +343,7 @@ app.MapGet("/v1/t/{tenantId}/wake-stream", async (
 }).RequireRateLimiting("relay-wake-stream");
 
 // Phone -> Relay -> DC opaque RPC endpoint (zero payload logging, strict 10s timeout)
-app.MapPost("/v1/t/{tenantId}/rpc", async (
+var rpcEp = app.MapPost("/v1/t/{tenantId}/rpc", async (
     string tenantId,
     HttpContext ctx,
     RelayOptions opts,
@@ -349,21 +383,24 @@ app.MapPost("/v1/t/{tenantId}/rpc", async (
         ctx.Response.Headers["X-DG-Request-Id"] = resp.RequestId;
     return Results.Json(resp, RelayJson.Options, statusCode: StatusCodes.Status200OK);
 }).RequireRateLimiting("relay-rpc");
+if (normalizedCorsOrigins.Length > 0) rpcEp.RequireCors("pwa-cors");
 
 // Public VAPID applicationServerKey endpoint for browser PushManager.subscribe()
-app.MapGet("/v1/t/{tenantId}/vapid-public-key", (string tenantId, RelayOptions opts, VapidKeyStore vapid) =>
+var vapidEp = app.MapGet("/v1/t/{tenantId}/vapid-public-key", (string tenantId, RelayOptions opts, VapidKeyStore vapid) =>
 {
     if (!string.Equals(tenantId.Trim(), opts.TenantId, StringComparison.OrdinalIgnoreCase))
         return Results.NotFound(new { error = "Unknown tenant." });
     return Results.Ok(new { tenantId = opts.TenantId, vapidPublicKey = vapid.PublicKeyBase64Url });
 });
+if (normalizedCorsOrigins.Length > 0) vapidEp.RequireCors("pwa-cors");
 
 // Phone / PWA -> Relay push token registration (statelessly authorized by DC's signed routingSecret)
-app.MapPost("/v1/t/{tenantId}/push-token", async (
+var pushTokenEp = app.MapPost("/v1/t/{tenantId}/push-token", async (
     string tenantId,
     HttpContext ctx,
     RelayOptions opts,
     RelayConnectionPool pool,
+    IPushNotificationSender pushSender,
     IRelayTokenStore tokens) =>
 {
     if (!string.Equals(tenantId.Trim(), opts.TenantId, StringComparison.OrdinalIgnoreCase))
@@ -404,8 +441,9 @@ app.MapPost("/v1/t/{tenantId}/push-token", async (
         return Results.Unauthorized();
 
     tokens.Upsert(body.DeviceRoutingId.Trim(), platform, body.PushToken.Trim());
-    return Results.Ok(new { registered = true, platform });
+    return Results.Ok(new { registered = true, platform, fcmEnabled = pushSender.IsFcmConfigured });
 }).RequireRateLimiting("relay-push-token");
+if (normalizedCorsOrigins.Length > 0) pushTokenEp.RequireCors("pwa-cors");
 
 app.Run();
 

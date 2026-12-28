@@ -21,6 +21,7 @@ public sealed class PolicyEngine : IPolicyEngine
     private readonly IAuditLogger _audit;
     private readonly IDomainCanonicalizer _domainCanonicalizer;
     private readonly ITrustedMachineSessionRepository? _trustedSessions;
+    private readonly IReadOnlyCollection<string>? _extraPrivilegedGroups;
 
     public PolicyEngine(
         IUserRepository users,
@@ -28,7 +29,8 @@ public sealed class PolicyEngine : IPolicyEngine
         IActiveDirectoryService adService,
         IAuditLogger audit,
         IDomainCanonicalizer? domainCanonicalizer = null,
-        ITrustedMachineSessionRepository? trustedSessions = null)
+        ITrustedMachineSessionRepository? trustedSessions = null,
+        IReadOnlyCollection<string>? extraPrivilegedGroups = null)
     {
         _users = users;
         _policies = policies;
@@ -36,6 +38,7 @@ public sealed class PolicyEngine : IPolicyEngine
         _audit = audit;
         _domainCanonicalizer = domainCanonicalizer ?? IdentityDomainCanonicalizer.Instance;
         _trustedSessions = trustedSessions;
+        _extraPrivilegedGroups = extraPrivilegedGroups;
     }
 
     public async Task<int> GetTrustedMachineWindowMinutesAsync(string domain, string username, CancellationToken ct = default)
@@ -91,6 +94,38 @@ public sealed class PolicyEngine : IPolicyEngine
         {
             // Never weaken MFA on directory lookup errors; fail-safe to number matching.
             return true;
+        }
+    }
+
+    public async Task<bool> ShouldAllowWebAppAuthenticatorAsync(
+        string domain,
+        string username,
+        CancellationToken ct = default)
+    {
+        var normDomain = _domainCanonicalizer.Canonicalize(domain);
+        var normUser = LogSanitizer.NormalizeUsername(username);
+        if (string.IsNullOrWhiteSpace(normDomain) || string.IsNullOrWhiteSpace(normUser))
+            return false;
+
+        try
+        {
+            var adUser = await _adService.ResolveUserAsync(normDomain, normUser, ct);
+            if (adUser is null || !adUser.IsEnabled || !adUser.TokenGroupsResolved)
+                return false;
+
+            // SECURITY: Privileged / Tier-0 AD accounts (Domain Admins, Enterprise Admins, adminCount=1,
+            // mapped Admin Console groups, ExtraPrivilegedGroups) are ALWAYS excluded from web-app authenticators.
+            if (PrivilegedAccountEvaluator.IsPrivileged(adUser, _extraPrivilegedGroups))
+                return false;
+
+            var rules = await _policies.ListEnabledOrderedAsync(ct);
+            var matched = FindMatchingRule(rules, adUser);
+            return matched is not null && matched.AllowWebAppAuthenticators;
+        }
+        catch
+        {
+            // Fail closed on AD lookup errors.
+            return false;
         }
     }
 

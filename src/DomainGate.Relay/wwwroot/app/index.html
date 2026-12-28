@@ -25,7 +25,7 @@
           </svg>
         </div>
         <h1 class="gate-title">Install DomainGate Authenticator</h1>
-        <p class="gate-desc">Browser tab mode is disabled. Install DomainGate to your phone's Home Screen so persistent keys, lock-screen push alerts, and biometrics work reliably.</p>
+        <p class="gate-desc">Add DomainGate to your phone's Home Screen so iOS and Android lock-screen Web Push alerts and persistent local storage work reliably.</p>
       </div>
 
       <!-- Native one-tap install card (Android Chrome / Edge / supported browsers) -->
@@ -89,7 +89,7 @@
         <button id="btnCopyPendingPair" type="button" class="btn btn-outline btn-full">Copy pairing URI</button>
       </section>
 
-      <p class="gate-footnote">Requires an installed Home Screen app and device biometrics (Face ID, Touch ID, or fingerprint).</p>
+      <p class="gate-footnote">Every sign-in decision is signed by your device's hardware WebAuthn authenticator (Face ID, Touch ID, or fingerprint) and verified directly by your Domain Controller.</p>
     </main>
 
     <!-- MANDATORY BIOMETRIC GATE (blocks installed app until WebAuthn platform biometrics are verified) -->
@@ -154,7 +154,7 @@
       <!-- Empty state -->
       <section id="emptyAccountsCard" class="card">
         <h2 class="card-title">No accounts paired yet</h2>
-        <p class="card-copy">Tap the + button above to scan the pairing QR code from your DomainGate Admin Console or Self-Service Portal. Your device generates non-extractable P-256 keys protected by mandatory biometrics.</p>
+        <p class="card-copy">Tap the + button above to scan the pairing QR code from your DomainGate Admin Console or Self-Service Portal. Every approval requires a hardware WebAuthn biometric signature verified directly by your Domain Controller.</p>
       </section>
 
       <!-- Active accounts controls -->

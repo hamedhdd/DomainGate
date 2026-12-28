@@ -887,7 +887,11 @@
     for (const d of u.pushDevices) {
       const row = el('div', 'factor-row');
       const info = el('div');
-      info.appendChild(el('div', '', `Push device: ${d.deviceName}`));
+      const titleLine = el('div', 'row-actions');
+      titleLine.appendChild(el('span', '', `Push device: ${d.deviceName}`));
+      const isPwa = String(d.platform || '').toLowerCase() === 'pwa';
+      titleLine.appendChild(el('span', isPwa ? 'tag tag-warn' : 'tag tag-ok', isPwa ? 'Web App (WebAuthn)' : 'Native Android'));
+      info.appendChild(titleLine);
       info.appendChild(el('div', 'stat-meta mono', `Last seen ${formatUtc(d.lastSeenAtUtc)}`));
       row.appendChild(info);
       const btnRev = applyRoleGate(el('button', 'btn btn-sm btn-danger', 'Revoke'), 'SuperAdmin');
@@ -965,11 +969,14 @@
           method: 'POST',
           body: JSON.stringify({ validMinutes: 15 })
         });
+        const pwaLine = res.pwaPairingUrl
+          ? `\niPhone / Android PWA Link: ${res.pwaPairingUrl}`
+          : '\nWeb-app (PWA) pairing: Disabled by policy for this account (use Native Android app or TOTP).';
         openSecretModal({
           title: `Mobile Authenticator pairing QR for ${fullAccount}`,
           subtitle: `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Scan this QR code in the DomainGate Authenticator app (Server key fingerprint: ${res.serverKeyFingerprint || '-'}).`,
           qrDataUri: res.pairingQrDataUri || null,
-          secretText: `Domain: ${res.domain}\nUsername: ${res.username}\nPairing code: ${res.pairingCode}\nRelay URL: ${res.relayUrl || '(configure DomainGate:Relay:Url)'}\nTenant ID: ${res.tenantId || 'default'}\nServer key fingerprint: ${res.serverKeyFingerprint || '-'}\nPairing URI: ${res.pairingQrUri || ''}${res.pwaPairingUrl ? `\niPhone / Android PWA Link: ${res.pwaPairingUrl}` : ''}`
+          secretText: `Domain: ${res.domain}\nUsername: ${res.username}\nPairing code: ${res.pairingCode}\nRelay URL: ${res.relayUrl || '(configure DomainGate:Relay:Url)'}\nTenant ID: ${res.tenantId || 'default'}\nServer key fingerprint: ${res.serverKeyFingerprint || '-'}\nPairing URI: ${res.pairingQrUri || ''}${pwaLine}`
         });
         await Promise.all([loadUsers(), openUserDrawer(u.id)]);
       } catch (err) { showBanner(err.message, true); }
@@ -1255,6 +1262,7 @@
     document.getElementById('polTrustedLogon').checked = !!p.trustedWindowIncludeLogon;
     document.getElementById('polLoginEnroll').checked = !!p.allowLoginScreenEnrollment;
     document.getElementById('polRequirePushNumberMatch').checked = !!p.requirePushNumberMatching;
+    document.getElementById('polAllowWebAppAuth').checked = !!p.allowWebAppAuthenticators;
     document.getElementById('polEnabled').checked = !!p.isEnabled;
     document.getElementById('polName').focus();
   }
@@ -1279,6 +1287,7 @@
     document.getElementById('polTrustedLogon').checked = false;
     document.getElementById('polLoginEnroll').checked = false;
     document.getElementById('polRequirePushNumberMatch').checked = true;
+    document.getElementById('polAllowWebAppAuth').checked = false;
     document.getElementById('polEnabled').checked = true;
   }
 
@@ -1297,6 +1306,7 @@
       trustedMachineWindowMinutes: p.trustedMachineWindowMinutes || 0,
       trustedWindowIncludeLogon: !!p.trustedWindowIncludeLogon,
       requirePushNumberMatching: !!p.requirePushNumberMatching,
+      allowWebAppAuthenticators: !!p.allowWebAppAuthenticators,
       bypassBreakGlass: p.bypassBreakGlass,
       failBehavior: p.failBehavior,
       isEnabled: p.isEnabled
@@ -1325,6 +1335,10 @@
         const tdQr = el('td');
         tdQr.appendChild(el('span', p.allowLoginScreenEnrollment ? 'tag tag-accent' : 'tag', p.allowLoginScreenEnrollment ? 'Allowed' : 'Off'));
         tr.appendChild(tdQr);
+
+        const tdWeb = el('td');
+        tdWeb.appendChild(el('span', p.allowWebAppAuthenticators ? 'tag tag-warn' : 'tag', p.allowWebAppAuthenticators ? 'Allowed' : 'Off'));
+        tr.appendChild(tdWeb);
 
         tr.appendChild(el('td', 'mono', p.trustedMachineWindowMinutes > 0 ? `${p.trustedMachineWindowMinutes}m${p.trustedWindowIncludeLogon ? ' (+Logon)' : ' (RDP/Unlock)'}` : 'Off'));
         tr.appendChild(el('td', '', p.failBehavior));
@@ -1903,6 +1917,7 @@
         trustedMachineWindowMinutes: parseInt(document.getElementById('polTrustedWindow').value, 10) || 0,
         trustedWindowIncludeLogon: document.getElementById('polTrustedLogon').checked,
         requirePushNumberMatching: document.getElementById('polRequirePushNumberMatch').checked,
+        allowWebAppAuthenticators: document.getElementById('polAllowWebAppAuth').checked,
         bypassBreakGlass: document.getElementById('polBypassBreakGlass').checked,
         failBehavior: document.getElementById('polFailBehavior').value || 'FailClosed',
         isEnabled: document.getElementById('polEnabled').checked

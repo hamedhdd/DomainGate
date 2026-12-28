@@ -6,7 +6,7 @@
   const Store = window.DGStore;
 
   const state = {
-    config: { tenantId: 'default', vapidPublicKey: '', version: '2.6.1' },
+    config: { tenantId: 'default', vapidPublicKey: '', version: '2.7.0', relayApiBaseUrl: '' },
     accounts: [],
     activeTab: 'accounts',
     mode: 'install-gate', // install-gate | biometric-gate | main | pair | approval | result
@@ -413,9 +413,12 @@
   async function submitSignedDecision(challengeUi, approved, matchNumber, fraudReported) {
     const acct = challengeUi.account;
     const d = challengeUi.details;
+    if (!(acct.webAuthnCredentialIdBytes instanceof Uint8Array) || acct.webAuthnCredentialIdBytes.length === 0) {
+      throw new Error('This account was paired before DC-verified WebAuthn (v2.7.0). Remove it and re-pair from your Admin Console.');
+    }
+
     const pinnedSpki = C.base64ToBytes(acct.serverSignPubKeyB64);
-    const signatureBase64 = await C.signApprovalV2(
-      acct.signingPrivateKey,
+    const canonical = C.buildApprovalPayloadV2(
       acct.tenantId,
       d.challengeId,
       d.challengeNonce,
@@ -423,6 +426,25 @@
       approved,
       fraudReported
     );
+    const challengeHash = await C.sha256Bytes(canonical);
+
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        rpId: acct.webAuthnRpId || window.location.hostname,
+        challenge: challengeHash,
+        allowCredentials: [{ type: 'public-key', id: acct.webAuthnCredentialIdBytes }],
+        userVerification: 'required',
+        timeout: 60000
+      }
+    });
+
+    if (!assertion || !assertion.response) {
+      throw new Error('Hardware biometric verification was cancelled or failed.');
+    }
+
+    const authDataB64 = C.bytesToBase64(new Uint8Array(assertion.response.authenticatorData));
+    const clientDataB64 = C.bytesToBase64(new Uint8Array(assertion.response.clientDataJSON));
+    const signatureBase64 = C.bytesToBase64(new Uint8Array(assertion.response.signature));
 
     const rpcResp = await sendSignedRpc(
       acct.relayUrl,
@@ -435,7 +457,9 @@
         approved,
         matchNumber,
         signatureBase64,
-        fraudReported
+        fraudReported,
+        webAuthnAuthenticatorDataBase64: authDataB64,
+        webAuthnClientDataJsonBase64: clientDataB64
       },
       pinnedSpki
     );
@@ -458,7 +482,9 @@
   async function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return null;
     try {
-      const reg = await navigator.serviceWorker.register('/app/sw.js', { scope: '/app/' });
+      const swPath = window.location.pathname.startsWith('/app') ? '/app/sw.js' : './sw.js';
+      const swScope = window.location.pathname.startsWith('/app') ? '/app/' : './';
+      const reg = await navigator.serviceWorker.register(swPath, { scope: swScope });
       state.swRegistration = reg;
       return reg;
     } catch {
@@ -588,9 +614,10 @@
       userSpan.className = 'account-user mono';
       userSpan.textContent = acct.userDisplay;
 
+      const hasWebAuthnKey = acct.webAuthnCredentialIdBytes instanceof Uint8Array && acct.webAuthnCredentialIdBytes.length > 0;
       const badge = document.createElement('span');
       badge.className = 'tag-muted';
-      badge.textContent = 'Biometric P-256';
+      badge.textContent = hasWebAuthnKey ? 'WebAuthn hardware' : 'Re-pair required';
 
       head.appendChild(userSpan);
       head.appendChild(badge);
@@ -787,16 +814,45 @@
     $('pairSubmitError').classList.add('hidden');
 
     try {
-      // Mandatory live biometric confirmation before provisioning pairing keys
-      await requireMandatoryBiometricVerification();
-
       const pinnedSpki = C.base64ToBytes(qr.serverSignPubKeyB64);
       const computedFp = await C.computePublicKeyFingerprint(pinnedSpki);
       if (computedFp.toUpperCase() !== String(qr.serverKeyFingerprint).trim().toUpperCase()) {
         throw new Error('Server key fingerprint mismatch in QR code.');
       }
 
-      const keys = await C.generateNonExtractableAccountKeys();
+      // Provision a per-account hardware-backed WebAuthn signing credential verified directly by the Domain Controller.
+      const pairChallenge = await C.sha256Bytes(`DGv2|PAIR|${qr.tenantId}|${qr.pairingCode}`);
+      const userIdBytes = new Uint8Array(16);
+      crypto.getRandomValues(userIdBytes);
+      const webAuthnCred = await navigator.credentials.create({
+        publicKey: {
+          rp: { name: 'DomainGate Authenticator', id: window.location.hostname },
+          user: {
+            id: userIdBytes,
+            name: `${qr.domain}\\${qr.username}`,
+            displayName: `${qr.domain}\\${qr.username}`
+          },
+          challenge: pairChallenge,
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+          authenticatorSelection: {
+            authenticatorAttachment: 'platform',
+            userVerification: 'required',
+            residentKey: 'discouraged'
+          },
+          attestation: 'none',
+          timeout: 60000
+        }
+      });
+
+      if (!webAuthnCred || !webAuthnCred.rawId) {
+        throw new Error('Hardware biometric credential setup did not complete.');
+      }
+
+      const signingPublicKeySpkiPem = C.extractWebAuthnPublicKeySpkiPem(webAuthnCred);
+      const webAuthnCredentialIdBytes = new Uint8Array(webAuthnCred.rawId);
+      const webAuthnCredentialId = C.bytesToBase64Url(webAuthnCredentialIdBytes);
+
+      const encKeys = await C.generateNonExtractableEncryptionKey();
       const rpcResp = await sendSignedRpc(
         qr.relayUrl,
         qr.tenantId,
@@ -808,8 +864,11 @@
           username: qr.username,
           pairingCode: qr.pairingCode,
           deviceName: deviceLabel,
-          signingPublicKeySpkiPem: keys.signingPublicKeySpkiPem,
-          encryptionPublicKeySpkiB64: keys.encryptionPublicKeySpkiB64
+          signingPublicKeySpkiPem,
+          encryptionPublicKeySpkiB64: encKeys.encryptionPublicKeySpkiB64,
+          devicePlatform: 'pwa',
+          webAuthnCredentialId,
+          webAuthnOrigin: window.location.origin
         },
         pinnedSpki
       );
@@ -838,9 +897,13 @@
         routingSecret: pairData.routingSecret,
         serverSignPubKeyB64: pairData.serverSignPubKeyB64,
         serverKeyFingerprint: pairData.serverKeyFingerprint,
-        signingPrivateKey: keys.signingPrivateKey,
-        encryptionPrivateKey: keys.encryptionPrivateKey,
-        encryptionSpkiDer: keys.encryptionPublicKeySpkiDer,
+        devicePlatform: 'pwa',
+        webAuthnCredentialId,
+        webAuthnCredentialIdBytes,
+        webAuthnRpId: window.location.hostname,
+        webAuthnOrigin: window.location.origin,
+        encryptionPrivateKey: encKeys.encryptionPrivateKey,
+        encryptionSpkiDer: encKeys.encryptionPublicKeySpkiDer,
         pairedAtEpochMs: Date.now()
       };
 
@@ -963,9 +1026,8 @@
     $('approvalError').classList.add('hidden');
 
     try {
-      // Mandatory live biometric check on every single sign-in decision
-      await requireMandatoryBiometricVerification();
-
+      // Live hardware WebAuthn assertion (UV=1) signed over SHA-256(canonical DGv2 payload)
+      // and verified authoritatively by the Domain Controller.
       const resp = await submitSignedDecision(challengeUi, approved, String(matchNumber || '').trim(), fraudReported);
 
       if (navigator.serviceWorker && navigator.serviceWorker.controller) {
@@ -1079,7 +1141,8 @@
     $('diagStorage').textContent = persisted ? 'Protected (persistent)' : 'Standard browser storage';
     updatePushUiState();
 
-    const urls = [...new Set([window.location.origin, ...state.accounts.map((a) => a.relayUrl)])];
+    const defaultRelay = state.config.relayApiBaseUrl ? [state.config.relayApiBaseUrl] : [window.location.origin];
+    const urls = [...new Set([...defaultRelay, ...state.accounts.map((a) => a.relayUrl)])];
     const btn = $('btnRunDiag');
     btn.disabled = true;
     btn.textContent = 'Testing Relay reachability…';
@@ -1289,10 +1352,11 @@
     }
 
     try {
-      const cfgResp = await fetch('/app/config.json', { cache: 'no-store' });
+      const cfgPath = window.location.pathname.startsWith('/app') ? '/app/config.json' : './config.json';
+      const cfgResp = await fetch(cfgPath, { cache: 'no-store' });
       if (cfgResp.ok) {
         state.config = await cfgResp.json();
-        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.6.1'}`;
+        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.7.0'}`;
       }
     } catch {}
 

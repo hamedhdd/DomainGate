@@ -69,9 +69,13 @@
     return bytesToHex(buf);
   }
 
-  async function sha256Hex(utf8Text) {
+  async function sha256Bytes(utf8Text) {
     const digest = await crypto.subtle.digest('SHA-256', utf8Bytes(utf8Text));
-    return bytesToHex(new Uint8Array(digest));
+    return new Uint8Array(digest);
+  }
+
+  async function sha256Hex(utf8Text) {
+    return bytesToHex(await sha256Bytes(utf8Text));
   }
 
   async function computePublicKeyFingerprint(spkiDerBytes) {
@@ -158,8 +162,41 @@
   }
 
   /**
-   * Generates non-extractable ECDSA P-256 (signing) and ECDH P-256 (ECIES decryption) keypairs.
-   * Private keys have extractable=false and are persisted directly inside IndexedDB.
+   * Generates a non-extractable ECDH P-256 keypair stored in IndexedDB for ECIES challenge decryption.
+   * Signing is performed by the device's hardware WebAuthn platform authenticator (Face ID / Touch ID /
+   * fingerprint) and verified directly by the Domain Controller.
+   */
+  async function generateNonExtractableEncryptionKey() {
+    const encPair = await crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      ['deriveBits']
+    );
+    const encSpkiDer = new Uint8Array(await crypto.subtle.exportKey('spki', encPair.publicKey));
+    return {
+      encryptionPrivateKey: encPair.privateKey,
+      encryptionPublicKeySpkiDer: encSpkiDer,
+      encryptionPublicKeySpkiB64: bytesToBase64(encSpkiDer)
+    };
+  }
+
+  /**
+   * Extracts the SPKI PEM public key from a WebAuthn PublicKeyCredential created via
+   * navigator.credentials.create() (supported in Safari 15+/iOS 16.4+, Chrome 70+, Edge, Firefox 119+).
+   */
+  function extractWebAuthnPublicKeySpkiPem(credential) {
+    if (!credential || !credential.response || typeof credential.response.getPublicKey !== 'function') {
+      throw new Error('This browser does not support WebAuthn public-key export (requires iOS 16.4+ Safari or Chrome/Edge).');
+    }
+    const spkiBuf = credential.response.getPublicKey();
+    if (!spkiBuf || spkiBuf.byteLength === 0) {
+      throw new Error('Device authenticator did not return a WebAuthn SPKI public key.');
+    }
+    return spkiDerToPem(new Uint8Array(spkiBuf));
+  }
+
+  /**
+   * Legacy helper kept for compatibility tests; PWA v2.7.0+ uses hardware WebAuthn credentials for signing.
    */
   async function generateNonExtractableAccountKeys() {
     const signPair = await crypto.subtle.generateKey(
@@ -317,14 +354,18 @@
     bytesToBase64Url,
     base64UrlToBytes,
     bytesToHex,
+    spkiDerToPem,
     normalizeGuidNoHyphens,
     randomClientNonceHex,
+    sha256Bytes,
     sha256Hex,
     computePublicKeyFingerprint,
     buildApprovalPayloadV2,
     buildServerResponseCanonical,
     p1363ToDer,
     derToP1363,
+    generateNonExtractableEncryptionKey,
+    extractWebAuthnPublicKeySpkiPem,
     generateNonExtractableAccountKeys,
     signApprovalV2,
     verifyServerResponseSignature,

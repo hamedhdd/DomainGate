@@ -34,6 +34,8 @@ Create `relay-config.json`:
     "KnownNetworks": [ "172.16.0.0/12" ],
     "FcmServiceAccountJsonPath": "/app/secrets/firebase-admin.json",
     "TokenStorePath": "/app/data/push-tokens.json",
+    "EnablePwa": false,
+    "AllowedPwaCorsOrigins": [],
     "MaxPayloadBytes": 65536,
     "RpcTimeoutSeconds": 10,
     "RpcRateLimitPerIpPerMinute": 120
@@ -67,6 +69,7 @@ In `<InstallDir>\appsettings.Production.json` (must use `https://` — plaintext
   "Relay": {
     "Url": "https://relay.yourdomain.com",
     "TenantId": "acme-prod",
+    "PwaOrigin": "",
     "ProxyUrl": ""
   }
 }
@@ -107,13 +110,17 @@ gradle :app:assembleRelease -PappId=com.customername.authenticator --no-daemon
 ```
 
 ### Pairing & Everyday Sign-In Flow
-1. In Admin Console → **Users & Factors** → open a user → click **Issue push pairing code** → a scannable **QR code** (`domaingate://pair?d=...`) and an **iPhone / Android PWA Link** (`https://<relay>/app/#pair=...`) appear with the server's `SHA256:...` key fingerprint.
-2. **Option A — Universal iPhone (iOS 16.4+) & Android PWA (Zero App Store / Zero Firebase):**
-   - Open `https://relay.yourdomain.com/app/` on iPhone Safari or Android Chrome — **browser-tab mode is blocked by default** and immediately presents the **Install DomainGate app** prompt (Android) or **Safari → Share → Add to Home Screen** steps (iPhone).
-   - Launch **DomainGate** from the Home Screen icon → tap **Enable Face ID / Fingerprint** (mandatory WebAuthn platform biometrics are required before pairing or approving sign-ins).
-   - Tap **+** → scan the QR code (or paste the URI) → verify biometrics to pair → tap **Enable** for Web Push notifications (delivered natively via `DomainGate.Relay`'s built-in RFC 8291/8292 VAPID sender to Apple `web.push.apple.com` and Google `fcm.googleapis.com` with zero Apple/Firebase credentials).
-   - *Security note:* Because the Relay serves the PWA JavaScript, harden the Relay host (read-only filesystem / strict SSH keys) and prefer the native Android app for Tier-0 Domain Admins.
-3. **Option B — Native Android Authenticator App (`mobile/android`):**
+1. In Admin Console → **Users & Factors** → open a user → click **Issue push pairing code** → a scannable **QR code** (`domaingate://pair?d=...`) appears with the server's `SHA256:...` key fingerprint. (An **iPhone / Android PWA Link** is emitted only if the user's matched policy enables **Allow web-app authenticators** AND the user is not a privileged/Tier-0 AD account.)
+2. **Option A — Native Android Authenticator App (`mobile/android`) (Recommended, Mandatory for Admins):**
    - Open **DomainGate Authenticator** on Android → tap **+** → scan the QR code → verify the fingerprint → tap **Pair this device**.
-4. On Windows/RDP sign-in, click **Send Push Approval** → the phone receives an opaque lock-screen alert (`"Sign-in request"`) → tap the matching 2-digit number from the 3 CSPRNG choices → Windows signs straight into the desktop automatically without pressing Enter!
+   - Hardware StrongBox/TEE keys and signed APK code keep the Relay completely untrusted even if the Relay host is compromised.
+3. **Option B — Universal iPhone (iOS 16.4+) & Android PWA (Opt-In for Non-Privileged Users):**
+   - **Security & Trust Model (`v2.7.0+`):**
+     - `Relay:EnablePwa` is **`false` by default**. If you set `Relay:EnablePwa = true` on `DomainGate.Relay`, the Relay delivers the web-app JavaScript and therefore becomes **security-critical** (harden the Relay host, use read-only rootfs/containers, and lock down SSH/TLS).
+     - **DC-Verified Hardware WebAuthn:** Even if a Relay is compromised after pairing, it can **never** silently approve sign-ins in the background—every **Approve**, **Deny**, and **Fraud** decision requires a live `navigator.credentials.get` hardware biometric assertion (`UV=1`, `origin`, `rpIdHash`, `challenge = SHA-256(DGv2 canonical)`, monotonic `signCount`) verified directly by the Domain Controller.
+     - **Decoupled Static Hosting (Maximum Isolation):** To prevent the Relay from ever serving pairing/app JavaScript, keep `Relay:EnablePwa = false`, deploy `src/DomainGate.Relay/wwwroot/app/` to a separate company-controlled static origin (e.g. `https://mfa.corp.example`), configure `Relay:AllowedPwaCorsOrigins: ["https://mfa.corp.example"]` on the Relay, and set `DomainGate:Relay:PwaOrigin: "https://mfa.corp.example"` on the Domain Controller.
+     - **Policy Enforcement:** Enable **Allow web-app authenticators** (`AllowWebAppAuthenticators = true`) on a non-privileged policy rule in the Admin Console. Privileged / Tier-0 AD accounts (`adminCount >= 1`, Domain/Enterprise/Schema Admins, `ExtraPrivilegedGroups`, and mapped Admin Console groups) are **always blocked** from pairing or using web-app authenticators even if a wildcard `*` rule opts in.
+     - **Home Screen Install Gate:** Adding DomainGate to the phone's Home Screen is a **usability, storage-persistence, and iOS Web Push requirement** (iOS Safari requires Home Screen installation for `PushManager` alerts), **not** a security boundary—the real security boundary is DC-verified WebAuthn biometrics plus the `AllowWebAppAuthenticators` policy.
+   - **Enrollment:** Open the PWA URL on iPhone Safari or Android Chrome → add to Home Screen → launch from the Home Screen icon → tap **Enable Face ID / Fingerprint** → tap **+** → scan the QR code → complete the WebAuthn biometric prompt to create the hardware signing key → tap **Enable** for W3C Web Push notifications (RFC 8291/8292 VAPID to Apple `web.push.apple.com` / Google `fcm.googleapis.com`).
+4. On Windows/RDP sign-in, click **Send Push Approval** → the phone receives an opaque lock-screen alert (`"Sign-in request"`) → tap the matching 2-digit number from the 3 CSPRNG choices → confirm biometrics → Windows signs straight into the desktop automatically without pressing Enter!
 5. A wrong number tap immediately blocks the challenge on try 1/1 (`FailedMatch`), clears it on the phone, logs `SecurityAlert_PushWrongMatchNumber`, and counts toward the 3-in-10-minute anti-fatigue cooldown. Tapping **"This wasn't me"** logs `SecurityAlert_PushFraudReported` and applies an immediate 5-minute cooldown.

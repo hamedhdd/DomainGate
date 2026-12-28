@@ -2,6 +2,30 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.7.0] - 2026-12-28
+
+### Security (DC-Verified WebAuthn for PWA, Opt-In Policy & Decoupled Hosting)
+- **Domain Controller–Side W3C WebAuthn Verification for Every PWA Decision (`WebAuthnAssertionVerifier.cs`, `MfaOrchestrator.cs`, `RelayRpcDispatcher.cs`, `crypto.js`, `app.js`):**
+  - Eliminated the critical trust gap where a compromised Relay serving modified PWA JavaScript could silently sign approvals in the background using IndexedDB WebCrypto keys.
+  - During PWA pairing, the browser creates a dedicated per-account hardware WebAuthn platform credential (`authenticatorAttachment: "platform"`, `userVerification: "required"`, ES256/RS256) and sends its exported SPKI public key, `webAuthnCredentialId`, and `webAuthnOrigin` to the Domain Controller. No software signing key is stored in IndexedDB.
+  - On every **Approve**, **Deny**, or **Fraud** decision from a `pwa` device, the PWA calls `navigator.credentials.get` with `challenge = SHA-256(UTF8(DGv2 canonical payload))` and transmits `authenticatorData`, `clientDataJSON`, and `signature` to the DC.
+  - `MfaOrchestrator.RespondToPushAsync` refuses plain ECDSA signatures for `pwa` devices (zero fallback) and verifies all W3C §7.2 invariants directly on the Domain Controller: public key signature over `authenticatorData || SHA-256(clientDataJSON)`, `clientDataJSON.type == "webauthn.get"`, `crossOrigin != true`, exact `origin`, `rpIdHash == SHA-256(expectedRpId)`, `challenge == base64url(SHA-256(canonical))`, both `UP` and `UV` (biometric user verification) flags set, and monotonically increasing `WebAuthnSignCount` (rejecting rollbacks/replays while permitting zero-counter authenticators).
+- **Opt-In PWA Hosting & Decoupled Static Origin Support (`RelayOptions.cs`, `DomainGate.Relay/Program.cs`, `RelayClientOptions.cs`):**
+  - Changed `Relay:EnablePwa` default from `true` to **`false`** so the Relay remains strictly zero-trust unless an administrator explicitly enables Relay-hosted PWA or serves `wwwroot/app/` from a separate company-controlled static host.
+  - Added `Relay:AllowedPwaCorsOrigins` (exact HTTPS origin allowlist with strict `GET/POST/OPTIONS` + `Content-Type` CORS on `/health`, `/v1/t/{tenant}/rpc`, `/v1/t/{tenant}/vapid-public-key`, and `/v1/t/{tenant}/push-token`; never allows `*`) and `DomainGate:Relay:PwaOrigin` on the DC to bind expected WebAuthn `origin`/`rpId` and Admin Console pairing links to a decoupled PWA origin.
+- **Device Platform Tracking & `AllowWebAppAuthenticators` Policy (`Entities.cs`, `PrivilegedAccountEvaluator.cs`, `PolicyEngine.cs`, `DatabaseSchemaUpgrader.cs`, `AdminRoutes.cs`, `index.html`, `admin.js`):**
+  - Stored `Platform` (`"android-native"` vs `"pwa"`), `WebAuthnCredentialId`, `WebAuthnRpId`, `WebAuthnOrigin`, and `WebAuthnSignCount` (`Int64`/`bigint`) on `PushDevices`, with idempotent SQLite, SQL Server, and PostgreSQL schema upgrades.
+  - Added `DomainPolicyRule.AllowWebAppAuthenticators` (default **`false`**) and enforced it on pairing, challenge initiation, pending-challenge fetch, and response verification.
+  - **Privileged / Tier-0 AD accounts** (`adminCount >= 1`, Domain/Enterprise/Schema Admins, built-in privileged groups, `ExtraPrivilegedGroups`, and mapped AD Admin Console groups) are **always refused** web-app authenticators—even if a wildcard `*` policy enables them—and Admin Console pairing modals automatically suppress the PWA link for disallowed accounts.
+  - Added **Native Android** vs **Web App (WebAuthn)** device platform badges in the Admin Console user drawer and the **Allow web-app authenticators** checkbox + table column in Policy Management.
+
+### Fixed (Relay `fcmEnabled` & Android FCM-Primary Reliability)
+- **Explicit `fcmEnabled` Flag on Relay Token Registration (`PushNotificationSender.cs`, `WebPushNotificationSender.cs`, `DomainGate.Relay/Program.cs`):** `POST /v1/t/{tenantId}/push-token` now returns `fcmEnabled` (`true` only when `FcmHttpV1PushSender` is active, `false` when running WebPush-only or `NoOp`).
+- **Android Safe FCM-Primary Activation (`Models.kt`, `RelayApiClient.kt`, `DomainGateMessagingService.kt`, `MainActivity.kt`):** Android now marks FCM as primary (and stops the fallback `RelayWakeService`) **only** when every paired account's Relay confirms `fcmEnabled == true`. On Relays without Firebase configured, `RelayWakeService` stays active automatically so push notifications are never silently lost. Bumped Android app version to `2.7.0` (`versionCode = 270`).
+
+### Documentation
+- Updated `docs/RELAY_DEPLOYMENT_GUIDE.md`, `README.md`, and `PROJECT_MAP.md` to document `EnablePwa = false` by default, the security-critical trust note when hosting PWA files on the Relay, decoupled static PWA hosting with CORS + `PwaOrigin`, and the distinction between the Home Screen install gate (usability / iOS Web Push requirement) and DC-verified WebAuthn biometrics (real security boundary).
+
 ## [2.6.1] - 2026-12-28
 
 ### Security & Changed (Mandatory Installed PWA & Biometric Enforcement)

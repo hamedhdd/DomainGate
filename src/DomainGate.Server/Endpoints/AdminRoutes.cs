@@ -46,7 +46,8 @@ public static class AdminRoutes
         bool AllowLoginScreenEnrollment = false,
         int TrustedMachineWindowMinutes = 0,
         bool TrustedWindowIncludeLogon = false,
-        bool RequirePushNumberMatching = true);
+        bool RequirePushNumberMatching = true,
+        bool AllowWebAppAuthenticators = false);
     public sealed record IssueLoginInviteRequest(int TtlHours = 24);
     public sealed record IssuePushPairingCodeRequest(int ValidMinutes = 15);
     public sealed record TemporaryBypassRequest(int DurationMinutes = 30, int? MaxUses = 1, string Reason = "");
@@ -608,7 +609,7 @@ public static class AdminRoutes
                 hasActiveLoginInvite = u.HasActiveLoginEnrollmentInvite(now),
                 loginInviteExpiresAtUtc = u.HasActiveLoginEnrollmentInvite(now) ? u.LoginEnrollmentCodeExpiresAtUtc : null,
                 totpEnrollments = u.TotpEnrollments.Where(t => t.IsActive).Select(t => new { t.Id, t.Label, t.IsConfirmed, t.CreatedAtUtc }),
-                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.CreatedAtUtc, d.LastSeenAtUtc }),
+                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.Platform, d.CreatedAtUtc, d.LastSeenAtUtc }),
                 hasActivePushPairingCode = u.HasActivePushPairingCode(now),
                 pushPairingCodeExpiresAtUtc = u.HasActivePushPairingCode(now) ? u.PushPairingCodeExpiresAtUtc : null,
                 hasActiveTemporaryBypass = u.HasActiveTemporaryBypass(now),
@@ -651,7 +652,7 @@ public static class AdminRoutes
                 temporaryBypassReason = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassReason : null,
                 temporaryBypassGrantedBy = u.HasActiveTemporaryBypass(now) ? u.TemporaryBypassGrantedBy : null,
                 totpEnrollments = u.TotpEnrollments.Where(t => t.IsActive).Select(t => new { t.Id, t.Label, t.IsConfirmed, t.CreatedAtUtc }),
-                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.CreatedAtUtc, d.LastSeenAtUtc }),
+                pushDevices = u.PushDevices.Where(d => d.IsActive).Select(d => new { d.Id, d.DeviceName, d.Platform, d.CreatedAtUtc, d.LastSeenAtUtc }),
                 recentActivity = recent
             });
         });
@@ -1097,6 +1098,7 @@ public static class AdminRoutes
             IUserRepository users,
             IActiveDirectoryService adService,
             DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions,
+            IPolicyEngine policyEngine,
             EnrollmentService enrollment,
             RelayClientOptions relayOptions,
             RelayKeyStore relayKeys,
@@ -1112,6 +1114,7 @@ public static class AdminRoutes
             try
             {
                 var result = await enrollment.IssuePushPairingCodeAsync(id, body?.ValidMinutes ?? 15, session.Username, ct);
+                bool pwaAllowed = await policyEngine.ShouldAllowWebAppAuthenticatorAsync(user.Domain, user.SamAccountName, ct);
                 var qrPayload = new PairingQrPayload(
                     V: 2,
                     RelayUrl: relayOptions.NormalizedHttpBaseUrl,
@@ -1122,8 +1125,13 @@ public static class AdminRoutes
                     ServerSignPubKeyB64: relayKeys.ServerSigningPublicKeyB64,
                     ServerKeyFingerprint: relayKeys.ServerSigningKeyFingerprint);
                 string qrUri = RelayCrypto.EncodePairingQrUri(qrPayload);
-                string? pwaPairUrl = !string.IsNullOrWhiteSpace(relayOptions.NormalizedHttpBaseUrl)
-                    ? $"{relayOptions.NormalizedHttpBaseUrl.TrimEnd('/')}/app/#pair={Uri.EscapeDataString(qrUri)}"
+                string? pwaBase = !string.IsNullOrWhiteSpace(relayOptions.PwaOrigin)
+                    ? relayOptions.PwaOrigin.Trim().TrimEnd('/')
+                    : (!string.IsNullOrWhiteSpace(relayOptions.NormalizedHttpBaseUrl)
+                        ? $"{relayOptions.NormalizedHttpBaseUrl.TrimEnd('/')}/app"
+                        : null);
+                string? pwaPairUrl = pwaAllowed && !string.IsNullOrWhiteSpace(pwaBase)
+                    ? $"{pwaBase}/#pair={Uri.EscapeDataString(qrUri)}"
                     : null;
 
                 using var qrGen = new QRCodeGenerator();
@@ -1140,6 +1148,7 @@ public static class AdminRoutes
                     tenantId = relayOptions.TenantId,
                     serverKeyFingerprint = relayKeys.ServerSigningKeyFingerprint,
                     pairingQrUri = qrUri,
+                    pwaAllowed,
                     pwaPairingUrl = pwaPairUrl,
                     pairingQrDataUri = $"data:image/png;base64,{Convert.ToBase64String(qrPng)}"
                 });
@@ -1396,6 +1405,7 @@ public static class AdminRoutes
                 TrustedMachineWindowMinutes = Math.Clamp(body.TrustedMachineWindowMinutes, 0, 1440),
                 TrustedWindowIncludeLogon = body.TrustedWindowIncludeLogon,
                 RequirePushNumberMatching = body.RequirePushNumberMatching,
+                AllowWebAppAuthenticators = body.AllowWebAppAuthenticators,
                 BypassBreakGlass = body.BypassBreakGlass,
                 FailBehavior = body.FailBehavior,
                 IsEnabled = body.IsEnabled,
@@ -1409,7 +1419,7 @@ public static class AdminRoutes
                 http.Items["CorrelationId"]?.ToString() ?? "-", "PolicyCreated", "Succeeded",
                 "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 LogonScenario.Unknown, null,
-                $"Admin '{session.Username}' created policy '{rule.Name}' (priority={rule.Priority}, group={rule.TargetAdGroup}, loginEnroll={rule.AllowLoginScreenEnrollment})."), ct);
+                $"Admin '{session.Username}' created policy '{rule.Name}' (priority={rule.Priority}, group={rule.TargetAdGroup}, loginEnroll={rule.AllowLoginScreenEnrollment}, allowWebApp={rule.AllowWebAppAuthenticators})."), ct);
             return Results.Created($"/api/v1/admin/policies/{rule.Id}", rule);
         });
 
@@ -1442,6 +1452,7 @@ public static class AdminRoutes
             rule.TrustedMachineWindowMinutes = Math.Clamp(body.TrustedMachineWindowMinutes, 0, 1440);
             rule.TrustedWindowIncludeLogon = body.TrustedWindowIncludeLogon;
             rule.RequirePushNumberMatching = body.RequirePushNumberMatching;
+            rule.AllowWebAppAuthenticators = body.AllowWebAppAuthenticators;
             rule.BypassBreakGlass = body.BypassBreakGlass;
             rule.FailBehavior = body.FailBehavior;
             rule.IsEnabled = body.IsEnabled;
@@ -1454,7 +1465,7 @@ public static class AdminRoutes
                 http.Items["CorrelationId"]?.ToString() ?? "-", "PolicyUpdated", "Succeeded",
                 "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 LogonScenario.Unknown, null,
-                $"Admin '{session.Username}' updated policy '{rule.Name}' ({rule.Id:N}, enabled={rule.IsEnabled}, loginEnroll={rule.AllowLoginScreenEnrollment})."), ct);
+                $"Admin '{session.Username}' updated policy '{rule.Name}' ({rule.Id:N}, enabled={rule.IsEnabled}, loginEnroll={rule.AllowLoginScreenEnrollment}, allowWebApp={rule.AllowWebAppAuthenticators})."), ct);
             return Results.Ok(rule);
         });
 
@@ -1679,74 +1690,8 @@ public static class AdminRoutes
         });
     }
 
-    private static readonly string[] PrivilegedGroupCnPrefixes =
-    [
-        "CN=Domain Admins,",
-        "CN=Enterprise Admins,",
-        "CN=Schema Admins,",
-        "CN=Administrators,",
-        "CN=Account Operators,",
-        "CN=Backup Operators,",
-        "CN=Server Operators,",
-        "CN=Print Operators,",
-        "CN=Group Policy Creator Owners,",
-        "CN=Key Admins,",
-        "CN=Enterprise Key Admins,",
-        "CN=DnsAdmins,",
-        "CN=Cert Publishers,"
-    ];
-
-    private static readonly string[] PrivilegedWellKnownSids =
-    [
-        "S-1-5-32-544", // Administrators
-        "S-1-5-32-548", // Account Operators
-        "S-1-5-32-549", // Server Operators
-        "S-1-5-32-550", // Print Operators
-        "S-1-5-32-551"  // Backup Operators
-    ];
-
-    private static readonly string[] PrivilegedDomainRidSuffixes =
-    [
-        "-512", // Domain Admins
-        "-517", // Cert Publishers
-        "-518", // Schema Admins
-        "-519", // Enterprise Admins
-        "-520", // Group Policy Creator Owners
-        "-526", // Key Admins
-        "-527"  // Enterprise Key Admins
-    ];
-
-    private static bool IsPrivilegedAdUser(AdUserInfo adUser, DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions)
-    {
-        // AD SDProp marks all protected/Tier-0 accounts with adminCount=1.
-        if (adUser.AdminCount >= 1)
-            return true;
-
-        var extraGroups = (adOptions.ExtraPrivilegedGroups ?? [])
-            .Where(g => !string.IsNullOrWhiteSpace(g))
-            .Select(g => PolicyEngine.IsSidGroupTarget(g) ? g.Trim() : PolicyEngine.NormalizeDistinguishedName(g))
-            .ToArray();
-
-        foreach (var g in adUser.MemberOfGroups)
-        {
-            if (string.IsNullOrWhiteSpace(g)) continue;
-            string t = g.Trim();
-            if (PrivilegedWellKnownSids.Any(s => t.Equals(s, StringComparison.OrdinalIgnoreCase)))
-                return true;
-            if (t.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) &&
-                PrivilegedDomainRidSuffixes.Any(sfx => t.EndsWith(sfx, StringComparison.OrdinalIgnoreCase)))
-                return true;
-            if (PrivilegedGroupCnPrefixes.Any(p => t.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
-                return true;
-            if (extraGroups.Length > 0)
-            {
-                string norm = PolicyEngine.IsSidGroupTarget(t) ? t : PolicyEngine.NormalizeDistinguishedName(t);
-                if (extraGroups.Any(eg => norm.Equals(eg, StringComparison.OrdinalIgnoreCase)))
-                    return true;
-            }
-        }
-        return false;
-    }
+    private static bool IsPrivilegedAdUser(AdUserInfo adUser, DomainGate.Infrastructure.ActiveDirectory.ActiveDirectoryOptions adOptions) =>
+        PrivilegedAccountEvaluator.IsPrivileged(adUser, adOptions.ExtraPrivilegedGroups);
 
     /// <summary>
     /// Enforces least-privilege RBAC for MFA factor management:

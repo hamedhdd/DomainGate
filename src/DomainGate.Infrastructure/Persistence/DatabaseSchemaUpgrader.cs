@@ -20,6 +20,7 @@ public enum DatabaseProviderKind
 public enum SchemaColumnType
 {
     Int32,
+    Int64,
     Boolean,
     Text,
     DateTimeOffset,
@@ -51,6 +52,7 @@ public static class DatabaseSchemaUpgrader
         new("PolicyRules", "TrustedMachineWindowMinutes", SchemaColumnType.Int32, false, "0"),
         new("PolicyRules", "TrustedWindowIncludeLogon", SchemaColumnType.Boolean, false, "0"),
         new("PolicyRules", "RequirePushNumberMatching", SchemaColumnType.Boolean, false, "1"),
+        new("PolicyRules", "AllowWebAppAuthenticators", SchemaColumnType.Boolean, false, "0"),
 
         // Users
         new("Users", "LoginEnrollmentCodeHash", SchemaColumnType.Text, true),
@@ -68,6 +70,11 @@ public static class DatabaseSchemaUpgrader
         // PushDevices
         new("PushDevices", "EncryptionPublicKeySpkiPem", SchemaColumnType.Text, true, null, 2048),
         new("PushDevices", "RelayRoutingId", SchemaColumnType.Text, false, "''", 64),
+        new("PushDevices", "Platform", SchemaColumnType.Text, false, "'android-native'", 32),
+        new("PushDevices", "WebAuthnCredentialId", SchemaColumnType.Text, true, null, 256),
+        new("PushDevices", "WebAuthnRpId", SchemaColumnType.Text, true, null, 256),
+        new("PushDevices", "WebAuthnOrigin", SchemaColumnType.Text, true, null, 256),
+        new("PushDevices", "WebAuthnSignCount", SchemaColumnType.Int64, false, "0"),
 
         // PushChallenges
         new("PushChallenges", "DecisionTokenIssued", SchemaColumnType.Boolean, false, "0"),
@@ -463,18 +470,21 @@ public static class DatabaseSchemaUpgrader
         (provider, type) switch
         {
             (DatabaseProviderKind.Sqlite, SchemaColumnType.Int32) => "INTEGER",
+            (DatabaseProviderKind.Sqlite, SchemaColumnType.Int64) => "INTEGER",
             (DatabaseProviderKind.Sqlite, SchemaColumnType.Boolean) => "INTEGER",
             (DatabaseProviderKind.Sqlite, SchemaColumnType.Text) => "TEXT",
             (DatabaseProviderKind.Sqlite, SchemaColumnType.DateTimeOffset) => "INTEGER",
             (DatabaseProviderKind.Sqlite, SchemaColumnType.Guid) => "TEXT",
 
             (DatabaseProviderKind.SqlServer, SchemaColumnType.Int32) => "int",
+            (DatabaseProviderKind.SqlServer, SchemaColumnType.Int64) => "bigint",
             (DatabaseProviderKind.SqlServer, SchemaColumnType.Boolean) => "bit",
             (DatabaseProviderKind.SqlServer, SchemaColumnType.Text) => maxLength.HasValue ? $"nvarchar({maxLength.Value})" : "nvarchar(max)",
             (DatabaseProviderKind.SqlServer, SchemaColumnType.DateTimeOffset) => "datetimeoffset",
             (DatabaseProviderKind.SqlServer, SchemaColumnType.Guid) => "uniqueidentifier",
 
             (DatabaseProviderKind.PostgreSql, SchemaColumnType.Int32) => "integer",
+            (DatabaseProviderKind.PostgreSql, SchemaColumnType.Int64) => "bigint",
             (DatabaseProviderKind.PostgreSql, SchemaColumnType.Boolean) => "boolean",
             (DatabaseProviderKind.PostgreSql, SchemaColumnType.Text) => maxLength.HasValue ? $"character varying({maxLength.Value})" : "text",
             (DatabaseProviderKind.PostgreSql, SchemaColumnType.DateTimeOffset) => "timestamp with time zone",

@@ -38,6 +38,13 @@ public sealed class RelayClientOptions
     public int MaxConcurrentRpcs { get; set; } = 32;
 
     /// <summary>
+    /// Optional separate origin where the DomainGate PWA is hosted (e.g. "https://mfa.corp.example").
+    /// When omitted, defaults to the scheme+authority origin of <see cref="Url"/>.
+    /// Used authoritatively by the Domain Controller to verify WebAuthn origin and rpIdHash on PWA approvals.
+    /// </summary>
+    public string? PwaOrigin { get; set; }
+
+    /// <summary>
     /// Development/test-only override permitting plaintext http:// / ws:// Relay URLs.
     /// Must remain false in production so device bearer tokens and RPC frames always travel over TLS.
     /// </summary>
@@ -49,6 +56,24 @@ public sealed class RelayClientOptions
         DisableDirectMobileRoutes ?? IsConfigured;
 
     public string NormalizedHttpBaseUrl => Url.Trim().TrimEnd('/');
+
+    public string GetExpectedPwaOrigin()
+    {
+        string raw = !string.IsNullOrWhiteSpace(PwaOrigin) ? PwaOrigin.Trim() : NormalizedHttpBaseUrl;
+        if (Uri.TryCreate(raw, UriKind.Absolute, out var uri) &&
+            (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ||
+             (AllowInsecureHttpForDevelopment && uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))))
+        {
+            return uri.GetLeftPart(UriPartial.Authority).TrimEnd('/');
+        }
+        return string.Empty;
+    }
+
+    public string GetExpectedPwaRpId()
+    {
+        string origin = GetExpectedPwaOrigin();
+        return Uri.TryCreate(origin, UriKind.Absolute, out var uri) ? uri.Host.ToLowerInvariant() : string.Empty;
+    }
 
     public Uri BuildWebSocketConnectUri()
     {

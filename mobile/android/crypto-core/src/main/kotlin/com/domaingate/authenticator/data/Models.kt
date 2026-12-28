@@ -59,7 +59,8 @@ data class RelayPairRequest(
     val pairingCode: String,
     val deviceName: String,
     val signingPublicKeySpkiPem: String,
-    val encryptionPublicKeySpkiB64: String
+    val encryptionPublicKeySpkiB64: String,
+    val devicePlatform: String = "android-native"
 )
 
 @Serializable
@@ -140,6 +141,13 @@ data class RegisterPushTokenRequest(
     val routingSecret: String,
     val platform: String = "android",
     val pushToken: String
+)
+
+@Serializable
+data class RegisterPushTokenResponse(
+    val registered: Boolean = false,
+    val platform: String? = null,
+    val fcmEnabled: Boolean = false
 )
 
 @Serializable

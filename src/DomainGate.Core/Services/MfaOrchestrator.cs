@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using DomainGate.Core.Crypto;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 
@@ -32,6 +33,7 @@ public sealed class MfaOrchestrator
     private readonly IUserMachineFailureTracker _failureTracker;
     private readonly MachineSprayOptions _sprayOptions;
     private readonly IPushWakeupNotifier? _pushWakeupNotifier;
+    private readonly IWebAuthnAssertionVerifier _webAuthnVerifier;
 
     public MfaOrchestrator(
         IUserRepository users,
@@ -48,7 +50,8 @@ public sealed class MfaOrchestrator
         IMachineRepository? machines = null,
         IUserMachineFailureTracker? failureTracker = null,
         MachineSprayOptions? sprayOptions = null,
-        IPushWakeupNotifier? pushWakeupNotifier = null)
+        IPushWakeupNotifier? pushWakeupNotifier = null,
+        IWebAuthnAssertionVerifier? webAuthnVerifier = null)
     {
         _users = users;
         _pushChallenges = pushChallenges;
@@ -65,6 +68,7 @@ public sealed class MfaOrchestrator
         _failureTracker = failureTracker ?? new InMemoryUserMachineFailureTracker();
         _sprayOptions = sprayOptions ?? new MachineSprayOptions();
         _pushWakeupNotifier = pushWakeupNotifier;
+        _webAuthnVerifier = webAuthnVerifier ?? new WebAuthnAssertionVerifier();
     }
 
     private static TimeSpan ComputeEffectiveLockoutDuration(int pairLockoutCount, int userWideLockoutCount)
@@ -285,6 +289,21 @@ public sealed class MfaOrchestrator
             return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Unable to initiate push challenge.");
         }
 
+        // Enforce policy for web-app authenticators: if the user only has PWA devices and policy does not permit
+        // web-app authenticators (e.g., privileged accounts or opt-in disabled), fail push initiation cleanly.
+        bool allowWebApp = _policyEngine is null || await _policyEngine.ShouldAllowWebAppAuthenticatorAsync(domain, username, ct);
+        var eligibleDevices = user.PushDevices
+            .Where(d => d.IsActive && (allowWebApp || !d.IsWebAppAuthenticator))
+            .ToList();
+        if (eligibleDevices.Count == 0)
+        {
+            await _audit.WriteAsync(new AuditEventEntry(
+                request.CorrelationId, "PushInitiate", "WebAppAuthenticatorDisallowed", domain, username,
+                LogSanitizer.Sanitize(request.MachineName, 128), LogSanitizer.Sanitize(request.ClientIp, 64),
+                request.Scenario, nameof(MfaFactorType.Push), "User only has web-app authenticators, which are not allowed by policy for this account."), ct);
+            return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Push approval requires the native mobile app for this account.");
+        }
+
         if (user.LockoutUntilUtc is not null && user.LockoutUntilUtc > now)
         {
             return new PushInitiationResult(false, Guid.Empty, string.Empty, now, "Verification temporarily locked.");
@@ -335,26 +354,22 @@ public sealed class MfaOrchestrator
             challenge.MachineName, challenge.ClientIp, request.Scenario, nameof(MfaFactorType.Push),
             $"Challenge {challenge.Id:N} created (numberMatch={requireMatch}, expires {challenge.ExpiresAtUtc:O})."), ct);
 
-        if (_pushWakeupNotifier is not null)
+        if (_pushWakeupNotifier is not null && eligibleDevices.Count > 0)
         {
-            var activeDevices = user.PushDevices.Where(d => d.IsActive).ToList();
-            if (activeDevices.Count > 0)
+            // Bounded 2-second non-blocking wakeup dispatch so a stalled Relay connection never delays the Windows logon tile.
+            var notifier = _pushWakeupNotifier;
+            _ = Task.Run(async () =>
             {
-                // Bounded 2-second non-blocking wakeup dispatch so a stalled Relay connection never delays the Windows logon tile.
-                var notifier = _pushWakeupNotifier;
-                _ = Task.Run(async () =>
+                using var wakeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try
                 {
-                    using var wakeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    try
-                    {
-                        await notifier.NotifyChallengeCreatedAsync(challenge, activeDevices, wakeCts.Token);
-                    }
-                    catch
-                    {
-                        // Wake-up delivery is best-effort; mobile pull-to-refresh / foreground polling remains available.
-                    }
-                });
-            }
+                    await notifier.NotifyChallengeCreatedAsync(challenge, eligibleDevices, wakeCts.Token);
+                }
+                catch
+                {
+                    // Wake-up delivery is best-effort; mobile pull-to-refresh / foreground polling remains available.
+                }
+            });
         }
 
         return new PushInitiationResult(true, challenge.Id, matchNumber, challenge.ExpiresAtUtc, "Push challenge initiated.", requireMatch);
@@ -463,31 +478,90 @@ public sealed class MfaOrchestrator
         if (device is null)
             return (false, "Unrecognized or revoked device.");
 
-        bool sigOk = !string.IsNullOrWhiteSpace(request.TenantId)
-            ? _pushSignatureVerifier.VerifyApprovalSignatureV2(
-                device.PublicKeySpkiPem,
+        if (device.IsWebAppAuthenticator)
+        {
+            // SECURITY: Policy enforcement on every PWA decision (defends against role elevation to Domain Admin after pairing).
+            if (_policyEngine is not null &&
+                !await _policyEngine.ShouldAllowWebAppAuthenticatorAsync(challenge.User.Domain, challenge.User.SamAccountName, ct))
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "PushRespond", "WebAppAuthenticatorDisallowed", challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    $"Refused web-app authenticator decision from device {device.Id:N}: account is not permitted to use PWA authenticators."), ct);
+                return (false, "Web-app authenticators are not permitted for this account.");
+            }
+
+            // SECURITY: Every PWA decision MUST carry a fresh hardware WebAuthn assertion (UV=1) bound to the exact
+            // DGv2 canonical payload, expected RP ID, expected Origin, and monotonic signCount. Never fall back to plain signatures.
+            if (string.IsNullOrWhiteSpace(request.TenantId) ||
+                string.IsNullOrWhiteSpace(device.WebAuthnRpId) ||
+                string.IsNullOrWhiteSpace(device.WebAuthnOrigin))
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "PushRespond", "InvalidWebAuthnAssertion", challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    $"Refused PWA decision from device {device.Id:N}: missing tenant or WebAuthn RP/Origin binding."), ct);
+                return (false, "Biometric WebAuthn verification failed.");
+            }
+
+            string canonical = DomainGate.Relay.Protocol.RelayCrypto.BuildApprovalPayloadV2(
                 request.TenantId,
                 challenge.Id,
                 challenge.ChallengeNonce,
                 request.MatchNumber ?? string.Empty,
                 request.Approved,
-                request.FraudReported,
-                request.SignatureBase64)
-            : _pushSignatureVerifier.VerifyApprovalSignature(
+                request.FraudReported);
+
+            var webAuthnResult = _webAuthnVerifier.VerifyAssertion(
                 device.PublicKeySpkiPem,
-                challenge.Id,
-                challenge.ChallengeNonce,
-                request.MatchNumber ?? string.Empty,
-                request.Approved,
+                device.WebAuthnRpId,
+                device.WebAuthnOrigin,
+                device.WebAuthnSignCount,
+                canonical,
+                request.WebAuthnAuthenticatorDataBase64,
+                request.WebAuthnClientDataJsonBase64,
                 request.SignatureBase64);
 
-        if (!sigOk)
+            if (!webAuthnResult.Valid)
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "PushRespond", "InvalidWebAuthnAssertion", challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    $"Invalid WebAuthn assertion from PWA device {device.Id:N}: {webAuthnResult.FailureReason}"), ct);
+                return (false, "Biometric WebAuthn verification failed.");
+            }
+
+            if (webAuthnResult.NewSignCount > device.WebAuthnSignCount)
+                device.WebAuthnSignCount = webAuthnResult.NewSignCount;
+        }
+        else
         {
-            await _audit.WriteAsync(new AuditEventEntry(
-                request.CorrelationId, "PushRespond", "InvalidSignature", challenge.User.Domain, challenge.User.SamAccountName,
-                challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
-                $"Invalid device signature from device {device.Id:N}."), ct);
-            return (false, "Invalid cryptographic signature.");
+            bool sigOk = !string.IsNullOrWhiteSpace(request.TenantId)
+                ? _pushSignatureVerifier.VerifyApprovalSignatureV2(
+                    device.PublicKeySpkiPem,
+                    request.TenantId,
+                    challenge.Id,
+                    challenge.ChallengeNonce,
+                    request.MatchNumber ?? string.Empty,
+                    request.Approved,
+                    request.FraudReported,
+                    request.SignatureBase64)
+                : _pushSignatureVerifier.VerifyApprovalSignature(
+                    device.PublicKeySpkiPem,
+                    challenge.Id,
+                    challenge.ChallengeNonce,
+                    request.MatchNumber ?? string.Empty,
+                    request.Approved,
+                    request.SignatureBase64);
+
+            if (!sigOk)
+            {
+                await _audit.WriteAsync(new AuditEventEntry(
+                    request.CorrelationId, "PushRespond", "InvalidSignature", challenge.User.Domain, challenge.User.SamAccountName,
+                    challenge.MachineName, LogSanitizer.Sanitize(request.ClientIp, 64), challenge.Scenario, nameof(MfaFactorType.Push),
+                    $"Invalid device signature from device {device.Id:N}."), ct);
+                return (false, "Invalid cryptographic signature.");
+            }
         }
 
         device.LastSeenAtUtc = now;

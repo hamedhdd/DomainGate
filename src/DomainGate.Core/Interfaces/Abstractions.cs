@@ -43,6 +43,21 @@ public interface ITotpAlgorithm
         string algorithm = "SHA1");
 }
 
+public sealed record WebAuthnVerificationResult(bool Valid, long NewSignCount, string? FailureReason = null);
+
+public interface IWebAuthnAssertionVerifier
+{
+    WebAuthnVerificationResult VerifyAssertion(
+        string publicKeySpkiPem,
+        string expectedRpId,
+        string expectedOrigin,
+        long storedSignCount,
+        string expectedCanonicalPayload,
+        string? authenticatorDataBase64,
+        string? clientDataJsonBase64,
+        string? signatureBase64);
+}
+
 public interface IPushSignatureVerifier
 {
     bool VerifyApprovalSignature(
@@ -113,6 +128,11 @@ public interface IPolicyEngine
         string? clientIp = null,
         CancellationToken ct = default)
         => Task.FromResult(true);
+    Task<bool> ShouldAllowWebAppAuthenticatorAsync(
+        string domain,
+        string username,
+        CancellationToken ct = default)
+        => Task.FromResult(false);
 }
 
 public interface IRateLimiter

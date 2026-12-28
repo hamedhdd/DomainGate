@@ -89,13 +89,25 @@ public sealed class PushDevice
     /// </summary>
     public string? EncryptionPublicKeySpkiPem { get; set; }
     /// <summary>
-    /// Opaque random routing ID registered on DomainGate.Relay for zero-knowledge FCM/APNs wakeups.
+    /// Opaque random routing ID registered on DomainGate.Relay for zero-knowledge FCM/APNs/WebPush wakeups.
     /// </summary>
     public string RelayRoutingId { get; set; } = string.Empty;
+    /// <summary>
+    /// Authenticator device type: "android-native" | "pwa" | "legacy-companion".
+    /// PWA devices MUST verify hardware WebAuthn assertions on the Domain Controller for every decision.
+    /// </summary>
+    public string Platform { get; set; } = "android-native";
+    public string? WebAuthnCredentialId { get; set; }
+    public string? WebAuthnRpId { get; set; }
+    public string? WebAuthnOrigin { get; set; }
+    public long WebAuthnSignCount { get; set; }
     public string DeviceTokenHash { get; set; } = string.Empty;
     public bool IsActive { get; set; } = true;
     public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastSeenAtUtc { get; set; }
+
+    public bool IsWebAppAuthenticator =>
+        string.Equals(Platform, "pwa", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class PushChallenge
@@ -201,6 +213,11 @@ public sealed class DomainPolicyRule
     /// approval ONLY on local console workstation unlock (RemoteDesktop and remote IPs always require matching).
     /// </summary>
     public bool RequirePushNumberMatching { get; set; } = true;
+    /// <summary>
+    /// Controls whether non-privileged users matched by this rule may pair and approve using the
+    /// Relay/WebAuthn PWA authenticator. Off by default; Tier-0 / privileged AD accounts are ALWAYS denied.
+    /// </summary>
+    public bool AllowWebAppAuthenticators { get; set; } = false;
     public bool BypassBreakGlass { get; set; } = true;
     public FailBehavior FailBehavior { get; set; } = FailBehavior.FailClosed;
     public bool IsEnabled { get; set; } = true;

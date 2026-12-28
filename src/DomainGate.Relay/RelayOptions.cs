@@ -69,9 +69,20 @@ public sealed class RelayOptions
     public int InternalStatusPort { get; set; } = 0;
 
     /// <summary>
-    /// Serves the universal iOS (16.4+) and Android PWA at /app/ (enabled by default).
+    /// Serves the universal iOS (16.4+) and Android PWA at /app/.
+    /// Disabled by default (false): when served from the Relay itself, the Relay becomes security-critical
+    /// for web-app code delivery (though every approval still requires DC-verified hardware WebAuthn biometrics).
+    /// Enable only if you accept that trust model, or host the static PWA separately and configure
+    /// <see cref="AllowedPwaCorsOrigins"/>.
     /// </summary>
-    public bool EnablePwa { get; set; } = true;
+    public bool EnablePwa { get; set; } = false;
+
+    /// <summary>
+    /// Optional list of exact HTTPS origins (e.g. "https://mfa.corp.example") permitted to call Relay
+    /// RPC, VAPID-key, and push-token endpoints via CORS when the static PWA is hosted separately from the Relay.
+    /// Leave empty for same-origin-only operation. Never accepts wildcard '*'.
+    /// </summary>
+    public string[] AllowedPwaCorsOrigins { get; set; } = [];
 
     /// <summary>
     /// VAPID subject (RFC 8292 'sub' claim, e.g. 'mailto:security@corp.example' or 'https://relay.corp.example').

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -894,6 +895,380 @@ public sealed class RelayEndToEndTests
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void WebAuthnAssertionVerifier_EnforcesAllW3cSecurityChecks_Es256AndRs256()
+    {
+        var verifier = new DomainGate.Core.Crypto.WebAuthnAssertionVerifier();
+        const string rpId = "mfa.corp.example";
+        const string origin = "https://mfa.corp.example";
+        const string canonical = "DGv2|corp|0123456789abcdef0123456789abcdef|nonce123|42|APPROVE";
+
+        // 1. ES256 (P-256) valid assertion (DER signature), signCount 0 -> 1 -> 2
+        using var ecKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string ecPem = ecKey.ExportSubjectPublicKeyInfoPem();
+
+        var (auth1, cd1, sig1) = BuildTestWebAuthnAssertion(ecKey, null, rpId, origin, canonical, flags: 0x05, signCount: 1);
+        var res1 = verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 0, canonical, auth1, cd1, sig1);
+        Assert.True(res1.Valid);
+        Assert.Equal(1, res1.NewSignCount);
+
+        // 2. signCount replay (1 <= 1) and rollback (0 <= 1) MUST FAIL
+        var replayRes = verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 1, canonical, auth1, cd1, sig1);
+        Assert.False(replayRes.Valid);
+        Assert.Contains("signCount", replayRes.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        var (authZero, cdZero, sigZero) = BuildTestWebAuthnAssertion(ecKey, null, rpId, origin, canonical, flags: 0x05, signCount: 0);
+        Assert.False(verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 1, canonical, authZero, cdZero, sigZero).Valid);
+
+        // Zero-counter authenticator (0 -> 0) is allowed per W3C WebAuthn §7.2 step 21
+        var zeroCounterRes = verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 0, canonical, authZero, cdZero, sigZero);
+        Assert.True(zeroCounterRes.Valid);
+        Assert.Equal(0, zeroCounterRes.NewSignCount);
+
+        // 3. Missing UV (User Verified) flag (UP=1, UV=0 -> 0x01) MUST FAIL
+        var (authNoUv, cdNoUv, sigNoUv) = BuildTestWebAuthnAssertion(ecKey, null, rpId, origin, canonical, flags: 0x01, signCount: 2);
+        var noUvRes = verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 1, canonical, authNoUv, cdNoUv, sigNoUv);
+        Assert.False(noUvRes.Valid);
+        Assert.Contains("UV", noUvRes.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        // 4. Wrong rpIdHash MUST FAIL
+        var (authBadRp, cdBadRp, sigBadRp) = BuildTestWebAuthnAssertion(ecKey, null, "evil.example", origin, canonical, flags: 0x05, signCount: 2);
+        Assert.False(verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 1, canonical, authBadRp, cdBadRp, sigBadRp).Valid);
+
+        // 5. Wrong origin MUST FAIL
+        var (authBadOrig, cdBadOrig, sigBadOrig) = BuildTestWebAuthnAssertion(ecKey, null, rpId, "https://evil.example", canonical, flags: 0x05, signCount: 2);
+        Assert.False(verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 1, canonical, authBadOrig, cdBadOrig, sigBadOrig).Valid);
+
+        // 6. crossOrigin=true MUST FAIL
+        var (authCross, cdCross, sigCross) = BuildTestWebAuthnAssertion(ecKey, null, rpId, origin, canonical, flags: 0x05, signCount: 2, crossOrigin: true);
+        Assert.False(verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 1, canonical, authCross, cdCross, sigCross).Valid);
+
+        // 7. Wrong clientDataJSON.type ("webauthn.create") MUST FAIL
+        var (authCreate, cdCreate, sigCreate) = BuildTestWebAuthnAssertion(ecKey, null, rpId, origin, canonical, flags: 0x05, signCount: 2, clientType: "webauthn.create");
+        Assert.False(verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 1, canonical, authCreate, cdCreate, sigCreate).Valid);
+
+        // 8. Tampered canonical payload (e.g. different match number or decision) MUST FAIL
+        string tamperedCanonical = "DGv2|corp|0123456789abcdef0123456789abcdef|nonce123|99|APPROVE";
+        Assert.False(verifier.VerifyAssertion(ecPem, rpId, origin, storedSignCount: 0, tamperedCanonical, auth1, cd1, sig1).Valid);
+
+        // 9. RS256 (RSA 2048) platform authenticator also passes
+        using var rsaKey = RSA.Create(2048);
+        string rsaPem = rsaKey.ExportSubjectPublicKeyInfoPem();
+        var (authRsa, cdRsa, sigRsa) = BuildTestWebAuthnAssertion(null, rsaKey, rpId, origin, canonical, flags: 0x05, signCount: 7);
+        var rsaRes = verifier.VerifyAssertion(rsaPem, rpId, origin, storedSignCount: 0, canonical, authRsa, cdRsa, sigRsa);
+        Assert.True(rsaRes.Valid);
+        Assert.Equal(7, rsaRes.NewSignCount);
+    }
+
+    [Fact]
+    public async Task PwaSecurityModel_DefaultOff_PolicyAndPrivilegedBlocking_DcWebAuthnVerification_AndFcmEnabledFlag()
+    {
+        // 0. EnablePwa MUST default to false
+        Assert.False(new RelayOptions().EnablePwa);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-pwa-sec-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "dc.db");
+        string tenantId = "corp-pwa-sec";
+        string pwaOrigin = "https://mfa.corp.example";
+        string pwaRpId = "mfa.corp.example";
+
+        var masterKey = RandomNumberGenerator.GetBytes(32);
+        var relayKeys = new RelayKeyStore(tempDir);
+
+        // 2. Build DC services with both a regular user ("alice") and a Domain Admin ("domadmin", AdminCount=1)
+        var adUsers = new Dictionary<string, AdUserInfo>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["alice"] = new AdUserInfo("CORP", "alice", "alice@corp.local", "CN=Alice,OU=Staff,DC=corp,DC=local", "Alice Standard",
+                ["CN=Domain Users,CN=Users,DC=corp,DC=local"], IsEnabled: true, TokenGroupsResolved: true, AdminCount: 0),
+            ["domadmin"] = new AdUserInfo("CORP", "domadmin", "domadmin@corp.local", "CN=Domain Admin,CN=Users,DC=corp,DC=local", "Domain Admin",
+                ["CN=Domain Admins,CN=Users,DC=corp,DC=local", "S-1-5-21-100-200-300-512"], IsEnabled: true, TokenGroupsResolved: true, AdminCount: 1)
+        };
+
+        var dcServices = new ServiceCollection();
+        dcServices.AddLogging();
+        dcServices.AddDbContext<DomainGateDbContext>(o => o.UseSqlite($"Data Source={dbPath}"));
+        dcServices.AddSingleton<ISecretProtector>(new AesGcmSecretProtector(masterKey));
+        dcServices.AddSingleton<ITokenHasher>(new HmacTokenHasher(RandomNumberGenerator.GetBytes(32)));
+        dcServices.AddSingleton<IPasswordHasher, Argon2PasswordHasher>();
+        dcServices.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
+        dcServices.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
+        dcServices.AddSingleton<IWebAuthnAssertionVerifier, DomainGate.Core.Crypto.WebAuthnAssertionVerifier>();
+        dcServices.AddSingleton<IRateLimiter, SlidingWindowRateLimiter>();
+        dcServices.AddSingleton<IDomainCanonicalizer>(IdentityDomainCanonicalizer.Instance);
+        dcServices.AddScoped<IConsumedTokenStore, EfConsumedTokenStore>();
+        dcServices.AddScoped<IDecisionTokenService>(sp => new HmacDecisionTokenService(RandomNumberGenerator.GetBytes(32), sp.GetRequiredService<IConsumedTokenStore>()));
+        dcServices.AddScoped<IUserRepository, UserRepository>();
+        dcServices.AddScoped<IPushChallengeRepository, PushChallengeRepository>();
+        dcServices.AddScoped<IMachineRepository, MachineRepository>();
+        dcServices.AddScoped<IPolicyRepository, PolicyRepository>();
+        dcServices.AddScoped<ITrustedMachineSessionRepository, TrustedMachineSessionRepository>();
+        dcServices.AddScoped<IAuditRepository, AuditRepository>();
+        dcServices.AddScoped<IAuditLogger, CompositeAuditLogger>();
+        dcServices.AddScoped<IActiveDirectoryService>(_ => new MapAdService(adUsers));
+        dcServices.AddScoped<IPolicyEngine, PolicyEngine>();
+        dcServices.AddScoped<MfaOrchestrator>();
+        dcServices.AddScoped<EnrollmentService>();
+        dcServices.AddSingleton(relayKeys);
+
+        var relayClientOpts = new RelayClientOptions
+        {
+            Url = "https://relay.corp.example",
+            TenantId = tenantId,
+            PwaOrigin = pwaOrigin
+        };
+        dcServices.AddSingleton(relayClientOpts);
+        dcServices.AddSingleton<RelayRpcDispatcher>();
+
+        await using var dcSp = dcServices.BuildServiceProvider();
+        string alicePairCode;
+        string adminPairCode;
+        Guid policyId;
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            await relayKeys.InitializeFromDatabaseAsync(db, scope.ServiceProvider.GetRequiredService<ISecretProtector>());
+
+            var rule = new DomainPolicyRule
+            {
+                Name = "Default",
+                Priority = 10,
+                TargetAdGroup = "*",
+                RequireForLogon = true,
+                RequireForUnlock = true,
+                RequireForRdp = true,
+                RequireForUac = true,
+                RequirePushNumberMatching = true,
+                AllowWebAppAuthenticators = false, // Default OFF!
+                IsEnabled = true
+            };
+            db.PolicyRules.Add(rule);
+            policyId = rule.Id;
+
+            var alice = new UserAccount { Domain = "CORP", SamAccountName = "alice", DisplayName = "Alice" };
+            var domAdmin = new UserAccount { Domain = "CORP", SamAccountName = "domadmin", DisplayName = "Domain Admin" };
+            db.Users.AddRange(alice, domAdmin);
+            await db.SaveChangesAsync();
+
+            var enroll = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
+            alicePairCode = (await enroll.IssuePushPairingCodeAsync(alice.Id, 15, "superadmin")).PairingCode;
+            adminPairCode = (await enroll.IssuePushPairingCodeAsync(domAdmin.Id, 15, "superadmin")).PairingCode;
+        }
+
+        var dispatcher = dcSp.GetRequiredService<RelayRpcDispatcher>();
+
+        // 1. Test Relay push-token fcmEnabled flag (false when WebPush-only, true when FCM is active)
+        var relayOptsNoFcm = new RelayOptions
+        {
+            TenantId = tenantId,
+            AllowedServerPublicKeyPem = relayKeys.RelayClientPublicKeyPem,
+            VapidKeyPath = Path.Combine(tempDir, "vapid.json")
+        };
+        using var vapid = new VapidKeyStore(relayOptsNoFcm);
+        using var webPushOnly = new WebPushNotificationSender(vapid, relayOptsNoFcm, NullLogger<WebPushNotificationSender>.Instance);
+        var compositeNoFcm = new CompositePushNotificationSender(webPushOnly, fcmSender: null);
+        Assert.False(compositeNoFcm.IsFcmConfigured);
+
+        var fakeFcm = new FakeFcmPushSender();
+        var compositeWithFcm = new CompositePushNotificationSender(webPushOnly, fcmSender: fakeFcm);
+        Assert.True(compositeWithFcm.IsFcmConfigured);
+        using var pwaWebAuthnKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var pwaEncKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        string pwaSignPem = pwaWebAuthnKey.ExportSubjectPublicKeyInfoPem();
+        string pwaEncB64 = Convert.ToBase64String(pwaEncKey.ExportSubjectPublicKeyInfo());
+        string credId = RelayCrypto.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+
+        // 3. PWA pairing MUST be rejected (403) when AllowWebAppAuthenticators == false
+        var blockedPairBody = new RelayPairRequest(
+            "CORP", "alice", alicePairCode, "iPhone (PWA)", pwaSignPem, pwaEncB64,
+            DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin);
+        var blockedResp = await dispatcher.DispatchAsync("req-1",
+            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(blockedPairBody, RelayJson.Options), NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(403, blockedResp.StatusCode);
+
+        // 4. Enable AllowWebAppAuthenticators on wildcard '*' rule
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var rule = await db.PolicyRules.FirstAsync(r => r.Id == policyId);
+            rule.AllowWebAppAuthenticators = true;
+            await db.SaveChangesAsync();
+        }
+
+        // 5. Privileged AD account (Domain Admin / AdminCount=1) MUST STILL BE REJECTED (403) even with wildcard AllowWebAppAuthenticators=true!
+        var adminPairBody = new RelayPairRequest(
+            "CORP", "domadmin", adminPairCode, "iPhone (PWA)", pwaSignPem, pwaEncB64,
+            DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin);
+        var adminResp = await dispatcher.DispatchAsync("req-2",
+            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(adminPairBody, RelayJson.Options), NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(403, adminResp.StatusCode);
+
+        // 6. Standard user with wrong webAuthnOrigin MUST be rejected (400)
+        var wrongOrigBody = blockedPairBody with { WebAuthnOrigin = "https://evil-relay.example" };
+        var wrongOrigResp = await dispatcher.DispatchAsync("req-3",
+            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(wrongOrigBody, RelayJson.Options), NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(400, wrongOrigResp.StatusCode);
+
+        // 7. Standard user with valid matching webAuthnOrigin succeeds and persists Platform='pwa' + WebAuthn binding
+        var okPairResp = await dispatcher.DispatchAsync("req-4",
+            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(blockedPairBody, RelayJson.Options), NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(200, okPairResp.StatusCode);
+        var paired = JsonSerializer.Deserialize<RelayPairResponse>(okPairResp.BodyJson, RelayJson.Options)!;
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var dev = await db.PushDevices.AsNoTracking().FirstAsync(d => d.Id == paired.DeviceId);
+            Assert.Equal("pwa", dev.Platform);
+            Assert.Equal(credId, dev.WebAuthnCredentialId);
+            Assert.Equal(pwaRpId, dev.WebAuthnRpId);
+            Assert.Equal(pwaOrigin, dev.WebAuthnOrigin);
+            Assert.Equal(0, dev.WebAuthnSignCount);
+        }
+
+        // 8. Initiate a push challenge for alice
+        PushInitiationResult pushInit;
+        string challengeNonce;
+        using (var scope = dcSp.CreateScope())
+        {
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            pushInit = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "alice", "WKSTN-07", "10.0.1.50", LogonScenario.RemoteDesktop, "corr-pwa-1"));
+            Assert.True(pushInit.Succeeded);
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            challengeNonce = (await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == pushInit.ChallengeId)).ChallengeNonce;
+        }
+
+        // 9. COMPROMISED RELAY ATTACK: plain ECDSA signature WITHOUT WebAuthn assertion MUST BE REJECTED!
+        string canonical = RelayCrypto.BuildApprovalPayloadV2(tenantId, pushInit.ChallengeId, challengeNonce, pushInit.MatchNumber, approved: true);
+        string plainSig = RelayCrypto.SignUtf8DerBase64(pwaWebAuthnKey, canonical);
+        var rogueRespond = new RelayRespondRequest(pushInit.ChallengeId, true, pushInit.MatchNumber, plainSig, FraudReported: false);
+        var rogueResp = await dispatcher.DispatchAsync("req-5",
+            new RelayRpcRequest("respond", paired.DeviceId.ToString(), paired.DeviceBearerToken, "198.51.100.99",
+                JsonSerializer.Serialize(rogueRespond, RelayJson.Options), NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(400, rogueResp.StatusCode);
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var ch = await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == pushInit.ChallengeId);
+            Assert.Equal(PushChallengeStatus.Pending, ch.Status);
+            Assert.True(await db.AuditEvents.AnyAsync(a => a.Outcome == "InvalidWebAuthnAssertion"));
+        }
+
+        // 10. GENUINE HARDWARE WEBAUTHN ASSERTION (UV=1, signCount=1) MUST APPROVE & ADVANCE WebAuthnSignCount!
+        var (authB64, cdB64, webAuthnSig) = BuildTestWebAuthnAssertion(pwaWebAuthnKey, null, pwaRpId, pwaOrigin, canonical, flags: 0x05, signCount: 1);
+        var validRespond = new RelayRespondRequest(
+            pushInit.ChallengeId, true, pushInit.MatchNumber, webAuthnSig, FraudReported: false,
+            WebAuthnAuthenticatorDataBase64: authB64, WebAuthnClientDataJsonBase64: cdB64);
+        var validResp = await dispatcher.DispatchAsync("req-6",
+            new RelayRpcRequest("respond", paired.DeviceId.ToString(), paired.DeviceBearerToken, "198.51.100.10",
+                JsonSerializer.Serialize(validRespond, RelayJson.Options), NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(200, validResp.StatusCode);
+
+        using (var scope = dcSp.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var ch = await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == pushInit.ChallengeId);
+            Assert.Equal(PushChallengeStatus.Approved, ch.Status);
+            var dev = await db.PushDevices.AsNoTracking().FirstAsync(d => d.Id == paired.DeviceId);
+            Assert.Equal(1, dev.WebAuthnSignCount);
+        }
+
+        // 11. Replaying signCount=1 on a NEW challenge MUST BE REJECTED!
+        PushInitiationResult pushInit2;
+        string challengeNonce2;
+        using (var scope = dcSp.CreateScope())
+        {
+            var orch = scope.ServiceProvider.GetRequiredService<MfaOrchestrator>();
+            pushInit2 = await orch.InitiatePushAsync(new PushInitiationRequest(
+                "CORP", "alice", "WKSTN-07", "10.0.1.50", LogonScenario.RemoteDesktop, "corr-pwa-2"));
+            Assert.True(pushInit2.Succeeded);
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            challengeNonce2 = (await db.PushChallenges.AsNoTracking().FirstAsync(c => c.Id == pushInit2.ChallengeId)).ChallengeNonce;
+        }
+        string canonical2 = RelayCrypto.BuildApprovalPayloadV2(tenantId, pushInit2.ChallengeId, challengeNonce2, pushInit2.MatchNumber, approved: true);
+        var (authReplay, cdReplay, sigReplay) = BuildTestWebAuthnAssertion(pwaWebAuthnKey, null, pwaRpId, pwaOrigin, canonical2, flags: 0x05, signCount: 1);
+        var replayResp = await dispatcher.DispatchAsync("req-7",
+            new RelayRpcRequest("respond", paired.DeviceId.ToString(), paired.DeviceBearerToken, "198.51.100.10",
+                JsonSerializer.Serialize(new RelayRespondRequest(pushInit2.ChallengeId, true, pushInit2.MatchNumber, sigReplay, false, authReplay, cdReplay), RelayJson.Options),
+                NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(400, replayResp.StatusCode);
+
+        // 12. Post-pairing privilege escalation: promoting alice to AdminCount=1 immediately blocks /pending (403)
+        adUsers["alice"] = adUsers["alice"] with { AdminCount = 1 };
+        var escalatedPending = await dispatcher.DispatchAsync("req-8",
+            new RelayRpcRequest("pending", paired.DeviceId.ToString(), paired.DeviceBearerToken, "198.51.100.10", "{}", NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(403, escalatedPending.StatusCode);
+
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
+
+    private static (string AuthDataB64, string ClientDataB64, string SigB64) BuildTestWebAuthnAssertion(
+        ECDsa? ecKey,
+        RSA? rsaKey,
+        string rpId,
+        string origin,
+        string canonicalPayload,
+        byte flags,
+        uint signCount,
+        bool crossOrigin = false,
+        string clientType = "webauthn.get")
+    {
+        byte[] authData = new byte[37];
+        byte[] rpIdHash = SHA256.HashData(Encoding.UTF8.GetBytes(rpId.ToLowerInvariant()));
+        Buffer.BlockCopy(rpIdHash, 0, authData, 0, 32);
+        authData[32] = flags;
+        BinaryPrimitives.WriteUInt32BigEndian(authData.AsSpan(33, 4), signCount);
+
+        string challengeB64Url = RelayCrypto.Base64UrlEncode(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalPayload)));
+        string clientDataJson = JsonSerializer.Serialize(new
+        {
+            type = clientType,
+            challenge = challengeB64Url,
+            origin,
+            crossOrigin
+        });
+        byte[] clientDataBytes = Encoding.UTF8.GetBytes(clientDataJson);
+        byte[] clientDataHash = SHA256.HashData(clientDataBytes);
+
+        byte[] signedData = new byte[authData.Length + clientDataHash.Length];
+        Buffer.BlockCopy(authData, 0, signedData, 0, authData.Length);
+        Buffer.BlockCopy(clientDataHash, 0, signedData, authData.Length, clientDataHash.Length);
+
+        byte[] sig = ecKey is not null
+            ? ecKey.SignData(signedData, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)
+            : rsaKey!.SignData(signedData, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+
+        return (Convert.ToBase64String(authData), Convert.ToBase64String(clientDataBytes), Convert.ToBase64String(sig));
+    }
+
+    private sealed class MapAdService(Dictionary<string, AdUserInfo> users) : IActiveDirectoryService
+    {
+        public Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default) =>
+            Task.FromResult(users.TryGetValue(username, out var u) ? u : null);
+    }
+
+    private sealed class FakeFcmPushSender : IPushNotificationSender
+    {
+        public bool IsConfigured => true;
+        public bool IsFcmConfigured => true;
+        public string ProviderName => "FCM HTTP v1 (fake)";
+        public Task<PushWakeupDeliveryResult> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default) =>
+            Task.FromResult(new PushWakeupDeliveryResult(true));
     }
 
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler

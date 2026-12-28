@@ -17,6 +17,7 @@ public sealed record PushWakeupDeliveryResult(bool Sent, bool TokenUnregistered 
 public interface IPushNotificationSender
 {
     bool IsConfigured { get; }
+    bool IsFcmConfigured => false;
     string ProviderName { get; }
     Task<PushWakeupDeliveryResult> SendWakeupAsync(StoredPushToken target, PushWakeMessage wake, CancellationToken ct = default);
 }
@@ -53,6 +54,7 @@ public sealed class FcmHttpV1PushSender : IPushNotificationSender, IDisposable
     private DateTimeOffset _accessTokenExpiresUtc = DateTimeOffset.MinValue;
 
     public bool IsConfigured => true;
+    public bool IsFcmConfigured => true;
     public string ProviderName => $"FCM HTTP v1 ({_projectId})";
 
     public FcmHttpV1PushSender(string serviceAccountJsonPath, ILogger<FcmHttpV1PushSender> logger)

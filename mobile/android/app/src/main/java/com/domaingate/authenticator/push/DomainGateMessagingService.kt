@@ -32,16 +32,15 @@ class DomainGateMessagingService : FirebaseMessagingService() {
             if (accounts.isEmpty()) return@launch
 
             val api = RelayApiClient(HardwareKeyManager(applicationContext))
-            var allOk = true
+            var allFcmEnabled = true
             for (acct in accounts) {
-                if (api.registerPushToken(acct, trimmed).isFailure) {
-                    allOk = false
+                val fcmActive = api.registerPushToken(acct, trimmed).getOrDefault(false)
+                if (!fcmActive) {
+                    allFcmEnabled = false
                 }
             }
-            if (allOk) {
-                store.markFcmRegisteredForRelay(true)
-                RelayWakeService.syncServiceState(applicationContext)
-            }
+            store.markFcmRegisteredForRelay(allFcmEnabled)
+            RelayWakeService.syncServiceState(applicationContext)
         }
     }
 

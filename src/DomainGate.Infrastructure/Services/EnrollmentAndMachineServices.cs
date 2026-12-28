@@ -536,11 +536,18 @@ public sealed class EnrollmentService
         string clientIp,
         string correlationId,
         CancellationToken ct = default,
-        string? encryptionPublicKeySpkiB64 = null)
+        string? encryptionPublicKeySpkiB64 = null,
+        string devicePlatform = "android-native",
+        string? webAuthnCredentialId = null,
+        string? webAuthnRpId = null,
+        string? webAuthnOrigin = null)
     {
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(username);
         var normCode = NormalizeInviteCode(pairingCode);
+        var normPlatform = string.Equals(devicePlatform?.Trim(), "pwa", StringComparison.OrdinalIgnoreCase)
+            ? "pwa"
+            : "android-native";
         if (string.IsNullOrWhiteSpace(normCode))
             throw new UnauthorizedAccessException("A valid one-time pairing code is required.");
 
@@ -572,12 +579,17 @@ public sealed class EnrollmentService
             throw new UnauthorizedAccessException("Invalid or expired pairing code.");
         }
 
-        // Validate signing PEM key before burning the pairing code (must be ECDSA >= 256-bit)
-        using (var ecdsa = ECDsa.Create())
+        // Validate signing PEM key before burning the pairing code:
+        // - Native Android requires ECDSA >= 256-bit (P-256 or stronger)
+        // - PWA WebAuthn authenticators accept ECDSA >= 256-bit (ES256, alg -7) OR RSA >= 2048-bit (RS256, alg -257)
+        ValidateSigningPublicKeyPem(publicKeySpkiPem, allowRsa: normPlatform == "pwa");
+
+        if (normPlatform == "pwa")
         {
-            ecdsa.ImportFromPem(publicKeySpkiPem);
-            if (ecdsa.KeySize < 256)
-                throw new ArgumentException("Push device ECDSA key must be at least 256-bit (P-256 or stronger).");
+            if (string.IsNullOrWhiteSpace(webAuthnCredentialId) || webAuthnCredentialId.Trim().Length > 256)
+                throw new ArgumentException("A valid WebAuthn credentialId is required for web-app authenticators.");
+            if (string.IsNullOrWhiteSpace(webAuthnRpId) || string.IsNullOrWhiteSpace(webAuthnOrigin))
+                throw new ArgumentException("Expected WebAuthn RP ID and Origin are required for web-app authenticators.");
         }
 
         // Validate optional P-256 ECDH encryption key (used for E2EE challenge envelopes over the untrusted Relay)
@@ -614,6 +626,11 @@ public sealed class EnrollmentService
             PublicKeySpkiPem = publicKeySpkiPem.Trim(),
             EncryptionPublicKeySpkiPem = validatedEncKeyPem,
             RelayRoutingId = routingId,
+            Platform = normPlatform,
+            WebAuthnCredentialId = normPlatform == "pwa" ? webAuthnCredentialId!.Trim() : null,
+            WebAuthnRpId = normPlatform == "pwa" ? webAuthnRpId!.Trim().ToLowerInvariant() : null,
+            WebAuthnOrigin = normPlatform == "pwa" ? webAuthnOrigin!.Trim() : null,
+            WebAuthnSignCount = 0,
             DeviceTokenHash = _tokenHasher.Hash(bearer),
             IsActive = true
         };
@@ -624,9 +641,34 @@ public sealed class EnrollmentService
         await _audit.WriteAsync(new AuditEventEntry(
             correlationId, "SecurityAlert_MobileDevicePaired", "Succeeded",
             user.Domain, user.SamAccountName, "MOBILE", clientIp, LogonScenario.Unknown, "Push",
-            $"SECURITY ALERT: Mobile push device '{device.DeviceName}' ({device.Id:N}) paired via one-time pairing code from {clientIp}."), ct);
+            $"SECURITY ALERT: Push device '{device.DeviceName}' ({device.Id:N}, platform={device.Platform}) paired via one-time pairing code from {clientIp}."), ct);
 
         return (device, bearer);
+    }
+
+    private static void ValidateSigningPublicKeyPem(string publicKeySpkiPem, bool allowRsa)
+    {
+        try
+        {
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportFromPem(publicKeySpkiPem);
+            if (ecdsa.KeySize < 256)
+                throw new ArgumentException("Push device ECDSA key must be at least 256-bit (P-256 or stronger).");
+            return;
+        }
+        catch (ArgumentException)
+        {
+            throw;
+        }
+        catch (CryptographicException) when (allowRsa)
+        {
+            // Fall through to RSA validation for RS256 WebAuthn platform authenticators
+        }
+
+        using var rsa = RSA.Create();
+        rsa.ImportFromPem(publicKeySpkiPem);
+        if (rsa.KeySize < 2048)
+            throw new ArgumentException("WebAuthn RSA signing key must be at least 2048-bit.");
     }
 
     private static string GenerateRandomCode(int length)

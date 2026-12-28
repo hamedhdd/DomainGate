@@ -149,7 +149,7 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
         }
     }
 
-    suspend fun registerPushToken(account: PairedAccount, pushToken: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun registerPushToken(account: PairedAccount, pushToken: String): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             val url = "${account.relayUrl.trimEnd('/')}/v1/t/${account.tenantId}/push-token"
             val payload = RelayCrypto.json.encodeToString(
@@ -157,7 +157,12 @@ class RelayApiClient(private val keyManager: HardwareKeyManager) {
             )
             val req = Request.Builder().url(url).post(payload.toRequestBody(jsonMediaType)).build()
             http.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("Push token registration failed (HTTP ${resp.code})")
+                val parsed = runCatching {
+                    RelayCrypto.json.decodeFromString<RegisterPushTokenResponse>(raw)
+                }.getOrNull()
+                parsed?.registered == true && parsed.fcmEnabled
             }
         }
     }

@@ -35,10 +35,12 @@ DomainGate/
 │   │   ├── Crypto/Argon2PasswordHasher.cs          # Argon2id (m=32 MiB, t=2, p=1) PHC-format hasher for passwords, recovery codes, invites & pairing codes
 │   │   ├── Crypto/HmacTokenHasher.cs               # Fast constant-time server-keyed HMAC-SHA256 hasher (hmac-sha256-v1$) for machine API keys & mobile bearer tokens
 │   │   ├── Crypto/PushSignatureVerifier.cs         # ECDSA >= P-256 (IEEE P1363 & DER) signature validator
+│   │   ├── Crypto/WebAuthnAssertionVerifier.cs     # Pure .NET 9 W3C WebAuthn §7.2 assertion verifier (rpIdHash, UP+UV, origin, challenge, ES256/RS256, signCount) for PWA authenticators
 │   │   ├── Crypto/HmacDecisionTokenService.cs      # Short-lived (90s) HMAC-SHA256 bound decision tokens
 │   │   ├── Services/LogSanitizer.cs                # CR/LF stripping & domain/username normalization
+│   │   ├── Services/PrivilegedAccountEvaluator.cs  # Shared Tier-0 / adminCount / privileged SID & ExtraPrivilegedGroups evaluator
 │   │   ├── Services/SlidingWindowRateLimiter.cs    # Thread-safe sliding window throttle
-│   │   ├── Services/PolicyEngine.cs                # Priority rule matcher against AD group SIDs (tokenGroups)/full DNs, OUs, scenarios, break-glass (zero bare CN spoofing)
+│   │   ├── Services/PolicyEngine.cs                # Priority rule matcher against AD group SIDs (tokenGroups)/full DNs, OUs, scenarios, break-glass, AllowWebAppAuthenticators (zero bare CN spoofing)
 │   │   ├── Services/FactorProviders.cs             # TotpFactorProvider, RecoveryCodeFactorProvider, UnconfiguredPkinitCertificateIssuer
 │   │   └── Services/MfaOrchestrator.cs             # End-to-end MFA verify, Push number-matching lifecycle, lockout & audit
 │   ├── DomainGate.Infrastructure/
@@ -47,7 +49,7 @@ DomainGate/
 │   │   ├── Persistence/DatabaseSchemaUpgrader.cs   # Multi-provider (SQLite/SQL Server/PostgreSQL) idempotent schema upgrader & startup DbSet guard
 │   │   ├── Persistence/DatabaseStartupRetry.cs     # Boot-time exponential-backoff DB connectivity retry (SQL/Postgres/socket transient errors only)
 │   │   ├── Security/RelayKeyStore.cs               # Cluster-shared DB-encrypted (ISecretProtector) P-256 relay-client & server-signing key manager
-│   ├── DomainGate.Relay/                           # Standalone single-tenant zero-knowledge public Relay (outbound WSS:443 router, native RFC 8291/8292 VAPID Web Push, optional FCM HTTP v1, /wake-stream, strict RelayListenEndpointParser, and Relay-hosted universal iOS 16.4+ / Android PWA under wwwroot/app/)
+│   ├── DomainGate.Relay/                           # Standalone single-tenant public Relay (outbound WSS:443 router, native RFC 8291/8292 VAPID Web Push, optional FCM HTTP v1 with fcmEnabled status, /wake-stream, strict AllowedPwaCorsOrigins CORS, opt-in EnablePwa=false universal iOS 16.4+ / Android WebAuthn PWA under wwwroot/app/)
 │   │   ├── Persistence/Repositories.cs             # User, PushChallenge, Machine, Policy, and Audit repositories
 │   │   ├── ActiveDirectory/LdapActiveDirectoryService.cs # LDAPS (636 TLS), strict AuthType.Kerberos LdapKerberos (389 Signing+Sealing), tokenGroups nested SIDs & ActiveDirectoryDomainCanonicalizer
 │   │   ├── Logging/CompositeAuditLogger.cs         # Dual DB + structured ILogger/EventLog audit sink

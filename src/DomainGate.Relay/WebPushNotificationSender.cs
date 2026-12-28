@@ -310,6 +310,7 @@ public sealed class CompositePushNotificationSender(
     IPushNotificationSender? fcmSender = null) : IPushNotificationSender
 {
     public bool IsConfigured => webPush.IsConfigured || (fcmSender?.IsConfigured ?? false);
+    public bool IsFcmConfigured => fcmSender is { IsFcmConfigured: true };
 
     public string ProviderName =>
         fcmSender is { IsConfigured: true }

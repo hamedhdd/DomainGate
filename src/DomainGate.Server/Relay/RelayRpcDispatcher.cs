@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using DomainGate.Core.Crypto;
 using DomainGate.Core.Interfaces;
 using DomainGate.Core.Models;
 using DomainGate.Core.Services;
@@ -102,6 +103,7 @@ public sealed class RelayRpcDispatcher(
         var enrollment = scope.ServiceProvider.GetRequiredService<EnrollmentService>();
         var canonicalizer = scope.ServiceProvider.GetRequiredService<IDomainCanonicalizer>();
         var rateLimiter = scope.ServiceProvider.GetRequiredService<IRateLimiter>();
+        var policyEngine = scope.ServiceProvider.GetRequiredService<IPolicyEngine>();
 
         var ipRl = rateLimiter.CheckAndConsume($"mobile-pair-ip:{clientIp}", 10, TimeSpan.FromMinutes(15));
         if (!ipRl.Allowed)
@@ -112,6 +114,42 @@ public sealed class RelayRpcDispatcher(
         var userRl = await rateLimiter.CheckAndConsumeAsync($"mobile-pair-user:{normDomain}:{normUser}", 5, TimeSpan.FromMinutes(15), ct);
         if (!userRl.Allowed)
             return (StatusCodes.Status429TooManyRequests, new { message = "Too many pairing attempts for this account.", correlationId });
+
+        string platform = string.IsNullOrWhiteSpace(body.DevicePlatform)
+            ? "android-native"
+            : body.DevicePlatform.Trim().ToLowerInvariant();
+        if (platform is not ("android-native" or "pwa"))
+        {
+            return (StatusCodes.Status400BadRequest,
+                new { message = "Unsupported devicePlatform. Expected 'android-native' or 'pwa'.", correlationId });
+        }
+
+        string? expectedRpId = null;
+        string? expectedOrigin = null;
+        if (platform == "pwa")
+        {
+            if (!await policyEngine.ShouldAllowWebAppAuthenticatorAsync(normDomain, normUser, ct))
+            {
+                return (StatusCodes.Status403Forbidden,
+                    new { message = "Web-app authenticators are not permitted for this account by policy. Use the native mobile app or TOTP.", correlationId });
+            }
+
+            expectedOrigin = relayOptions.GetExpectedPwaOrigin();
+            expectedRpId = relayOptions.GetExpectedPwaRpId();
+            if (string.IsNullOrEmpty(expectedOrigin) || string.IsNullOrEmpty(expectedRpId))
+            {
+                return (StatusCodes.Status400BadRequest,
+                    new { message = "Server Relay/PWA origin is not configured for WebAuthn verification.", correlationId });
+            }
+
+            string reportedOrigin = WebAuthnAssertionVerifier.NormalizeOrigin(body.WebAuthnOrigin ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(body.WebAuthnCredentialId) ||
+                !string.Equals(reportedOrigin, expectedOrigin, StringComparison.OrdinalIgnoreCase))
+            {
+                return (StatusCodes.Status400BadRequest,
+                    new { message = $"PWA pairing requires a valid hardware WebAuthn credential bound to '{expectedOrigin}'.", correlationId });
+            }
+        }
 
         try
         {
@@ -124,7 +162,11 @@ public sealed class RelayRpcDispatcher(
                 clientIp,
                 correlationId,
                 ct,
-                body.EncryptionPublicKeySpkiB64);
+                body.EncryptionPublicKeySpkiB64,
+                platform,
+                body.WebAuthnCredentialId,
+                expectedRpId,
+                expectedOrigin);
 
             string routingSecret = relayKeys.SignPushTokenRegistrationProof(tenantId, device.RelayRoutingId);
 
@@ -172,6 +214,16 @@ public sealed class RelayRpcDispatcher(
         {
             logger.LogWarning("Refusing Relay pending challenge fetch for device {DeviceId} because no ECIES P-256 encryption key is registered; device must re-pair.", device.Id);
             return (StatusCodes.Status426UpgradeRequired, new { message = "Device encryption key is missing. Re-pair this device to enable end-to-end encrypted push approvals." });
+        }
+
+        if (device.IsWebAppAuthenticator && device.User is not null)
+        {
+            var policyEngine = scope.ServiceProvider.GetRequiredService<IPolicyEngine>();
+            if (!await policyEngine.ShouldAllowWebAppAuthenticatorAsync(device.User.Domain, device.User.SamAccountName, ct))
+            {
+                return (StatusCodes.Status403Forbidden,
+                    new { message = "Web-app authenticators are not permitted for this account by policy." });
+            }
         }
 
         var challenges = scope.ServiceProvider.GetRequiredService<IPushChallengeRepository>();
@@ -241,7 +293,9 @@ public sealed class RelayRpcDispatcher(
             clientIp,
             correlationId,
             body.FraudReported,
-            tenantId), ct);
+            tenantId,
+            body.WebAuthnAuthenticatorDataBase64,
+            body.WebAuthnClientDataJsonBase64), ct);
 
         return (accepted ? StatusCodes.Status200OK : StatusCodes.Status400BadRequest,
             new RelayRespondResponse(accepted, message, correlationId));

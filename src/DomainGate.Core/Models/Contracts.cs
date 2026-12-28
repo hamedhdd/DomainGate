@@ -93,7 +93,9 @@ public sealed record PushResponseRequest(
     string ClientIp,
     string CorrelationId,
     bool FraudReported = false,
-    string? TenantId = null);
+    string? TenantId = null,
+    string? WebAuthnAuthenticatorDataBase64 = null,
+    string? WebAuthnClientDataJsonBase64 = null);
 
 public sealed record PushStatusResult(
     Guid ChallengeId,

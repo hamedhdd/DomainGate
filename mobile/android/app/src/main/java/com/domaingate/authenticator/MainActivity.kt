@@ -248,14 +248,19 @@ class MainActivity : FragmentActivity() {
                 accountsState.clear()
                 accountsState.addAll(accountStore.listAccounts())
 
-                // Register FCM as primary wake path when available; fall back to Relay wake-stream otherwise.
-                val fcmRegistered = registerCurrentFcmTokenForAccount(paired)
-                accountStore.markFcmRegisteredForRelay(fcmRegistered)
+                // Register FCM as primary wake path ONLY when every paired account's Relay confirms fcmEnabled=true.
+                val fcmActiveForNew = registerCurrentFcmTokenForAccount(paired)
+                val allFcmActive = if (accountsState.size <= 1) {
+                    fcmActiveForNew
+                } else {
+                    fcmActiveForNew && checkAllAccountsFcmEnabled()
+                }
+                accountStore.markFcmRegisteredForRelay(allFcmActive)
                 RelayWakeService.syncServiceState(this@MainActivity)
 
                 showPairScreenState = false
                 incomingPairUriState = null
-                val pushNote = if (fcmRegistered) "FCM push active" else "Relay wake-stream active"
+                val pushNote = if (allFcmActive) "FCM push active" else "Relay wake-stream active"
                 statusMessageState = "Paired ${paired.userDisplay} (${if (strongBox) "StrongBox" else "Keystore TEE"} · $pushNote)."
             } catch (ex: Exception) {
                 keyManager.deleteAccountKeys(accountId)
@@ -282,7 +287,19 @@ class MainActivity : FragmentActivity() {
 
     private suspend fun registerCurrentFcmTokenForAccount(account: PairedAccount): Boolean {
         val token = fetchCurrentFcmToken() ?: return false
-        return relayApi.registerPushToken(account, token).isSuccess
+        return relayApi.registerPushToken(account, token).getOrDefault(false)
+    }
+
+    private suspend fun checkAllAccountsFcmEnabled(): Boolean {
+        val token = fetchCurrentFcmToken() ?: return false
+        val currentAccounts = accountsState.toList()
+        if (currentAccounts.isEmpty()) return false
+        for (acct in currentAccounts) {
+            if (!relayApi.registerPushToken(acct, token).getOrDefault(false)) {
+                return false
+            }
+        }
+        return true
     }
 
     private fun syncFcmTokensForAllAccounts() {
@@ -295,13 +312,13 @@ class MainActivity : FragmentActivity() {
             }
             val currentAccounts = accountsState.toList()
             if (currentAccounts.isEmpty()) return@launch
-            var allOk = true
+            var allFcmEnabled = true
             for (acct in currentAccounts) {
-                if (relayApi.registerPushToken(acct, token).isFailure) {
-                    allOk = false
+                if (!relayApi.registerPushToken(acct, token).getOrDefault(false)) {
+                    allFcmEnabled = false
                 }
             }
-            accountStore.markFcmRegisteredForRelay(allOk)
+            accountStore.markFcmRegisteredForRelay(allFcmEnabled)
             RelayWakeService.syncServiceState(this@MainActivity)
         }
     }

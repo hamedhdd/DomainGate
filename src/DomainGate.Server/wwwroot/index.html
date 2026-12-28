@@ -480,6 +480,9 @@
                 <label class="checkbox-row"><input id="polRequirePushNumberMatch" type="checkbox" checked><span>Require 2-digit number matching on push (always enforced for RDP &amp; remote IPs; unchecking allows one-tap only on local unlock)</span></label>
               </div>
               <div class="field">
+                <label class="checkbox-row"><input id="polAllowWebAppAuth" type="checkbox"><span>Allow web-app authenticators (PWA with DC-verified WebAuthn; never applies to privileged or admin accounts)</span></label>
+              </div>
+              <div class="field">
                 <label class="checkbox-row"><input id="polEnabled" type="checkbox" checked><span>Rule enabled</span></label>
               </div>
               <div>
@@ -530,6 +533,7 @@
                   <th>AD group / OU</th>
                   <th>Scenarios</th>
                   <th>Login QR</th>
+                  <th>Web app</th>
                   <th>Trusted window</th>
                   <th>Fail mode</th>
                   <th>State</th>

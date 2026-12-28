@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0D1117" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#F6F6F4" media="(prefers-color-scheme: light)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="DomainGate" />
+  <title>DomainGate Authenticator</title>
+  <link rel="manifest" href="/app/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/app/styles.css" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- ACCOUNTS VIEW -->
+    <main id="viewAccounts" class="view">
+      <header class="top-header">
+        <div class="brand-lockup">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12,2L4,5V11.09C4,16.14 7.41,20.85 12,22C16.59,20.85 20,16.14 20,11.09V5L12,2ZM13.5,16H10.5L11.1,12.2C10.1,11.8 9.5,10.9 9.5,9.8C9.5,8.4 10.6,7.3 12,7.3C13.4,7.3 14.5,8.4 14.5,9.8C14.5,10.9 13.9,11.8 12.9,12.2L13.5,16Z" />
+            </svg>
+          </div>
+          <div>
+            <h1 class="page-title">DomainGate</h1>
+            <p class="page-subtitle">Active Directory push 2FA</p>
+          </div>
+        </div>
+        <button id="btnAddAccount" type="button" class="icon-btn-tonal" aria-label="Add account" title="Add account">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+        </button>
+      </header>
+
+      <!-- iOS Add to Home Screen onboarding card (shown only in iOS Safari browser tab) -->
+      <section id="iosInstallCard" class="notice notice-warn hidden" aria-label="Install on iPhone">
+        <p class="notice-title">Add to Home Screen for iPhone push alerts</p>
+        <p class="notice-desc">Apple enables background Web Push notifications only after you open DomainGate from your Home Screen.</p>
+        <ol class="ios-steps">
+          <li>Tap the Share button in Safari</li>
+          <li>Select Add to Home Screen, then tap Add</li>
+          <li>Reopen DomainGate from the Home Screen icon</li>
+        </ol>
+      </section>
+
+      <!-- Push notification activation notice -->
+      <section id="pushEnableNotice" class="notice notice-warn hidden">
+        <div class="notice-row">
+          <div>
+            <p class="notice-title">Background push notifications off</p>
+            <p id="pushEnableDesc" class="notice-desc">Enable Web Push so sign-in alerts arrive while your phone is locked.</p>
+          </div>
+          <button id="btnEnablePush" type="button" class="btn btn-primary">Enable</button>
+        </div>
+      </section>
+
+      <!-- Status banner -->
+      <div id="accountsBanner" class="notice hidden" role="status"></div>
+
+      <!-- Empty state -->
+      <section id="emptyAccountsCard" class="card">
+        <h2 class="card-title">No accounts paired yet</h2>
+        <p class="card-copy">Tap the + button above to scan the pairing QR code from your DomainGate Admin Console or Self-Service Portal. Your browser generates non-extractable P-256 keys stored locally on this device.</p>
+      </section>
+
+      <!-- Active accounts controls -->
+      <button id="btnCheckNow" type="button" class="btn btn-outline btn-full hidden">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <polyline points="21 3 21 9 15 9" />
+        </svg>
+        <span id="btnCheckNowLabel">Check for pending sign-in requests</span>
+      </button>
+
+      <div id="accountList" class="account-list"></div>
+    </main>
+
+    <!-- DIAGNOSTICS VIEW -->
+    <main id="viewDiagnostics" class="view hidden">
+      <header class="top-header">
+        <div>
+          <h1 class="page-title">Status and diagnostics</h1>
+          <p id="diagVersionSubtitle" class="page-subtitle">DomainGate Authenticator PWA</p>
+        </div>
+      </header>
+
+      <section class="card">
+        <h2 class="card-title">Device readiness</h2>
+        <div class="detail-list">
+          <div class="detail-row">
+            <span class="detail-k">Push delivery</span>
+            <span id="diagPushState" class="detail-v">Checking</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Notification permission</span>
+            <span id="diagNotifPerm" class="detail-v">Checking</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Installed mode</span>
+            <span id="diagStandalone" class="detail-v">Browser tab</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Persistent vault</span>
+            <span id="diagStorage" class="detail-v">Checking</span>
+          </div>
+        </div>
+        <button id="btnDiagEnablePush" type="button" class="btn btn-outline btn-full hidden">Enable Web Push notifications</button>
+      </section>
+
+      <section id="biometricCard" class="card">
+        <div class="toggle-row">
+          <div>
+            <h2 class="card-title">Biometric confirmation</h2>
+            <p id="biometricDesc" class="card-copy">Require Face ID, Touch ID, or device fingerprint before approving sign-ins.</p>
+          </div>
+          <label class="switch" aria-label="Require biometric confirmation">
+            <input id="toggleBiometric" type="checkbox" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <p id="biometricStatus" class="form-error hidden"></p>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">Relay reachability</h2>
+        <div id="diagRelayResults" class="detail-list"></div>
+        <button id="btnRunDiag" type="button" class="btn btn-primary btn-full">Test Relay reachability</button>
+      </section>
+    </main>
+
+    <!-- PAIR VIEW -->
+    <main id="viewPair" class="view hidden">
+      <header class="top-header">
+        <div>
+          <h1 class="page-title">Pair organization account</h1>
+          <p class="page-subtitle">Scan the QR code from your Admin Console or Self-Service Portal</p>
+        </div>
+      </header>
+
+      <div id="pairInputSection" class="card">
+        <div class="segment-row" role="tablist">
+          <button id="tabScanQr" type="button" class="chip chip-active" role="tab" aria-selected="true">Scan QR</button>
+          <button id="tabPasteUri" type="button" class="chip" role="tab" aria-selected="false">Paste URI</button>
+        </div>
+
+        <div id="pairScanPanel" class="field">
+          <div id="qrStage" class="qr-stage hidden">
+            <video id="qrVideo" class="qr-video" playsinline muted></video>
+            <div class="qr-reticle"><div class="qr-frame"></div></div>
+          </div>
+          <p id="qrCameraHint" class="card-copy">Point your camera at the DomainGate pairing QR code. Decoding runs locally on your device.</p>
+          <button id="btnStartCamera" type="button" class="btn btn-primary btn-full">Start camera scanner</button>
+        </div>
+
+        <div id="pairPastePanel" class="field hidden">
+          <label for="inputPairUri">Pairing URI or link</label>
+          <textarea id="inputPairUri" class="textarea" placeholder="domaingate://pair?d=..."></textarea>
+          <button id="btnDecodeUri" type="button" class="btn btn-primary btn-full">Decode pairing payload</button>
+        </div>
+
+        <p id="pairParseError" class="form-error hidden"></p>
+      </div>
+
+      <div id="pairConfirmSection" class="card hidden">
+        <h2 class="card-title">Verify organization and pinned server key</h2>
+        <div class="detail-list">
+          <div class="detail-row">
+            <span class="detail-k">Account</span>
+            <span id="pairAccount" class="detail-v mono"></span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Tenant</span>
+            <span id="pairTenant" class="detail-v mono"></span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Relay</span>
+            <span id="pairRelay" class="detail-v mono"></span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Server fingerprint</span>
+            <span id="pairFingerprint" class="detail-v mono"></span>
+          </div>
+        </div>
+        <div class="field">
+          <label for="inputDeviceLabel">Device label</label>
+          <input id="inputDeviceLabel" type="text" class="input" maxlength="64" autocomplete="off" />
+        </div>
+        <p id="pairSubmitError" class="form-error hidden"></p>
+        <button id="btnConfirmPair" type="button" class="btn btn-primary btn-full">Pair this device</button>
+      </div>
+
+      <button id="btnCancelPair" type="button" class="btn btn-outline btn-full">Cancel</button>
+    </main>
+
+    <!-- APPROVAL VIEW -->
+    <main id="viewApproval" class="view hidden">
+      <div class="approval-head">
+        <span id="approvalBadge" class="pill-type">Windows sign-in request</span>
+        <span id="approvalCountdown" class="countdown-text mono">60s left</span>
+      </div>
+
+      <h1 id="approvalHeading" class="approval-heading">Approve this Windows sign-in?</h1>
+
+      <div class="progress-track" aria-hidden="true">
+        <div id="approvalProgressFill" class="progress-fill"></div>
+      </div>
+
+      <section class="card">
+        <div class="detail-list">
+          <div class="detail-row">
+            <span class="detail-k">Account</span>
+            <span id="apAccount" class="detail-v mono"></span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Workstation / Server</span>
+            <span id="apMachine" class="detail-v mono"></span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Sign-in type</span>
+            <span id="apScenario" class="detail-v"></span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-k">Source IP</span>
+            <span id="apClientIp" class="detail-v mono"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3-number tap selection -->
+      <section id="choicesCard" class="card hidden">
+        <p class="card-title">Tap the matching number shown on your Windows screen</p>
+        <div id="choicesGrid" class="choices-grid"></div>
+      </section>
+
+      <!-- Fallback 2-digit numeric entry -->
+      <section id="manualMatchCard" class="card hidden">
+        <label for="inputMatchNumber" class="card-title">Enter the 2-digit number shown on your Windows screen</label>
+        <input id="inputMatchNumber" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" class="input input-code mono" placeholder="00" autocomplete="off" />
+      </section>
+
+      <p id="approvalError" class="form-error hidden"></p>
+
+      <div class="deny-actions">
+        <button id="btnApproveFallback" type="button" class="btn btn-approve btn-full hidden">Approve sign-in</button>
+        <div class="deny-pair">
+          <button id="btnDeny" type="button" class="btn btn-outline">Deny</button>
+          <button id="btnFraud" type="button" class="btn btn-danger">This wasn't me</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- RESULT VIEW -->
+    <main id="viewResult" class="view hidden">
+      <div class="result-center">
+        <div id="resultIconWrap" class="result-icon result-neutral" aria-hidden="true"></div>
+        <h1 id="resultTitle" class="result-title"></h1>
+        <p id="resultSub" class="result-sub"></p>
+        <button id="btnResultDone" type="button" class="btn btn-primary btn-full">Done</button>
+      </div>
+    </main>
+  </div>
+
+  <!-- BOTTOM NAVIGATION -->
+  <nav id="bottomNav" class="bottom-nav" aria-label="Main navigation">
+    <div class="bottom-nav-inner">
+      <button id="navAccounts" type="button" class="nav-tab active" aria-current="page">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+          <circle cx="12" cy="7" r="4" />
+        </svg>
+        <span>Accounts</span>
+      </button>
+      <button id="navDiagnostics" type="button" class="nav-tab">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+        </svg>
+        <span>Diagnostics</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- REMOVE ACCOUNT CONFIRMATION DIALOG -->
+  <div id="removeDialog" class="dialog-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="removeDialogTitle">
+    <div class="dialog-card">
+      <h2 id="removeDialogTitle" class="card-title">Remove account</h2>
+      <p id="removeDialogCopy" class="card-copy"></p>
+      <div class="dialog-actions">
+        <button id="btnRemoveCancel" type="button" class="btn btn-outline">Cancel</button>
+        <button id="btnRemoveConfirm" type="button" class="btn btn-danger">Remove</button>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="qrCanvas" class="hidden"></canvas>
+  <script src="/app/vendor/jsqr.js" defer></script>
+  <script src="/app/crypto.js" defer></script>
+  <script src="/app/store.js" defer></script>
+  <script src="/app/app.js" defer></script>
+</body>
+</html>

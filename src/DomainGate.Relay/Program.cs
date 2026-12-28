@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading.RateLimiting;
 using DomainGate.Relay;
@@ -118,14 +119,18 @@ builder.Services.AddRateLimiter(opt =>
 
 builder.Services.AddSingleton(relayOptions);
 builder.Services.AddSingleton<IRelayTokenStore, RelayTokenStore>();
+builder.Services.AddSingleton<VapidKeyStore>();
+builder.Services.AddSingleton<WebPushNotificationSender>();
 builder.Services.AddSingleton<IPushNotificationSender>(sp =>
 {
+    var webPush = sp.GetRequiredService<WebPushNotificationSender>();
+    IPushNotificationSender? fcm = null;
     if (!string.IsNullOrWhiteSpace(relayOptions.FcmServiceAccountJsonPath) &&
         File.Exists(relayOptions.FcmServiceAccountJsonPath))
     {
-        return new FcmHttpV1PushSender(relayOptions.FcmServiceAccountJsonPath, sp.GetRequiredService<ILogger<FcmHttpV1PushSender>>());
+        fcm = new FcmHttpV1PushSender(relayOptions.FcmServiceAccountJsonPath, sp.GetRequiredService<ILogger<FcmHttpV1PushSender>>());
     }
-    return new NoOpPushSender(sp.GetRequiredService<ILogger<NoOpPushSender>>());
+    return new CompositePushNotificationSender(webPush, fcm);
 });
 builder.Services.AddSingleton<RelayConnectionPool>();
 
@@ -136,15 +141,75 @@ var startedAtUtc = DateTimeOffset.UtcNow;
 app.UseForwardedHeaders();
 app.UseRateLimiter();
 
-// Strict security headers on every response
+// Strict security headers on every response (with strict no-unsafe-inline CSP for PWA routes)
 app.Use(async (ctx, next) =>
 {
     ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
     ctx.Response.Headers["X-Frame-Options"] = "DENY";
-    ctx.Response.Headers["Cache-Control"] = "no-store";
+    ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
     ctx.Response.Headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
+
+    string path = ctx.Request.Path.Value ?? string.Empty;
+    if (path.StartsWith("/app", StringComparison.OrdinalIgnoreCase))
+    {
+        ctx.Response.Headers["Content-Security-Policy"] =
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; " +
+            "connect-src 'self' wss: https:; manifest-src 'self'; worker-src 'self'; " +
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+        ctx.Response.Headers["Permissions-Policy"] = "camera=(self), geolocation=(), microphone=()";
+        if (path.Equals("/app/sw.js", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.Response.Headers["Service-Worker-Allowed"] = "/app/";
+            ctx.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+        }
+        else if (path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || path is "/app" or "/app/" or "/app/config.json")
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+        }
+    }
+    else
+    {
+        ctx.Response.Headers["Cache-Control"] = "no-store";
+    }
+
     await next();
 });
+
+if (relayOptions.EnablePwa)
+{
+    string relayAppVersion = (typeof(VapidKeyStore).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0")
+        .Split('+')[0];
+
+    app.MapGet("/", () => Results.Redirect("/app/", permanent: false));
+    app.MapGet("/app", () => Results.Redirect("/app/", permanent: false));
+    app.MapGet("/app/config.json", (RelayOptions opts, VapidKeyStore vapid) => Results.Ok(new
+    {
+        tenantId = opts.TenantId,
+        vapidPublicKey = vapid.PublicKeyBase64Url,
+        version = relayAppVersion
+    }));
+
+    string pwaRoot = Path.Combine(app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot"), "app");
+    if (Directory.Exists(pwaRoot))
+    {
+        var contentTypes = new Microsoft.AspNetCore.StaticFiles.FileExtensionContentTypeProvider();
+        contentTypes.Mappings[".webmanifest"] = "application/manifest+json";
+        var pwaProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(pwaRoot);
+
+        app.UseDefaultFiles(new DefaultFilesOptions
+        {
+            RequestPath = "/app",
+            FileProvider = pwaProvider
+        });
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            RequestPath = "/app",
+            ContentTypeProvider = contentTypes,
+            FileProvider = pwaProvider
+        });
+    }
+}
 
 app.UseWebSockets(new WebSocketOptions
 {
@@ -274,7 +339,15 @@ app.MapPost("/v1/t/{tenantId}/rpc", async (
     return Results.Json(resp, RelayJson.Options, statusCode: StatusCodes.Status200OK);
 }).RequireRateLimiting("relay-rpc");
 
-// Phone -> Relay push token registration (statelessly authorized by DC's signed routingSecret)
+// Public VAPID applicationServerKey endpoint for browser PushManager.subscribe()
+app.MapGet("/v1/t/{tenantId}/vapid-public-key", (string tenantId, RelayOptions opts, VapidKeyStore vapid) =>
+{
+    if (!string.Equals(tenantId.Trim(), opts.TenantId, StringComparison.OrdinalIgnoreCase))
+        return Results.NotFound(new { error = "Unknown tenant." });
+    return Results.Ok(new { tenantId = opts.TenantId, vapidPublicKey = vapid.PublicKeyBase64Url });
+});
+
+// Phone / PWA -> Relay push token registration (statelessly authorized by DC's signed routingSecret)
 app.MapPost("/v1/t/{tenantId}/push-token", async (
     string tenantId,
     HttpContext ctx,
@@ -295,23 +368,32 @@ app.MapPost("/v1/t/{tenantId}/push-token", async (
         return Results.BadRequest(new { error = "Invalid push-token payload." });
     }
 
+    string platform = (body?.Platform ?? string.Empty).Trim().ToLowerInvariant();
+    int maxTokenLen = platform == "webpush" ? 2048 : 512;
+
     if (body is null ||
         string.IsNullOrWhiteSpace(body.DeviceRoutingId) ||
         body.DeviceRoutingId.Length > 64 ||
         string.IsNullOrWhiteSpace(body.RoutingSecret) ||
         string.IsNullOrWhiteSpace(body.PushToken) ||
-        body.PushToken.Length > 512 ||
-        body.Platform is not ("android" or "ios"))
+        body.PushToken.Length > maxTokenLen ||
+        platform is not ("android" or "ios" or "webpush"))
     {
         return Results.BadRequest(new { error = "Missing or invalid push-token registration fields." });
+    }
+
+    if (platform == "webpush" &&
+        !WebPushNotificationSender.TryParseAndValidateSubscription(body.PushToken, opts, out _, out string? subErr))
+    {
+        return Results.BadRequest(new { error = subErr ?? "Invalid Web Push subscription." });
     }
 
     string canonical = $"DGv2|PUSHREG|{opts.TenantId}|{body.DeviceRoutingId.Trim()}";
     if (!pool.VerifyAgainstAnyAllowedServerKey(canonical, body.RoutingSecret))
         return Results.Unauthorized();
 
-    tokens.Upsert(body.DeviceRoutingId.Trim(), body.Platform, body.PushToken.Trim());
-    return Results.Ok(new { registered = true });
+    tokens.Upsert(body.DeviceRoutingId.Trim(), platform, body.PushToken.Trim());
+    return Results.Ok(new { registered = true, platform });
 }).RequireRateLimiting("relay-push-token");
 
 app.Run();

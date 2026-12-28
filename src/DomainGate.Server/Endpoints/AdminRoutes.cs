@@ -1122,6 +1122,9 @@ public static class AdminRoutes
                     ServerSignPubKeyB64: relayKeys.ServerSigningPublicKeyB64,
                     ServerKeyFingerprint: relayKeys.ServerSigningKeyFingerprint);
                 string qrUri = RelayCrypto.EncodePairingQrUri(qrPayload);
+                string? pwaPairUrl = !string.IsNullOrWhiteSpace(relayOptions.NormalizedHttpBaseUrl)
+                    ? $"{relayOptions.NormalizedHttpBaseUrl.TrimEnd('/')}/app/#pair={Uri.EscapeDataString(qrUri)}"
+                    : null;
 
                 using var qrGen = new QRCodeGenerator();
                 using var qrData = qrGen.CreateQrCode(qrUri, QRCodeGenerator.ECCLevel.M);
@@ -1137,6 +1140,7 @@ public static class AdminRoutes
                     tenantId = relayOptions.TenantId,
                     serverKeyFingerprint = relayKeys.ServerSigningKeyFingerprint,
                     pairingQrUri = qrUri,
+                    pwaPairingUrl = pwaPairUrl,
                     pairingQrDataUri = $"data:image/png;base64,{Convert.ToBase64String(qrPng)}"
                 });
             }

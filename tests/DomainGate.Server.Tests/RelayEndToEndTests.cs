@@ -769,6 +769,139 @@ public sealed class RelayEndToEndTests
         try { Directory.Delete(tempDir, recursive: true); } catch { }
     }
 
+    [Fact]
+    public async Task WebPushCrypto_VapidJwt_SsrfGuard_And410Eviction_WorkEndToEnd()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "dg-webpush-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        string vapidPath = Path.Combine(tempDir, "vapid.key.json");
+
+        try
+        {
+            var opts = new RelayOptions
+            {
+                TenantId = "corp-pwa",
+                VapidKeyPath = vapidPath,
+                VapidSubject = "mailto:secops@corp.example"
+            };
+
+            // 1. VAPID keypair generates, persists, reloads identically, and signs valid ES256 (P1363) JWT
+            string pub1;
+            string jwt;
+            using (var v1 = new VapidKeyStore(opts))
+            {
+                pub1 = v1.PublicKeyBase64Url;
+                Assert.Equal(65, v1.UncompressedPublicKeyBytes.Length);
+                Assert.Equal(0x04, v1.UncompressedPublicKeyBytes[0]);
+                jwt = v1.CreateVapidJwt("https://web.push.apple.com");
+            }
+            using (var v2 = new VapidKeyStore(opts))
+            {
+                Assert.Equal(pub1, v2.PublicKeyBase64Url);
+                string[] parts = jwt.Split('.');
+                Assert.Equal(3, parts.Length);
+                byte[] sig = RelayCrypto.Base64UrlDecode(parts[2]);
+                Assert.Equal(64, sig.Length); // RFC 8292 ES256 uses 64-byte IEEE P1363 signature
+
+                // Verify JWT signature against uncompressed public key
+                var pubParams = new ECParameters
+                {
+                    Curve = ECCurve.NamedCurves.nistP256,
+                    Q = new ECPoint
+                    {
+                        X = v2.UncompressedPublicKeyBytes[1..33],
+                        Y = v2.UncompressedPublicKeyBytes[33..65]
+                    }
+                };
+                using var verifyKey = ECDsa.Create(pubParams);
+                Assert.True(verifyKey.VerifyData(
+                    Encoding.UTF8.GetBytes($"{parts[0]}.{parts[1]}"),
+                    sig,
+                    HashAlgorithmName.SHA256,
+                    DSASignatureFormat.IeeeP1363FixedFieldConcatenation));
+            }
+
+            // 2. RFC 8291 aes128gcm round-trip encryption & decryption
+            using var subscriberEcdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+            string p256dh = RelayCrypto.Base64UrlEncode(WebPushCrypto.ExportUncompressedPoint(subscriberEcdh));
+            byte[] authBytes = RandomNumberGenerator.GetBytes(16);
+            string auth = RelayCrypto.Base64UrlEncode(authBytes);
+            string wakeJson = """{"type":"dg_wake","challengeId":"0123456789abcdef0123456789abcdef","expiresAtUtc":"2026-12-28T10:00:00Z"}""";
+
+            byte[] encrypted = WebPushCrypto.EncryptAes128Gcm(p256dh, auth, Encoding.UTF8.GetBytes(wakeJson));
+            byte[] decrypted = WebPushCrypto.DecryptAes128Gcm(subscriberEcdh, authBytes, encrypted);
+            Assert.Equal(wakeJson, Encoding.UTF8.GetString(decrypted));
+
+            // 3. SSRF defense: allow genuine Apple/Google/Mozilla/Windows push hosts; block internal/arbitrary hosts & private IPs
+            string appleSub = JsonSerializer.Serialize(new WebPushSubscriptionPayload("https://web.push.apple.com/QAbc123", p256dh, auth), RelayJson.Options);
+            Assert.True(WebPushNotificationSender.TryParseAndValidateSubscription(appleSub, opts, out _, out _));
+
+            string fcmSub = JsonSerializer.Serialize(new WebPushSubscriptionPayload("https://fcm.googleapis.com/fcm/send/abc", p256dh, auth), RelayJson.Options);
+            Assert.True(WebPushNotificationSender.TryParseAndValidateSubscription(fcmSub, opts, out _, out _));
+
+            string ssrfLocal = JsonSerializer.Serialize(new WebPushSubscriptionPayload("http://127.0.0.1:8489/internal/status", p256dh, auth), RelayJson.Options);
+            Assert.False(WebPushNotificationSender.TryParseAndValidateSubscription(ssrfLocal, opts, out _, out _));
+
+            string ssrfMeta = JsonSerializer.Serialize(new WebPushSubscriptionPayload("https://169.254.169.254/latest/meta-data", p256dh, auth), RelayJson.Options);
+            Assert.False(WebPushNotificationSender.TryParseAndValidateSubscription(ssrfMeta, opts, out _, out _));
+
+            string ssrfEvil = JsonSerializer.Serialize(new WebPushSubscriptionPayload("https://attacker.example.com/push", p256dh, auth), RelayJson.Options);
+            Assert.False(WebPushNotificationSender.TryParseAndValidateSubscription(ssrfEvil, opts, out _, out _));
+
+            Assert.True(WebPushNotificationSender.IsBlockedPrivateOrLocalIp(IPAddress.Loopback));
+            Assert.True(WebPushNotificationSender.IsBlockedPrivateOrLocalIp(IPAddress.Parse("10.0.0.1")));
+            Assert.True(WebPushNotificationSender.IsBlockedPrivateOrLocalIp(IPAddress.Parse("169.254.169.254")));
+            Assert.True(WebPushNotificationSender.IsBlockedPrivateOrLocalIp(IPAddress.Parse("100.64.12.34")));
+            Assert.False(WebPushNotificationSender.IsBlockedPrivateOrLocalIp(IPAddress.Parse("17.253.144.10")));
+
+            // 4. Live WebPushNotificationSender delivers encrypted aes128gcm + VAPID header & detects HTTP 410 Gone
+            using var vapid = new VapidKeyStore(opts);
+            byte[]? capturedBody = null;
+            string? capturedAuth = null;
+            HttpStatusCode nextStatus = HttpStatusCode.Created;
+
+            var stubHandler = new StubHttpMessageHandler(async req =>
+            {
+                capturedAuth = req.Headers.GetValues("Authorization").FirstOrDefault();
+                capturedBody = await req.Content!.ReadAsByteArrayAsync();
+                return new HttpResponseMessage(nextStatus);
+            });
+
+            using var sender = new WebPushNotificationSender(vapid, opts, NullLogger<WebPushNotificationSender>.Instance, stubHandler);
+            var stored = new StoredPushToken("route-ios-1", "webpush", appleSub, DateTimeOffset.UtcNow);
+            var wake = new PushWakeMessage("route-ios-1", Guid.NewGuid(), DateTimeOffset.UtcNow.AddSeconds(60));
+
+            var okRes = await sender.SendWakeupAsync(stored, wake);
+            Assert.True(okRes.Sent);
+            Assert.False(okRes.TokenUnregistered);
+            Assert.NotNull(capturedAuth);
+            Assert.StartsWith("vapid t=", capturedAuth!);
+            Assert.Contains($"k={vapid.PublicKeyBase64Url}", capturedAuth!);
+            Assert.NotNull(capturedBody);
+
+            // Decrypt the exact HTTP body captured from WebPushNotificationSender and verify zero PII!
+            string plainDelivered = Encoding.UTF8.GetString(WebPushCrypto.DecryptAes128Gcm(subscriberEcdh, authBytes, capturedBody!));
+            Assert.Contains("dg_wake", plainDelivered);
+            Assert.Contains(wake.ChallengeId.ToString("N"), plainDelivered);
+
+            // HTTP 410 Gone signals TokenUnregistered = true for automatic eviction
+            nextStatus = HttpStatusCode.Gone;
+            var goneRes = await sender.SendWakeupAsync(stored, wake);
+            Assert.False(goneRes.Sent);
+            Assert.True(goneRes.TokenUnregistered);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            handler(request);
+    }
+
     private sealed class StubAdService(AdUserInfo? user) : IActiveDirectoryService
     {
         public Task<AdUserInfo?> ResolveUserAsync(string domain, string username, CancellationToken ct = default) =>

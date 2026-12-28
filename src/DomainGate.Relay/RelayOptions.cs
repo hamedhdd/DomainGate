@@ -69,6 +69,38 @@ public sealed class RelayOptions
     public int InternalStatusPort { get; set; } = 0;
 
     /// <summary>
+    /// Serves the universal iOS (16.4+) and Android PWA at /app/ (enabled by default).
+    /// </summary>
+    public bool EnablePwa { get; set; } = true;
+
+    /// <summary>
+    /// VAPID subject (RFC 8292 'sub' claim, e.g. 'mailto:security@corp.example' or 'https://relay.corp.example').
+    /// </summary>
+    public string VapidSubject { get; set; } = "mailto:admin@domaingate.local";
+
+    /// <summary>
+    /// Optional explicit path to persist the Relay's auto-generated VAPID P-256 keypair JSON.
+    /// Defaults to 'vapid.key.json' alongside TokenStorePath or under data/.
+    /// </summary>
+    public string? VapidKeyPath { get; set; }
+
+    /// <summary>
+    /// Optional PKCS#8 PEM private key override for sharing one VAPID keypair across multiple Relay nodes.
+    /// </summary>
+    public string? VapidPrivateKeyPem { get; set; }
+
+    /// <summary>
+    /// Optional additional allowed Web Push service hostnames or dot-prefixed suffixes (beyond Apple, Google, Mozilla, Windows).
+    /// </summary>
+    public string[] AllowedWebPushHosts { get; set; } = [];
+
+    /// <summary>
+    /// Test-only flag permitting http://127.0.0.1 Web Push mock endpoints in automated integration tests.
+    /// NEVER enable in production.
+    /// </summary>
+    public bool AllowInsecureWebPushEndpointsForTests { get; set; } = false;
+
+    /// <summary>
     /// Returns all unique configured non-empty server public key PEMs.
     /// </summary>
     public IReadOnlyList<string> GetAllAllowedServerPublicKeyPems()

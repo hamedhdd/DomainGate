@@ -107,7 +107,14 @@ gradle :app:assembleRelease -PappId=com.customername.authenticator --no-daemon
 ```
 
 ### Pairing & Everyday Sign-In Flow
-1. In Admin Console → **Users & Factors** → open a user → click **Issue push pairing code** → a scannable **QR code** (`domaingate://pair?d=...`) appears with the server's `SHA256:...` key fingerprint.
-2. Open **DomainGate Authenticator** on Android → tap **Add account** → scan the QR code → verify the fingerprint → tap **Generate hardware keys & pair**.
-3. On Windows/RDP sign-in, click **Send Push Approval** → the phone opens the `FLAG_SECURE` context screen (Account, Machine, Scenario, Source IP, 60s countdown) → tap **Approve with biometrics** → authenticate with fingerprint/face/PIN → Windows signs in immediately!
-4. If an attacker tries push bombing, tapping **"This wasn't me"** denies the login, logs `SecurityAlert_PushFraudReported` to Audit/SIEM, and enforces a 5-minute push cooldown.
+1. In Admin Console → **Users & Factors** → open a user → click **Issue push pairing code** → a scannable **QR code** (`domaingate://pair?d=...`) and an **iPhone / Android PWA Link** (`https://<relay>/app/#pair=...`) appear with the server's `SHA256:...` key fingerprint.
+2. **Option A — Universal iPhone (iOS 16.4+) & Android PWA (Zero App Store / Zero Firebase):**
+   - Open `https://relay.yourdomain.com/app/` (or open the `#pair=...` link directly) on iPhone Safari or Android Chrome.
+   - **On iPhone:** Tap **Share → Add to Home Screen**, then open **DomainGate** from the Home Screen icon (required by Apple for background Web Push).
+   - Tap **+** → scan the QR code (or confirm the opened link) → tap **Pair this device** → tap **Enable** for Web Push notifications (delivered natively via `DomainGate.Relay`'s built-in RFC 8291/8292 VAPID sender to Apple `web.push.apple.com` and Google `fcm.googleapis.com` with zero Apple/Firebase credentials!).
+   - Optionally enable **Biometric confirmation** in **Diagnostics** to require Face ID / Touch ID / Fingerprint via WebAuthn before approving sign-ins.
+   - *Security note:* Because the Relay serves the PWA JavaScript, harden the Relay host (read-only filesystem / strict SSH keys) and prefer the native Android app for Tier-0 Domain Admins.
+3. **Option B — Native Android Authenticator App (`mobile/android`):**
+   - Open **DomainGate Authenticator** on Android → tap **+** → scan the QR code → verify the fingerprint → tap **Pair this device**.
+4. On Windows/RDP sign-in, click **Send Push Approval** → the phone receives an opaque lock-screen alert (`"Sign-in request"`) → tap the matching 2-digit number from the 3 CSPRNG choices → Windows signs straight into the desktop automatically without pressing Enter!
+5. A wrong number tap immediately blocks the challenge on try 1/1 (`FailedMatch`), clears it on the phone, logs `SecurityAlert_PushWrongMatchNumber`, and counts toward the 3-in-10-minute anti-fatigue cooldown. Tapping **"This wasn't me"** logs `SecurityAlert_PushFraudReported` and applies an immediate 5-minute cooldown.

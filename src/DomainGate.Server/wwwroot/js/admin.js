@@ -969,7 +969,7 @@
           title: `Mobile Authenticator pairing QR for ${fullAccount}`,
           subtitle: `Expires UTC: ${formatUtc(res.expiresAtUtc)}. Scan this QR code in the DomainGate Authenticator app (Server key fingerprint: ${res.serverKeyFingerprint || '-'}).`,
           qrDataUri: res.pairingQrDataUri || null,
-          secretText: `Domain: ${res.domain}\nUsername: ${res.username}\nPairing code: ${res.pairingCode}\nRelay URL: ${res.relayUrl || '(configure DomainGate:Relay:Url)'}\nTenant ID: ${res.tenantId || 'default'}\nServer key fingerprint: ${res.serverKeyFingerprint || '-'}\nPairing URI: ${res.pairingQrUri || ''}`
+          secretText: `Domain: ${res.domain}\nUsername: ${res.username}\nPairing code: ${res.pairingCode}\nRelay URL: ${res.relayUrl || '(configure DomainGate:Relay:Url)'}\nTenant ID: ${res.tenantId || 'default'}\nServer key fingerprint: ${res.serverKeyFingerprint || '-'}\nPairing URI: ${res.pairingQrUri || ''}${res.pwaPairingUrl ? `\niPhone / Android PWA Link: ${res.pwaPairingUrl}` : ''}`
         });
         await Promise.all([loadUsers(), openUserDrawer(u.id)]);
       } catch (err) { showBanner(err.message, true); }

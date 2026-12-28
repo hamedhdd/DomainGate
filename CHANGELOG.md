@@ -2,6 +2,19 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.6.0] - 2026-12-28
+
+### Added (Universal iOS 16.4+ & Android PWA + Native VAPID Web Push)
+- **Relay-Hosted Cross-Platform PWA (`src/DomainGate.Relay/wwwroot/app/`):**
+  - Added a self-contained Progressive Web App served directly from `DomainGate.Relay` at `/app/` (automatic Light/Dark Graphite + Steel-Cobalt UI, zero external CDN dependencies, strict no-`unsafe-inline` CSP, offline app-shell Service Worker, safe-area support for iPhone notch/Dynamic Island).
+  - Implements full `DGv2` zero-knowledge cryptography in WebCrypto (`crypto.js` + `store.js`): non-extractable `ECDSA P-256` signing keys and `ECDH P-256` ECIES decryption keys stored in `IndexedDB`, pinned server key fingerprint verification, anti-replay `clientNonce` signing, 3-number tap selection, single-try wrong-number clearing, and strict notification challenge matching.
+  - Includes offline local Camera QR scanning (`BarcodeDetector` with vendored MIT `jsQR` fallback for iOS Safari), guided iPhone **Share → Add to Home Screen** onboarding, and an optional local WebAuthn biometric confirmation toggle (`Face ID / Touch ID / Fingerprint`).
+- **Native .NET 9 W3C Web Push / VAPID (`VapidKeyStore.cs`, `WebPushCrypto.cs`, `WebPushNotificationSender.cs`, `Program.cs`, `RelayOptions.cs`):**
+  - Added pure .NET 9 RFC 8291 (`aes128gcm`) encryption and RFC 8292 (`ES256` VAPID JWT) push delivery — zero Firebase or Apple Developer credentials required for background lock-screen notifications on iOS 16.4+ and Android.
+  - Added `CompositePushNotificationSender` routing `platform: "webpush"` to `WebPushNotificationSender` (with strict browser push host allowlist + private/loopback/CGNAT IP SSRF `ConnectCallback` protection and HTTP 404/410 automatic subscription eviction) and `platform: "android"` to `FcmHttpV1PushSender`.
+  - Exposed `GET /v1/t/{tenantId}/vapid-public-key`, `GET /app/config.json`, and updated `POST /v1/t/{tenantId}/push-token` to validate and store `webpush` subscriptions.
+- **Admin Console PWA Pairing Link (`AdminRoutes.cs`, `admin.js`):** `POST /api/v1/admin/users/{id}/push-pairing-code` now returns `pwaPairingUrl` (`https://<relay>/app/#pair=...`, fragment-only so secrets never hit server logs) alongside the QR code.
+
 ## [2.5.2] - 2026-12-27
 
 ### Security & Fixed (Single-Try Number Match, Random Decoys, Android 15 FGS & Strict Relay Binding)

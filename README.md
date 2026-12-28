@@ -19,10 +19,10 @@ Strict allowlist filtering hides Windows Password, Windows Hello PIN/biometrics,
 
 ![Windows 11 LogonUI running DomainGate MFA Credential Provider with modeless QR enrollment](docs/screenshots/windows11-logon.jpg)
 
-### 2. Companion Push Approver PWA (`/companion.html`)
-Phones pair using a one-time admin-issued pairing code redeemed at `POST /api/v1/mobile/pair` (no admin cookie ever touches the user's phone). Once paired, the user enters the 2-digit match number shown on Windows (`47`), and the browser signs the approval with a non-extractable **ECDSA P-256** Web Crypto key.
+### 2. Universal iPhone (iOS 16.4+) & Android Push PWA (`DomainGate.Relay /app/`)
+Served directly from your dedicated `DomainGate.Relay` at `https://<relay>/app/`, working on **both iPhone (Safari → Add to Home Screen) and Android** with zero App Store review, zero Apple Developer account, and zero Firebase setup. Uses pure .NET 9 **W3C Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID)** for lock-screen push alerts, non-extractable WebCrypto **ECDSA P-256** & **ECDH P-256 ECIES** keys in IndexedDB, offline Camera QR scanning, optional WebAuthn Face ID / Touch ID / Fingerprint confirmation, and 3-number tap approval with single-try wrong-number blocking. *(LAN-only `/companion.html` also remains available when Relay mode is off.)*
 
-![DomainGate Companion Push Approver PWA pairing and 2-digit number matching](docs/screenshots/companion-push-pwa.jpg)
+![DomainGate Universal iOS and Android Push PWA in Dark and Light themes](docs/screenshots/pwa-authenticator.jpg)
 
 ### 3. Admin Console — Live AD Picker, Policy Login QR & Pairing Codes (`/`)
 Protected by mandatory Admin TOTP MFA, optional management CIDR allowlist (`DomainGate:AdminAllowedCidrs`), per-account lockout, and `SuperAdmin` / `Operator` / `Auditor` RBAC—featuring live Active Directory user lookup, one-click **Login QR** policy toggles, one-time login invites, and one-time phone pairing codes.

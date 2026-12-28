@@ -540,7 +540,8 @@ public sealed class EnrollmentService
         string devicePlatform = "android-native",
         string? webAuthnCredentialId = null,
         string? webAuthnRpId = null,
-        string? webAuthnOrigin = null)
+        string? webAuthnOrigin = null,
+        long initialWebAuthnSignCount = 0)
     {
         var normDomain = _domainCanonicalizer.Canonicalize(domain);
         var normUser = LogSanitizer.NormalizeUsername(username);
@@ -630,7 +631,7 @@ public sealed class EnrollmentService
             WebAuthnCredentialId = normPlatform == "pwa" ? webAuthnCredentialId!.Trim() : null,
             WebAuthnRpId = normPlatform == "pwa" ? webAuthnRpId!.Trim().ToLowerInvariant() : null,
             WebAuthnOrigin = normPlatform == "pwa" ? webAuthnOrigin!.Trim() : null,
-            WebAuthnSignCount = 0,
+            WebAuthnSignCount = normPlatform == "pwa" ? Math.Max(0, initialWebAuthnSignCount) : 0,
             DeviceTokenHash = _tokenHasher.Hash(bearer),
             IsActive = true
         };

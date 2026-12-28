@@ -92,11 +92,25 @@ public sealed class RelayRpcDispatcher(
         if (body is null ||
             string.IsNullOrWhiteSpace(body.Username) ||
             string.IsNullOrWhiteSpace(body.PairingCode) ||
-            string.IsNullOrWhiteSpace(body.SigningPublicKeySpkiPem) ||
             string.IsNullOrWhiteSpace(body.EncryptionPublicKeySpkiB64))
         {
             return (StatusCodes.Status400BadRequest,
-                new { message = "Username, pairingCode, signingPublicKeySpkiPem, and encryptionPublicKeySpkiB64 are strictly required in Relay mode.", correlationId });
+                new { message = "Username, pairingCode, and encryptionPublicKeySpkiB64 are strictly required in Relay mode.", correlationId });
+        }
+
+        string platform = string.IsNullOrWhiteSpace(body.DevicePlatform)
+            ? "android-native"
+            : body.DevicePlatform.Trim().ToLowerInvariant();
+        if (platform is not ("android-native" or "pwa"))
+        {
+            return (StatusCodes.Status400BadRequest,
+                new { message = "Unsupported devicePlatform. Expected 'android-native' or 'pwa'.", correlationId });
+        }
+
+        if (platform == "android-native" && string.IsNullOrWhiteSpace(body.SigningPublicKeySpkiPem))
+        {
+            return (StatusCodes.Status400BadRequest,
+                new { message = "signingPublicKeySpkiPem is required for native device pairing.", correlationId });
         }
 
         using var scope = scopeFactory.CreateScope();
@@ -115,17 +129,11 @@ public sealed class RelayRpcDispatcher(
         if (!userRl.Allowed)
             return (StatusCodes.Status429TooManyRequests, new { message = "Too many pairing attempts for this account.", correlationId });
 
-        string platform = string.IsNullOrWhiteSpace(body.DevicePlatform)
-            ? "android-native"
-            : body.DevicePlatform.Trim().ToLowerInvariant();
-        if (platform is not ("android-native" or "pwa"))
-        {
-            return (StatusCodes.Status400BadRequest,
-                new { message = "Unsupported devicePlatform. Expected 'android-native' or 'pwa'.", correlationId });
-        }
-
+        string effectiveSigningKeyPem = body.SigningPublicKeySpkiPem;
+        string? effectiveCredId = body.WebAuthnCredentialId;
         string? expectedRpId = null;
         string? expectedOrigin = null;
+        long initialSignCount = 0;
         if (platform == "pwa")
         {
             if (!await policyEngine.ShouldAllowWebAppAuthenticatorAsync(normDomain, normUser, ct))
@@ -142,13 +150,41 @@ public sealed class RelayRpcDispatcher(
                     new { message = "Server Relay/PWA origin is not configured for WebAuthn verification.", correlationId });
             }
 
-            string reportedOrigin = WebAuthnAssertionVerifier.NormalizeOrigin(body.WebAuthnOrigin ?? string.Empty);
-            if (string.IsNullOrWhiteSpace(body.WebAuthnCredentialId) ||
-                !string.Equals(reportedOrigin, expectedOrigin, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(body.WebAuthnOrigin))
+            {
+                string reportedOrigin = WebAuthnAssertionVerifier.NormalizeOrigin(body.WebAuthnOrigin);
+                if (!string.Equals(reportedOrigin, expectedOrigin, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (StatusCodes.Status400BadRequest,
+                        new { message = $"PWA pairing requires a valid hardware WebAuthn credential bound to '{expectedOrigin}'.", correlationId });
+                }
+            }
+
+            // Hardening: Verify WebAuthn create() attestationObject + clientDataJSON on the DC,
+            // checking type=="webauthn.create", origin, rpIdHash, UP+UV+AT flags, pairing-code challenge,
+            // and extracting the authoritative COSE public key directly from authData.
+            string normPairCode = new string(body.PairingCode.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+            string expectedChallengePayload = $"DGv2|PAIR|{tenantId}|{normPairCode}";
+            var regVerifier = scope.ServiceProvider.GetService<IWebAuthnRegistrationVerifier>()
+                ?? new WebAuthnRegistrationVerifier();
+            var regRes = regVerifier.VerifyRegistration(
+                expectedRpId,
+                expectedOrigin,
+                expectedChallengePayload,
+                body.WebAuthnAttestationObjectBase64,
+                body.WebAuthnClientDataJsonBase64,
+                body.WebAuthnCredentialId,
+                body.SigningPublicKeySpkiPem);
+
+            if (!regRes.Valid)
             {
                 return (StatusCodes.Status400BadRequest,
-                    new { message = $"PWA pairing requires a valid hardware WebAuthn credential bound to '{expectedOrigin}'.", correlationId });
+                    new { message = $"WebAuthn registration verification failed: {regRes.FailureReason}", correlationId });
             }
+
+            effectiveSigningKeyPem = regRes.PublicKeySpkiPem;
+            effectiveCredId = regRes.CredentialIdBase64Url;
+            initialSignCount = regRes.InitialSignCount;
         }
 
         try
@@ -158,15 +194,16 @@ public sealed class RelayRpcDispatcher(
                 normUser,
                 body.PairingCode,
                 body.DeviceName ?? "DomainGate Authenticator",
-                body.SigningPublicKeySpkiPem,
+                effectiveSigningKeyPem,
                 clientIp,
                 correlationId,
                 ct,
                 body.EncryptionPublicKeySpkiB64,
                 platform,
-                body.WebAuthnCredentialId,
+                effectiveCredId,
                 expectedRpId,
-                expectedOrigin);
+                expectedOrigin,
+                initialSignCount);
 
             string routingSecret = relayKeys.SignPushTokenRegistrationProof(tenantId, device.RelayRoutingId);
 

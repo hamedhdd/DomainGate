@@ -6,7 +6,7 @@
   const Store = window.DGStore;
 
   const state = {
-    config: { tenantId: 'default', vapidPublicKey: '', version: '2.7.0', relayApiBaseUrl: '' },
+    config: { tenantId: 'default', vapidPublicKey: '', version: '2.7.1', relayApiBaseUrl: '' },
     accounts: [],
     activeTab: 'accounts',
     mode: 'install-gate', // install-gate | biometric-gate | main | pair | approval | result
@@ -821,7 +821,10 @@
       }
 
       // Provision a per-account hardware-backed WebAuthn signing credential verified directly by the Domain Controller.
-      const pairChallenge = await C.sha256Bytes(`DGv2|PAIR|${qr.tenantId}|${qr.pairingCode}`);
+      // Challenge is bound to the normalized pairing code; attestationObject + clientDataJSON are sent so the DC
+      // verifies type=="webauthn.create", origin, rpIdHash, UV, and extracts the COSE public key authoritatively.
+      const normPairCode = String(qr.pairingCode || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      const pairChallenge = await C.sha256Bytes(`DGv2|PAIR|${String(qr.tenantId).trim()}|${normPairCode}`);
       const userIdBytes = new Uint8Array(16);
       crypto.getRandomValues(userIdBytes);
       const webAuthnCred = await navigator.credentials.create({
@@ -844,13 +847,19 @@
         }
       });
 
-      if (!webAuthnCred || !webAuthnCred.rawId) {
+      if (!webAuthnCred || !webAuthnCred.rawId || !webAuthnCred.response ||
+          !webAuthnCred.response.attestationObject || !webAuthnCred.response.clientDataJSON) {
         throw new Error('Hardware biometric credential setup did not complete.');
       }
 
-      const signingPublicKeySpkiPem = C.extractWebAuthnPublicKeySpkiPem(webAuthnCred);
+      let signingPublicKeySpkiPem = '';
+      if (typeof webAuthnCred.response.getPublicKey === 'function') {
+        try { signingPublicKeySpkiPem = C.extractWebAuthnPublicKeySpkiPem(webAuthnCred); } catch {}
+      }
       const webAuthnCredentialIdBytes = new Uint8Array(webAuthnCred.rawId);
       const webAuthnCredentialId = C.bytesToBase64Url(webAuthnCredentialIdBytes);
+      const webAuthnAttestationObjectBase64 = C.bytesToBase64(new Uint8Array(webAuthnCred.response.attestationObject));
+      const webAuthnClientDataJsonBase64 = C.bytesToBase64(new Uint8Array(webAuthnCred.response.clientDataJSON));
 
       const encKeys = await C.generateNonExtractableEncryptionKey();
       const rpcResp = await sendSignedRpc(
@@ -868,7 +877,9 @@
           encryptionPublicKeySpkiB64: encKeys.encryptionPublicKeySpkiB64,
           devicePlatform: 'pwa',
           webAuthnCredentialId,
-          webAuthnOrigin: window.location.origin
+          webAuthnOrigin: window.location.origin,
+          webAuthnAttestationObjectBase64,
+          webAuthnClientDataJsonBase64
         },
         pinnedSpki
       );
@@ -1356,7 +1367,7 @@
       const cfgResp = await fetch(cfgPath, { cache: 'no-store' });
       if (cfgResp.ok) {
         state.config = await cfgResp.json();
-        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.7.0'}`;
+        $('diagVersionSubtitle').textContent = `DomainGate Authenticator PWA v${state.config.version || '2.7.1'}`;
       }
     } catch {}
 

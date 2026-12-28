@@ -32,6 +32,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<ITotpAlgorithm, TotpAlgorithm>();
         services.AddSingleton<IPushSignatureVerifier, PushSignatureVerifier>();
         services.AddSingleton<IWebAuthnAssertionVerifier, WebAuthnAssertionVerifier>();
+        services.AddSingleton<IWebAuthnRegistrationVerifier, WebAuthnRegistrationVerifier>();
         services.AddSingleton<IRateLimiter, EfRateLimiter>();
         services.AddSingleton<IUserMachineFailureTracker, EfUserMachineFailureTracker>();
 

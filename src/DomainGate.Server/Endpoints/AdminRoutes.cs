@@ -30,6 +30,7 @@ public static class AdminRoutes
     public sealed record BeginTotpRequest(string? Label);
     public sealed record ConfirmTotpRequest(string Code);
     public sealed record RegisterPushDeviceRequest(string DeviceName, string PublicKeySpkiPem);
+    public sealed record RevokeAllWebAppDevicesRequest(string Reason);
     public sealed record PolicyUpsertRequest(
         string Name,
         int Priority,
@@ -467,6 +468,7 @@ public static class AdminRoutes
                     activeInvites = allUsers.Count(u => u.HasActiveLoginEnrollmentInvite(now)),
                     activeBypasses = allUsers.Count(u => u.HasActiveTemporaryBypass(now)),
                     breakGlassUsers = allUsers.Count(u => u.IsBreakGlass),
+                    activeWebAppDevices = allUsers.Sum(u => u.PushDevices.Count(d => d.IsActive && d.IsWebAppAuthenticator)),
                     activeMachines = allMachines.Count(m => m.IsActive),
                     pendingMachineApprovals = allMachines.Count(m => m.ApprovalStatus == "Pending"),
                     silentMachineCount = silentMachines.Count,
@@ -1331,6 +1333,40 @@ public static class AdminRoutes
                 LogonScenario.Unknown, "Push",
                 $"Admin '{session.Username}' ({session.Role}) revoked push device '{dev.DeviceName}' ({deviceId:N})."), ct);
             return Results.Ok(new { revoked = true });
+        });
+
+        // Incident response: one-click SuperAdmin revocation of every active web-app (PWA) push device.
+        // Native Android devices remain untouched. Requires an explicit incident reason/ticket for the audit log.
+        adminSuper.MapPost("/push-devices/revoke-web-apps", async (
+            RevokeAllWebAppDevicesRequest body,
+            HttpContext http,
+            DomainGateDbContext db,
+            IAuditLogger audit,
+            CancellationToken ct) =>
+        {
+            string reason = LogSanitizer.Sanitize(body?.Reason, 256);
+            if (reason.Length < 3)
+                return Results.BadRequest(new { error = "A reason or incident ticket (at least 3 characters) is required." });
+
+            var pwaDevices = await db.PushDevices
+                .Where(d => d.IsActive && d.Platform == "pwa")
+                .ToListAsync(ct);
+
+            foreach (var d in pwaDevices)
+                d.IsActive = false;
+
+            if (pwaDevices.Count > 0)
+                await db.SaveChangesAsync(ct);
+
+            int affectedUsers = pwaDevices.Select(d => d.UserId).Distinct().Count();
+            var session = (AdminSessionInfo)http.Items["AdminSession"]!;
+            await audit.WriteAsync(new AuditEventEntry(
+                http.Items["CorrelationId"]?.ToString() ?? "-", "SecurityAlert_AllWebAppDevicesRevoked", "Revoked",
+                "ADMIN", session.Username, "CONSOLE", http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                LogonScenario.Unknown, "Push",
+                $"INCIDENT ACTION: SuperAdmin '{session.Username}' revoked all {pwaDevices.Count} active web-app (PWA) device(s) across {affectedUsers} user(s). Reason: {reason}"), ct);
+
+            return Results.Ok(new { revokedCount = pwaDevices.Count, affectedUsers, reason });
         });
 
         adminOperator.MapPost("/machines", async (

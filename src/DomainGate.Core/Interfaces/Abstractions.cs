@@ -45,6 +45,13 @@ public interface ITotpAlgorithm
 
 public sealed record WebAuthnVerificationResult(bool Valid, long NewSignCount, string? FailureReason = null);
 
+public sealed record WebAuthnRegistrationResult(
+    bool Valid,
+    string PublicKeySpkiPem,
+    string CredentialIdBase64Url,
+    long InitialSignCount,
+    string? FailureReason = null);
+
 public interface IWebAuthnAssertionVerifier
 {
     WebAuthnVerificationResult VerifyAssertion(
@@ -56,6 +63,18 @@ public interface IWebAuthnAssertionVerifier
         string? authenticatorDataBase64,
         string? clientDataJsonBase64,
         string? signatureBase64);
+}
+
+public interface IWebAuthnRegistrationVerifier
+{
+    WebAuthnRegistrationResult VerifyRegistration(
+        string expectedRpId,
+        string expectedOrigin,
+        string expectedChallengePayload,
+        string? attestationObjectBase64,
+        string? clientDataJsonBase64,
+        string? reportedCredentialIdBase64Url = null,
+        string? reportedPublicKeySpkiPem = null);
 }
 
 public interface IPushSignatureVerifier

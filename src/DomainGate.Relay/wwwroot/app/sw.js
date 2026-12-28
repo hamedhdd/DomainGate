@@ -1,5 +1,5 @@
 /* DomainGate Authenticator Service Worker — W3C Web Push & Offline App Shell */
-const CACHE_NAME = 'domaingate-pwa-v2.7.0';
+const CACHE_NAME = 'domaingate-pwa-v2.7.1';
 const SHELL_ASSETS = [
   '/app/',
   '/app/index.html',

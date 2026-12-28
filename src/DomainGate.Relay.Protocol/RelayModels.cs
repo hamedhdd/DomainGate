@@ -132,7 +132,9 @@ public sealed record RelayPairRequest(
     string? EncryptionPublicKeySpkiB64 = null,
     string? DevicePlatform = null,
     string? WebAuthnCredentialId = null,
-    string? WebAuthnOrigin = null);
+    string? WebAuthnOrigin = null,
+    string? WebAuthnAttestationObjectBase64 = null,
+    string? WebAuthnClientDataJsonBase64 = null);
 
 public sealed record RelayPairResponse(
     Guid DeviceId,

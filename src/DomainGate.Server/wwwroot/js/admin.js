@@ -424,6 +424,8 @@
     if (policySubmit) applyRoleGate(policySubmit, 'SuperAdmin');
     const regMachSubmit = document.getElementById('registerMachineSubmitBtn');
     if (regMachSubmit) applyRoleGate(regMachSubmit, 'Operator');
+    const revokeWebAppsBtn = document.getElementById('btnRevokeAllWebApps');
+    if (revokeWebAppsBtn) applyRoleGate(revokeWebAppsBtn, 'SuperAdmin');
   }
 
   function showApp(user) {
@@ -1891,6 +1893,32 @@
           showBanner(res.message || `No new invites generated (${(res.skipped || []).length} skipped).`, false);
         }
         loadUsers();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+  }
+
+  const revokeWebAppsBtn = document.getElementById('btnRevokeAllWebApps');
+  if (revokeWebAppsBtn) {
+    revokeWebAppsBtn.addEventListener('click', async () => {
+      const c = await openConfirmModal({
+        title: 'Revoke all web-app (PWA) devices',
+        description: 'Immediately disables every active browser/PWA push authenticator across all users (native Android apps and TOTP are unaffected). Use this during incident response if the Relay or web-app host may have been compromised; users must re-pair after remediation.',
+        confirmLabel: 'Revoke all web-app devices',
+        danger: true,
+        requireTypedMatch: 'REVOKE-ALL-PWA',
+        requireReason: true,
+        reasonLabel: 'Incident reference / reason (required for SIEM audit log)'
+      });
+      if (!c) return;
+      try {
+        const res = await apiFetch('/api/v1/admin/push-devices/revoke-web-apps', {
+          method: 'POST',
+          body: JSON.stringify({ reason: c.reason })
+        });
+        showBanner(`Revoked ${res.revokedCount} active web-app device(s) across ${res.affectedUsers} user(s).`, false);
+        await Promise.all([loadUsers(), loadDashboard()]);
       } catch (err) {
         showBanner(err.message, true);
       }

@@ -2294,4 +2294,91 @@ public sealed class EndToEndAuthApiTests : IAsyncLifetime
         Assert.Equal("9.9.9", newEntry.GetProperty("agentVersion").GetString());
         Assert.False(newEntry.GetProperty("isAgentOutdated").GetBoolean());
     }
+
+    [Fact]
+    public async Task RevokeAllWebAppDevices_SuperAdminOnly_RevokesOnlyPwaDevices_PreservesNativeAndroid_AndAudits()
+    {
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var u1 = new UserAccount { Domain = "CORP", SamAccountName = "pwauser1", DisplayName = "PWA User 1" };
+            var u2 = new UserAccount { Domain = "CORP", SamAccountName = "pwauser2", DisplayName = "PWA User 2" };
+            using var k = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            string pem = k.ExportSubjectPublicKeyInfoPem();
+
+            u1.PushDevices.Add(new PushDevice
+            {
+                DeviceName = "iPhone Safari PWA",
+                PublicKeySpkiPem = pem,
+                DeviceTokenHash = "h1",
+                Platform = "pwa",
+                IsActive = true
+            });
+            u1.PushDevices.Add(new PushDevice
+            {
+                DeviceName = "Pixel Native Android",
+                PublicKeySpkiPem = pem,
+                DeviceTokenHash = "h2",
+                Platform = "android-native",
+                IsActive = true
+            });
+            u2.PushDevices.Add(new PushDevice
+            {
+                DeviceName = "Android Chrome PWA",
+                PublicKeySpkiPem = pem,
+                DeviceTokenHash = "h3",
+                Platform = "pwa",
+                IsActive = true
+            });
+            db.Users.AddRange(u1, u2);
+            await db.SaveChangesAsync();
+        }
+
+        await CompleteAdminLoginAndMfaEnrollAsync(_client, "secadmin", "StrongTestAdmin!2026");
+
+        // 1. Missing/short incident reason MUST return 400
+        using (var badReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/push-devices/revoke-web-apps")
+        {
+            Content = JsonContent.Create(new { reason = "x" })
+        })
+        {
+            badReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var badResp = await _client.SendAsync(badReq);
+            Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
+        }
+
+        // 2. Dashboard reports activeWebAppDevices == 2 before revocation
+        var dashBefore = await _client.GetFromJsonAsync<JsonElement>("/api/v1/admin/dashboard");
+        Assert.Equal(2, dashBefore.GetProperty("metrics").GetProperty("activeWebAppDevices").GetInt32());
+
+        // 3. SuperAdmin revokes all web-app devices with incident reason
+        using (var okReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/admin/push-devices/revoke-web-apps")
+        {
+            Content = JsonContent.Create(new { reason = "INC-2026-4411 suspected web host compromise" })
+        })
+        {
+            okReq.Headers.Add("X-DomainGate-Csrf", "1");
+            var okResp = await _client.SendAsync(okReq);
+            Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+            var body = await okResp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(2, body.GetProperty("revokedCount").GetInt32());
+            Assert.Equal(2, body.GetProperty("affectedUsers").GetInt32());
+        }
+
+        // 4. Verify DB state: both PWA devices inactive, native Android STILL active, SIEM audit recorded!
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DomainGateDbContext>();
+            var activePwa = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.CountAsync(
+                db.PushDevices, d => d.IsActive && d.Platform == "pwa");
+            var activeNative = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.CountAsync(
+                db.PushDevices, d => d.IsActive && d.Platform == "android-native");
+            Assert.Equal(0, activePwa);
+            Assert.Equal(1, activeNative);
+
+            bool hasAudit = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AnyAsync(
+                db.AuditEvents, a => a.EventType == "SecurityAlert_AllWebAppDevicesRevoked" && a.Detail.Contains("INC-2026-4411"));
+            Assert.True(hasAudit);
+        }
+    }
 }

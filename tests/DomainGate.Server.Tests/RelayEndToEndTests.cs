@@ -963,6 +963,100 @@ public sealed class RelayEndToEndTests
     }
 
     [Fact]
+    public void WebAuthnRegistrationVerifier_ValidatesCborCoseEc2AndRsa_AndRejectsSwapsOrMalformed()
+    {
+        var verifier = new DomainGate.Core.Crypto.WebAuthnRegistrationVerifier();
+        const string rpId = "mfa.corp.example";
+        const string origin = "https://mfa.corp.example";
+        const string pairPayload = "DGv2|PAIR|corp-prod|ABCDE12345";
+        byte[] credIdBytes = RandomNumberGenerator.GetBytes(32);
+        string credIdB64Url = RelayCrypto.Base64UrlEncode(credIdBytes);
+
+        // 1. Valid EC2 P-256 registration (both with matching reported PEM and with empty reported PEM)
+        using var ecKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string ecPem = ecKey.ExportSubjectPublicKeyInfoPem();
+        var (attEc, cdEc) = BuildTestWebAuthnRegistration(ecKey, null, rpId, origin, pairPayload, credIdBytes, flags: 0x45, signCount: 3);
+
+        var okEc = verifier.VerifyRegistration(rpId, origin, pairPayload, attEc, cdEc, credIdB64Url, ecPem);
+        Assert.True(okEc.Valid, okEc.FailureReason);
+        Assert.Equal(credIdB64Url, okEc.CredentialIdBase64Url);
+        Assert.Equal(3, okEc.InitialSignCount);
+        Assert.StartsWith("-----BEGIN PUBLIC KEY-----", okEc.PublicKeySpkiPem);
+
+        // Authoritative extraction works even without client-reported SPKI PEM
+        var okNoReportedPem = verifier.VerifyRegistration(rpId, origin, pairPayload, attEc, cdEc);
+        Assert.True(okNoReportedPem.Valid, okNoReportedPem.FailureReason);
+
+        // 2. Simple key swap (client reports different PEM than COSE key inside attestationObject) MUST FAIL
+        using var otherEcKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var swapRes = verifier.VerifyRegistration(rpId, origin, pairPayload, attEc, cdEc, credIdB64Url, otherEcKey.ExportSubjectPublicKeyInfoPem());
+        Assert.False(swapRes.Valid);
+        Assert.Contains("match", swapRes.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        // 3. CredentialId mismatch MUST FAIL
+        Assert.False(verifier.VerifyRegistration(rpId, origin, pairPayload, attEc, cdEc, "wrong-cred-id", ecPem).Valid);
+
+        // 4. Wrong pairing code / challenge MUST FAIL
+        Assert.False(verifier.VerifyRegistration(rpId, origin, "DGv2|PAIR|corp-prod|OTHER99999", attEc, cdEc, credIdB64Url, ecPem).Valid);
+
+        // 5. Wrong clientDataJSON.type ("webauthn.get") MUST FAIL
+        var (attWrongType, cdWrongType) = BuildTestWebAuthnRegistration(ecKey, null, rpId, origin, pairPayload, credIdBytes, clientType: "webauthn.get");
+        Assert.False(verifier.VerifyRegistration(rpId, origin, pairPayload, attWrongType, cdWrongType).Valid);
+
+        // 6. Missing UV flag (0x41 = UP|AT, no UV) MUST FAIL
+        var (attNoUv, cdNoUv) = BuildTestWebAuthnRegistration(ecKey, null, rpId, origin, pairPayload, credIdBytes, flags: 0x41);
+        Assert.False(verifier.VerifyRegistration(rpId, origin, pairPayload, attNoUv, cdNoUv).Valid);
+
+        // 7. Wrong rpIdHash or origin or crossOrigin MUST FAIL
+        var (attBadRp, cdBadRp) = BuildTestWebAuthnRegistration(ecKey, null, "evil.example", origin, pairPayload, credIdBytes);
+        Assert.False(verifier.VerifyRegistration(rpId, origin, pairPayload, attBadRp, cdBadRp).Valid);
+
+        var (attCross, cdCross) = BuildTestWebAuthnRegistration(ecKey, null, rpId, origin, pairPayload, credIdBytes, crossOrigin: true);
+        Assert.False(verifier.VerifyRegistration(rpId, origin, pairPayload, attCross, cdCross).Valid);
+
+        // 8. Truncated / malformed CBOR MUST FAIL cleanly
+        Assert.False(verifier.VerifyRegistration(rpId, origin, pairPayload, Convert.ToBase64String(new byte[80]), cdEc).Valid);
+
+        // 9. Valid RSA 2048 registration extracts usable SPKI PEM that verifies real WebAuthn assertions
+        using var rsaKey = RSA.Create(2048);
+        string rsaPem = rsaKey.ExportSubjectPublicKeyInfoPem();
+        var (attRsa, cdRsa) = BuildTestWebAuthnRegistration(null, rsaKey, rpId, origin, pairPayload, credIdBytes, flags: 0x45, signCount: 0);
+        var okRsa = verifier.VerifyRegistration(rpId, origin, pairPayload, attRsa, cdRsa, credIdB64Url, rsaPem);
+        Assert.True(okRsa.Valid, okRsa.FailureReason);
+
+        var assertVerifier = new DomainGate.Core.Crypto.WebAuthnAssertionVerifier();
+        const string decisionCanon = "DGv2|corp-prod|0123456789abcdef0123456789abcdef|n1|42|APPROVE";
+        var (adRsa, cdaRsa, sigRsa) = BuildTestWebAuthnAssertion(null, rsaKey, rpId, origin, decisionCanon, flags: 0x05, signCount: 1);
+        Assert.True(assertVerifier.VerifyAssertion(okRsa.PublicKeySpkiPem, rpId, origin, okRsa.InitialSignCount, decisionCanon, adRsa, cdaRsa, sigRsa).Valid);
+
+        // 10. Real Chromium CTAP2 WebAuthn create() + get() round-trip vector (verifies real browser CBOR, COSE key extraction,
+        // initial signCount=1 -> assertion signCount=2, and Chromium extra clientDataJSON fields!)
+        const string chromeOrigin = "http://localhost:51090";
+        const string chromeRpId = "localhost";
+        const string chromeSpkiPem = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEDlrZphPBnlLyG2VIirhPrEwuMw2H\nwRNVr1dn8eFrMkhYHiDxpSQK3Pd2sO4CAC7q+bKJvD94G2UaM6uZYnZo2A==\n-----END PUBLIC KEY-----";
+        const string chromeCredId = "sNzfOGzwW6TQDAMl0NA4RToX46egGO8r7sCgDEGMyk4";
+        const string chromeAttB64 = "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVikSZYN5YgOjGh0NBcPZHZgW4/krrmihjLHmVzzuoMdl2NFAAAAAQECAwQFBgcIAQIDBAUGBwgAILDc3zhs8Fuk0AwDJdDQOEU6F+OnoBjvK+7AoAxBjMpOpQECAyYgASFYIA5a2aYTwZ5S8htlSIq4T6xMLjMNh8ETVa9XZ/HhazJIIlggWB4g8aUkCtz3drDuAgAu6vmyibw/eBtlGjOrmWJ2aNg=";
+        const string chromeRegCdB64 = "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoicUdrSy1rOE9sUW1MSzJlcThhQUlFMDk5S2ZTcGpvdlZPQ1dkeXdfY0p5VSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTEwOTAiLCJjcm9zc09yaWdpbiI6ZmFsc2V9";
+        const string chromeAuthDataB64 = "SZYN5YgOjGh0NBcPZHZgW4/krrmihjLHmVzzuoMdl2MFAAAAAg==";
+        const string chromeAssertCdB64 = "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiOGlfZC14bWJ1cTRQNVU1ZmdoUFNxNUdDWXNSMzI1a2h1VVhBcEk3Q3dYRSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6NTEwOTAiLCJjcm9zc09yaWdpbiI6ZmFsc2UsIm90aGVyX2tleXNfY2FuX2JlX2FkZGVkX2hlcmUiOiJkbyBub3QgY29tcGFyZSBjbGllbnREYXRhSlNPTiBhZ2FpbnN0IGEgdGVtcGxhdGUuIFNlZSBodHRwczovL2dvby5nbC95YWJQZXgifQ==";
+        const string chromeSigB64 = "MEUCIHJwEf62qjzpzfoIO259zQooc76dvaF6KwnbVU+38e29AiEAj40B0Krn7Cxh7ock9SMwDeMWL+Six4tclM3/5zYcC/Y=";
+
+        var chromeReg = verifier.VerifyRegistration(
+            chromeRpId, chromeOrigin, "DGv2|PAIR|corp-prod|ABCDE12345",
+            chromeAttB64, chromeRegCdB64, chromeCredId, chromeSpkiPem);
+        Assert.True(chromeReg.Valid, chromeReg.FailureReason);
+        Assert.Equal(chromeCredId, chromeReg.CredentialIdBase64Url);
+        Assert.Equal(1, chromeReg.InitialSignCount);
+
+        var chromeAssert = assertVerifier.VerifyAssertion(
+            chromeReg.PublicKeySpkiPem, chromeRpId, chromeOrigin, chromeReg.InitialSignCount,
+            "DGv2|corp-prod|0123456789abcdef0123456789abcdef|nonce-xyz-999|42|APPROVE",
+            chromeAuthDataB64, chromeAssertCdB64, chromeSigB64);
+        Assert.True(chromeAssert.Valid, chromeAssert.FailureReason);
+        Assert.Equal(2, chromeAssert.NewSignCount);
+    }
+
+    [Fact]
     public async Task PwaSecurityModel_DefaultOff_PolicyAndPrivilegedBlocking_DcWebAuthnVerification_AndFcmEnabledFlag()
     {
         // 0. EnablePwa MUST default to false
@@ -1080,12 +1174,20 @@ public sealed class RelayEndToEndTests
         using var pwaEncKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         string pwaSignPem = pwaWebAuthnKey.ExportSubjectPublicKeyInfoPem();
         string pwaEncB64 = Convert.ToBase64String(pwaEncKey.ExportSubjectPublicKeyInfo());
-        string credId = RelayCrypto.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        byte[] credIdBytes = RandomNumberGenerator.GetBytes(32);
+        string credId = RelayCrypto.Base64UrlEncode(credIdBytes);
+        string normAlicePairCode = new string(alicePairCode.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+        string normAdminPairCode = new string(adminPairCode.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+        var (aliceAttB64, aliceRegCdB64) = BuildTestWebAuthnRegistration(
+            pwaWebAuthnKey, null, pwaRpId, pwaOrigin, $"DGv2|PAIR|{tenantId}|{normAlicePairCode}", credIdBytes);
+        var (adminAttB64, adminRegCdB64) = BuildTestWebAuthnRegistration(
+            pwaWebAuthnKey, null, pwaRpId, pwaOrigin, $"DGv2|PAIR|{tenantId}|{normAdminPairCode}", credIdBytes);
 
         // 3. PWA pairing MUST be rejected (403) when AllowWebAppAuthenticators == false
         var blockedPairBody = new RelayPairRequest(
             "CORP", "alice", alicePairCode, "iPhone (PWA)", pwaSignPem, pwaEncB64,
-            DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin);
+            DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin,
+            WebAuthnAttestationObjectBase64: aliceAttB64, WebAuthnClientDataJsonBase64: aliceRegCdB64);
         var blockedResp = await dispatcher.DispatchAsync("req-1",
             new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(blockedPairBody, RelayJson.Options), NewNonce()),
             CancellationToken.None);
@@ -1103,20 +1205,27 @@ public sealed class RelayEndToEndTests
         // 5. Privileged AD account (Domain Admin / AdminCount=1) MUST STILL BE REJECTED (403) even with wildcard AllowWebAppAuthenticators=true!
         var adminPairBody = new RelayPairRequest(
             "CORP", "domadmin", adminPairCode, "iPhone (PWA)", pwaSignPem, pwaEncB64,
-            DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin);
+            DevicePlatform: "pwa", WebAuthnCredentialId: credId, WebAuthnOrigin: pwaOrigin,
+            WebAuthnAttestationObjectBase64: adminAttB64, WebAuthnClientDataJsonBase64: adminRegCdB64);
         var adminResp = await dispatcher.DispatchAsync("req-2",
             new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(adminPairBody, RelayJson.Options), NewNonce()),
             CancellationToken.None);
         Assert.Equal(403, adminResp.StatusCode);
 
-        // 6. Standard user with wrong webAuthnOrigin MUST be rejected (400)
+        // 6. Standard user with wrong webAuthnOrigin OR missing attestationObject MUST be rejected (400)
         var wrongOrigBody = blockedPairBody with { WebAuthnOrigin = "https://evil-relay.example" };
         var wrongOrigResp = await dispatcher.DispatchAsync("req-3",
             new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(wrongOrigBody, RelayJson.Options), NewNonce()),
             CancellationToken.None);
         Assert.Equal(400, wrongOrigResp.StatusCode);
 
-        // 7. Standard user with valid matching webAuthnOrigin succeeds and persists Platform='pwa' + WebAuthn binding
+        var missingAttBody = blockedPairBody with { WebAuthnAttestationObjectBase64 = null, WebAuthnClientDataJsonBase64 = null };
+        var missingAttResp = await dispatcher.DispatchAsync("req-3b",
+            new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(missingAttBody, RelayJson.Options), NewNonce()),
+            CancellationToken.None);
+        Assert.Equal(400, missingAttResp.StatusCode);
+
+        // 7. Standard user with valid matching attestationObject + clientDataJSON succeeds and persists Platform='pwa' + WebAuthn binding
         var okPairResp = await dispatcher.DispatchAsync("req-4",
             new RelayRpcRequest("pair", null, null, "198.51.100.10", JsonSerializer.Serialize(blockedPairBody, RelayJson.Options), NewNonce()),
             CancellationToken.None);
@@ -1215,6 +1324,113 @@ public sealed class RelayEndToEndTests
 
         SqliteConnection.ClearAllPools();
         try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
+
+    private static (string AttestationObjectB64, string ClientDataB64) BuildTestWebAuthnRegistration(
+        ECDsa? ecKey,
+        RSA? rsaKey,
+        string rpId,
+        string origin,
+        string expectedChallengePayload,
+        byte[] credIdBytes,
+        byte flags = 0x45,
+        uint signCount = 0,
+        bool crossOrigin = false,
+        string clientType = "webauthn.create")
+    {
+        byte[] coseKey;
+        using (var ms = new MemoryStream())
+        {
+            if (ecKey is not null)
+            {
+                var p = ecKey.ExportParameters(false);
+                WriteCborHeader(ms, 5, 5); // map(5)
+                WriteCborInt(ms, 1); WriteCborInt(ms, 2);   // kty: EC2
+                WriteCborInt(ms, 3); WriteCborInt(ms, -7);  // alg: ES256
+                WriteCborInt(ms, -1); WriteCborInt(ms, 1);  // crv: P-256
+                WriteCborInt(ms, -2); WriteCborBytes(ms, p.Q.X!);
+                WriteCborInt(ms, -3); WriteCborBytes(ms, p.Q.Y!);
+            }
+            else
+            {
+                var p = rsaKey!.ExportParameters(false);
+                WriteCborHeader(ms, 5, 4); // map(4)
+                WriteCborInt(ms, 1); WriteCborInt(ms, 3);    // kty: RSA
+                WriteCborInt(ms, 3); WriteCborInt(ms, -257); // alg: RS256
+                WriteCborInt(ms, -1); WriteCborBytes(ms, p.Modulus!);
+                WriteCborInt(ms, -2); WriteCborBytes(ms, p.Exponent!);
+            }
+            coseKey = ms.ToArray();
+        }
+
+        byte[] authData = new byte[55 + credIdBytes.Length + coseKey.Length];
+        Buffer.BlockCopy(SHA256.HashData(Encoding.UTF8.GetBytes(rpId.ToLowerInvariant())), 0, authData, 0, 32);
+        authData[32] = flags;
+        BinaryPrimitives.WriteUInt32BigEndian(authData.AsSpan(33, 4), signCount);
+        // [37..53) aaguid = 16 zero bytes
+        BinaryPrimitives.WriteUInt16BigEndian(authData.AsSpan(53, 2), (ushort)credIdBytes.Length);
+        Buffer.BlockCopy(credIdBytes, 0, authData, 55, credIdBytes.Length);
+        Buffer.BlockCopy(coseKey, 0, authData, 55 + credIdBytes.Length, coseKey.Length);
+
+        byte[] attObj;
+        using (var ms = new MemoryStream())
+        {
+            WriteCborHeader(ms, 5, 3); // map(3): fmt, attStmt, authData
+            WriteCborText(ms, "fmt"); WriteCborText(ms, "none");
+            WriteCborText(ms, "attStmt"); WriteCborHeader(ms, 5, 0);
+            WriteCborText(ms, "authData"); WriteCborBytes(ms, authData);
+            attObj = ms.ToArray();
+        }
+
+        string challengeB64Url = RelayCrypto.Base64UrlEncode(SHA256.HashData(Encoding.UTF8.GetBytes(expectedChallengePayload)));
+        string clientDataJson = JsonSerializer.Serialize(new
+        {
+            type = clientType,
+            challenge = challengeB64Url,
+            origin,
+            crossOrigin
+        });
+        return (Convert.ToBase64String(attObj), Convert.ToBase64String(Encoding.UTF8.GetBytes(clientDataJson)));
+    }
+
+    private static void WriteCborHeader(MemoryStream ms, int major, ulong val)
+    {
+        byte m = (byte)(major << 5);
+        if (val < 24) ms.WriteByte((byte)(m | val));
+        else if (val <= 0xFF) { ms.WriteByte((byte)(m | 24)); ms.WriteByte((byte)val); }
+        else if (val <= 0xFFFF)
+        {
+            ms.WriteByte((byte)(m | 25));
+            Span<byte> b = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16BigEndian(b, (ushort)val);
+            ms.Write(b);
+        }
+        else
+        {
+            ms.WriteByte((byte)(m | 26));
+            Span<byte> b = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(b, (uint)val);
+            ms.Write(b);
+        }
+    }
+
+    private static void WriteCborInt(MemoryStream ms, long v)
+    {
+        if (v >= 0) WriteCborHeader(ms, 0, (ulong)v);
+        else WriteCborHeader(ms, 1, (ulong)(-1L - v));
+    }
+
+    private static void WriteCborBytes(MemoryStream ms, byte[] data)
+    {
+        WriteCborHeader(ms, 2, (ulong)data.Length);
+        ms.Write(data);
+    }
+
+    private static void WriteCborText(MemoryStream ms, string text)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes(text);
+        WriteCborHeader(ms, 3, (ulong)utf8.Length);
+        ms.Write(utf8);
     }
 
     private static (string AuthDataB64, string ClientDataB64, string SigB64) BuildTestWebAuthnAssertion(

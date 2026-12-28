@@ -2,6 +2,18 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [2.7.1] - 2026-12-28
+
+### Security & Added (WebAuthn Registration Verification, Mass PWA Revocation & Trust-Limit Docs)
+- **DC-Side WebAuthn `create()` Registration Verification (`WebAuthnRegistrationVerifier.cs`, `RelayModels.cs`, `RelayRpcDispatcher.cs`, `app.js`):**
+  - PWA pairing now sends the raw `attestationObject` and `clientDataJSON` from `navigator.credentials.create()` with a challenge bound to the normalized pairing code (`SHA-256("DGv2|PAIR|{tenantId}|{normCode}")`).
+  - Added pure `.NET 9` RFC 8949 CBOR / COSE public-key parser and W3C §7.1 verifier on the Domain Controller: checks `clientDataJSON.type == "webauthn.create"`, `crossOrigin != true`, exact `origin`, `rpIdHash`, `UP + UV + AT` flags, and pairing-code challenge match, extracts the authoritative EC2/RSA public key, `credentialId`, and initial `signCount` directly from `authData`, and rejects key-swap mismatches or malformed registrations.
+- **Incident Response — One-Click `"Revoke all web-app devices"` (`AdminRoutes.cs`, `index.html`, `admin.js`):**
+  - Added SuperAdmin-only `POST /api/v1/admin/push-devices/revoke-web-apps` (requires incident reason/ticket, revokes all active `Platform == "pwa"` devices without touching native Android devices or TOTP, and emits `SecurityAlert_AllWebAppDevicesRevoked`).
+  - Added **Revoke all web-app devices** action in the Admin Console **Users & Factors** toolbar gated behind SuperAdmin RBAC + typed confirmation (`REVOKE-ALL-PWA`) + mandatory audit reason, and exposed `activeWebAppDevices` in `/api/v1/admin/dashboard`.
+- **Documented Remaining Web-App Design Limits (`docs/RELAY_DEPLOYMENT_GUIDE.md`, `README.md`, `PROJECT_MAP.md`):**
+  - Explicitly documented pairing-time host trust (`attestation: "none"` on mobile passkeys), recommended company-controlled static PWA hosting (`PwaOrigin`) over Relay hosting, documented the compromise incident plan (revoke and re-pair all web-app devices), documented in-flight request swapping (why privileged accounts stay native/TOTP-only), and explained why synced passkeys remain safe due to ECIES-encrypted per-challenge nonces.
+
 ## [2.7.0] - 2026-12-28
 
 ### Security (DC-Verified WebAuthn for PWA, Opt-In Policy & Decoupled Hosting)

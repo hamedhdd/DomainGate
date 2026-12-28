@@ -36,6 +36,7 @@ DomainGate/
 │   │   ├── Crypto/HmacTokenHasher.cs               # Fast constant-time server-keyed HMAC-SHA256 hasher (hmac-sha256-v1$) for machine API keys & mobile bearer tokens
 │   │   ├── Crypto/PushSignatureVerifier.cs         # ECDSA >= P-256 (IEEE P1363 & DER) signature validator
 │   │   ├── Crypto/WebAuthnAssertionVerifier.cs     # Pure .NET 9 W3C WebAuthn §7.2 assertion verifier (rpIdHash, UP+UV, origin, challenge, ES256/RS256, signCount) for PWA authenticators
+│   │   ├── Crypto/WebAuthnRegistrationVerifier.cs  # Pure .NET 9 W3C WebAuthn §7.1 registration verifier (CBOR attestationObject + COSE EC2/RSA public key extraction + pairing-code challenge binding)
 │   │   ├── Crypto/HmacDecisionTokenService.cs      # Short-lived (90s) HMAC-SHA256 bound decision tokens
 │   │   ├── Services/LogSanitizer.cs                # CR/LF stripping & domain/username normalization
 │   │   ├── Services/PrivilegedAccountEvaluator.cs  # Shared Tier-0 / adminCount / privileged SID & ExtraPrivilegedGroups evaluator
@@ -155,6 +156,7 @@ DomainGate/
 | `/api/v1/admin/me` | `GET` | Admin cookie | Current admin session identity |
 | `/api/v1/admin/dashboard` | `GET` | Admin cookie | 24h metrics, recent audit log, recent push challenges |
 | `/api/v1/admin/users` (+ `/{id}`, `/totp`, `/recovery-codes`, `/push-devices`) | `GET/POST/PATCH/DELETE` | Admin cookie + `X-DomainGate-Csrf: 1` on mutations | Manage domain users, TOTP QR enrollment, backup codes & push devices |
+| `/api/v1/admin/push-devices/revoke-web-apps` | `POST` | MFA-verified `SuperAdmin` + `X-DomainGate-Csrf: 1` | Incident response: revoke all active web-app (PWA) push devices across all users with mandatory audit reason |
 | `/api/v1/admin/policies` (+ `/{id}`) | `GET/POST/PUT` | Admin cookie + `X-DomainGate-Csrf: 1` | Manage priority-ordered AD MFA policies |
 | `/api/v1/admin/machines` (+ `/{id}`) | `GET/POST/DELETE` | Admin cookie + `X-DomainGate-Csrf: 1` | Register/rotate/revoke Windows endpoints |
 | `/api/v1/admin/audit` | `GET` | Admin cookie | Query filtered audit telemetry |

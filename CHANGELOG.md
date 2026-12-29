@@ -2,6 +2,11 @@
 
 All notable changes to **DomainGate** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+- Added OSI-approved MIT [LICENSE](LICENSE) file and License section in `README.md`.
+
 ## [2.9.2] - 2026-12-28
 
 ### Fixed & Hardened (3-State AD Privilege Check & Single-Lookup Web-App Evaluation)

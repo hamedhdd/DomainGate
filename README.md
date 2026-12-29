@@ -177,6 +177,13 @@ Open `http://127.0.0.1:8443/` for the **Admin Console** and `http://127.0.0.1:84
   - Opt-in workstation auto-enrollment (`DomainGate:EnableMachineAutoEnroll=true`) defaults to **Kerberos/Negotiate** (`Request-DomainGateAutoEnroll` running as `SYSTEM`). If `DomainGateAuthServer` runs as a **gMSA**, register its HTTP SPN (`setspn -S HTTP/<server-fqdn> <domain>\<gmsa>$`) so workstations obtain a Kerberos ticket for the gMSA instead of falling back to NTLM. To also permit mTLS machine certificates for auto-enrollment, explicitly pin your enterprise Issuing CA SHA-1 thumbprint(s) in `DomainGate:AutoEnrollAllowedIssuerThumbprints` (public CAs are never accepted).
   - Optional RFC 5424 Syslog output (`DomainGate:Monitoring:SyslogHost`) transmits plaintext UDP/TCP containing usernames and client IPs—use it only inside a trusted internal management network or route through a local TLS syslog forwarder.
 
+---
+
+## License
+
+DomainGate is open-source software licensed under the [MIT License](LICENSE).
+
+
 
 
 
